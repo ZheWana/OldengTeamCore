@@ -1,19 +1,75 @@
 import { FileSystemAdapter, Platform, TFile, TFolder, type App, type Editor } from "obsidian";
-import { createSHA256 } from "hash-wasm";
-import { FILE_AUTHORS_PATH, MANIFEST_PATH, DEFAULT_BRANCH, PRIVATE_FOLDER } from "./constants";
+import { MANIFEST_PATH, DEFAULT_BRANCH, PRIVATE_FOLDER } from "./constants";
 import { sha256Hex } from "./crypto";
-import { GitRepository, isPushReconciliationError, type ConflictEditorSession, type ConflictResolution, type PublicWorktreeChange } from "./git";
+import { GitRepository, type ConflictEditorSession, type ConflictResolution, type PublicWorktreeChange } from "./git";
 import { PluginLogger } from "./logger";
 import { assetObjectId, createEmptyManifest, readManifest, removeManifestEntry, updateManifestEntry, validateManifest, writeManifest } from "./manifest";
 import { createAttachmentStore } from "./attachment-store";
 import { S3_CHUNKED_DOWNLOAD_THRESHOLD, S3HttpError, S3NotFoundError } from "./s3";
 import { PrivateNotesSynchronizer, type PrivateSyncResult } from "./private-sync";
 import { mimeFromPath } from "./mime";
-import type { AssetManifest, AssetManifestEntry, LocalChangeCategory, LocalChangeItem, LocalChangeSnapshot, LocalChangeStatus, Logger, PendingPublicMove, PrivateSyncState, PublicSyncTransaction, SyncProgress, SyncSnapshot, SyncState, TeamCoreSettings } from "./types";
-import { assetPathForHash, collectMarkdownReferences, collectPrivateAttachmentReferences, createVaultAdapter, ensureAssetsExcluded, hashFromAssetPath, isAssetPath, isConfigPath, isManagedPath, isPrivateAssetPath, isPrivatePath, isTrashPath, legacyHashFromAssetPath, listRemoteOverwriteFiles, normalizeVaultPath, pastedImageExtension, pastedImageTargetPath, planFastRemoteReset, pruneEmptyManagedFolders, readVaultInChunks, rewriteAssetReferences, VAULT_TRANSFER_CHUNK_SIZE, type BinaryVault } from "./vault";
+import type { AssetManifest, AssetManifestEntry, LocalChangeItem, LocalChangeSnapshot, LocalChangeStatus, Logger, PendingPublicMove, PrivateSyncState, PublicSyncTransaction, SyncProgress, SyncSnapshot, SyncState, TeamCoreSettings } from "./types";
+import { assetPathForHash, collectMarkdownReferences, createVaultAdapter, ensureAssetsExcluded, hashFromAssetPath, isAssetPath, isManagedPath, isPrivateAssetPath, isPrivatePath, isTrashPath, legacyHashFromAssetPath, listRemoteOverwriteFiles, normalizeVaultPath, pastedImageExtension, pastedImageTargetPath, planFastRemoteReset, pruneEmptyManagedFolders, readVaultInChunks, rewriteAssetReferences, VAULT_TRANSFER_CHUNK_SIZE, type BinaryVault } from "./vault";
 import { applySharedPluginState as applySharedPluginStateToVault, isCommunityPluginStatePath, readCommunityPluginIds, readSharedPluginIds, readSharedPluginState, SHARED_PLUGIN_STATE_PATH, writeSharedPluginIds, writeSharedPluginState } from "./shared-plugins";
+import {
+  ATTACHMENT_UPLOAD_CONCURRENCY,
+  classifyPrivateLocalChange,
+  classifyPublicFolderDeletionPaths,
+  classifyPublicLocalChange,
+  groupRemoteDeletionPaths,
+  isPublicPluginConfigurationPath,
+  mergePendingPublicMove,
+  pushWithNonFastForwardRetry,
+  runWithConcurrency,
+  shouldCommitManagedChanges,
+  shouldMaterializeRemoteAttachment,
+  shouldNormalizeMovedAttachment,
+  shouldProtectMismatchedLocalAttachment,
+  shouldPublishPrivateDraftRename,
+  shouldTrackPrivateSyncEvent,
+  shouldTrackVaultEvent,
+  takePendingPaths,
+  type PublicFolderDeletionPaths,
+  type RemoteDeletionDecision,
+  type RemoteDeletionGroups,
+  type RemoteReconciliationResult
+} from "./sync-policy";
+import {
+  planPrivateDraftPublication,
+  planPublicNotePrivatization,
+  sha256VaultFile,
+  type MarkdownSnapshot,
+  type PrivateDraftAttachmentPlan,
+  type PrivateDraftPublicationPlan
+} from "./attachment-planner";
 
-const MAX_PUSH_RECONCILIATION_RETRIES = 2;
+export {
+  classifyPrivateLocalChange,
+  classifyPublicFolderDeletionPaths,
+  classifyPublicLocalChange,
+  groupRemoteDeletionPaths,
+  isPublicPluginConfigurationPath,
+  mergePendingPublicMove,
+  pushWithNonFastForwardRetry,
+  shouldCommitManagedChanges,
+  shouldMaterializeRemoteAttachment,
+  shouldNormalizeMovedAttachment,
+  shouldProtectMismatchedLocalAttachment,
+  shouldPublishPrivateDraftRename,
+  shouldTrackPrivateSyncEvent,
+  shouldTrackVaultEvent,
+  takePendingPaths,
+  planPrivateDraftPublication,
+  planPublicNotePrivatization,
+  type MarkdownSnapshot,
+  type PrivateDraftAttachmentPlan,
+  type PrivateDraftPublicationPlan,
+  type PublicFolderDeletionPaths,
+  type RemoteDeletionDecision,
+  type RemoteDeletionGroups,
+  type RemoteReconciliationResult
+};
+
 const SHARED_PLUGIN_POLL_INTERVAL_MS = 15_000;
 const SHARED_PLUGIN_FORCE_CONTENT_CHECK_EVERY = 20;
 /** Initial full imports should survive a short-lived object-store refusal. */
@@ -30,6 +86,7 @@ const SETTLED_REMOTE_ATTACHMENT_EVENT_TTL_MS = 10_000;
 function isVaultFile(value: unknown): value is TFile {
   return typeof TFile === "function" && value instanceof TFile;
 }
+
 export interface SyncCallbacks {
   onSnapshot(snapshot: SyncSnapshot): void;
   onNotice(message: string): void;
@@ -55,34 +112,6 @@ export interface RemoteClearResult {
   deletedGitBranch: boolean;
 }
 
-/** Deletions have materially different user impact: knowledge content versus team environment. */
-export interface RemoteDeletionGroups {
-  knowledgePaths: string[];
-  configurationPaths: string[];
-  /** Folder roots captured by Obsidian's delete event, for whole-folder undo. */
-  folders: string[];
-  moves: PendingPublicMove[];
-}
-
-/** Shared plugin files and their team-wide enablement/rule state affect every member. */
-export function isPublicPluginConfigurationPath(path: string, configDir: string): boolean {
-  const normalized = normalizeVaultPath(path);
-  return isConfigPath(normalized, configDir)
-    || normalized === ".gitignore"
-    || normalized === SHARED_PLUGIN_STATE_PATH;
-}
-
-export interface RemoteDeletionDecision {
-  confirmed: boolean;
-  /** Deleted paths selected for restoration from the current Git HEAD. */
-  restorePaths: string[];
-}
-
-export interface PublicFolderDeletionPaths {
-  managedPaths: string[];
-  assetPaths: string[];
-}
-
 interface AttachmentPlan {
   sourcePath: string;
   targetPath: string;
@@ -102,21 +131,6 @@ interface AttachmentMaterializationOptions {
   targetPaths?: ReadonlySet<string>;
 }
 
-const ATTACHMENT_UPLOAD_CONCURRENCY = 4;
-
-async function runWithConcurrency<T>(items: readonly T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {
-  if (!items.length) return;
-  const concurrency = Math.max(1, Math.min(limit, items.length));
-  let index = 0;
-  const runners = Array.from({ length: concurrency }, async () => {
-    while (index < items.length) {
-      const current = items[index++];
-      await worker(current);
-    }
-  });
-  await Promise.all(runners);
-}
-
 interface DeferredAttachmentDownload {
   path: string;
   entry: AssetManifestEntry;
@@ -129,295 +143,6 @@ interface SettledRemoteAttachmentWrite {
   expiresAt: number;
   /** A rename event is normally consumed immediately; allow one later change event. */
   remainingEvents: number;
-}
-
-export interface MarkdownSnapshot {
-  path: string;
-  content: string;
-}
-
-export interface PrivateDraftAttachmentPlan {
-  sourcePath: string;
-  targetPath: string;
-  data: ArrayBuffer;
-  createTarget: boolean;
-  removeSource: boolean;
-}
-
-export interface PrivateDraftPublicationPlan {
-  markdown: string;
-  attachments: PrivateDraftAttachmentPlan[];
-}
-
-export function classifyPublicLocalChange(path: string, configDir: string): LocalChangeCategory {
-  const normalized = normalizeVaultPath(path);
-  if (normalized === MANIFEST_PATH) return "attachments";
-  if (normalized === ".gitignore" || normalized === FILE_AUTHORS_PATH || normalized === SHARED_PLUGIN_STATE_PATH
-    || isConfigPath(normalized, configDir)) return "settings";
-  if (normalized.endsWith(".md")) return "documents";
-  return "other";
-}
-
-export function groupRemoteDeletionPaths(paths: readonly string[], configDir: string, folders: readonly string[] = []): RemoteDeletionGroups {
-  const knowledgePaths: string[] = [];
-  const configurationPaths: string[] = [];
-  for (const candidate of [...new Set(paths.map(normalizeVaultPath).filter(Boolean))].sort()) {
-    if (candidate === ".gitignore" || candidate === FILE_AUTHORS_PATH || candidate === SHARED_PLUGIN_STATE_PATH
-      || isConfigPath(candidate, configDir)) configurationPaths.push(candidate);
-    else knowledgePaths.push(candidate);
-  }
-  const allPaths = new Set([...knowledgePaths, ...configurationPaths]);
-  const normalizedFolders = [...new Set(folders.map(normalizeVaultPath).filter(Boolean))]
-    .filter((folder) => [...allPaths].some((path) => path === folder || path.startsWith(`${folder}/`)))
-    .sort();
-  return { knowledgePaths, configurationPaths, folders: normalizedFolders, moves: [] };
-}
-
-/** Coalesce a chain such as A → B → C into one user-visible A → C move. */
-export function mergePendingPublicMove(moves: readonly PendingPublicMove[], sourcePath: string, targetPath: string): PendingPublicMove[] {
-  const from = normalizeVaultPath(sourcePath);
-  const to = normalizeVaultPath(targetPath);
-  if (!from || !to || from === to) return [...moves];
-  const next = new Map(moves.map((move) => [move.from, move]));
-  let origin = from;
-  for (const move of next.values()) {
-    if (move.to === from) {
-      origin = move.from;
-      next.delete(move.from);
-      break;
-    }
-  }
-  next.set(origin, { from: origin, to });
-  return [...next.values()].filter((move) => move.from !== move.to).sort((left, right) => left.from.localeCompare(right.from));
-}
-
-/** Classify a deleted folder's already-indexed descendants in one batch. */
-export function classifyPublicFolderDeletionPaths(paths: readonly string[], configDir: string, sharedPluginIds: readonly string[]): PublicFolderDeletionPaths {
-  const managedPaths: string[] = [];
-  const assetPaths: string[] = [];
-  for (const path of [...new Set(paths.map(normalizeVaultPath).filter(Boolean))].sort()) {
-    if (isAssetPath(path)) assetPaths.push(path);
-    else if (isManagedPath(path, configDir, sharedPluginIds)) managedPaths.push(path);
-  }
-  return { managedPaths, assetPaths };
-}
-
-export function classifyPrivateLocalChange(relativePath: string): LocalChangeCategory {
-  const normalized = normalizeVaultPath(relativePath);
-  if (isPrivateAssetPath(`${PRIVATE_FOLDER}/${normalized}`)) return "attachments";
-  if (normalized.endsWith(".md")) return "documents";
-  return "other";
-}
-
-type AttachmentReferenceCollector = (markdown: string, sourcePath: string) => string[];
-
-async function sha256VaultFile(vault: BinaryVault, path: string, size: number): Promise<string> {
-  const hasher = await createSHA256();
-  hasher.init();
-  await readVaultInChunks(vault, path, size, async (chunk) => {
-    hasher.update(new Uint8Array(chunk));
-  });
-  return hasher.digest();
-}
-
-async function planAttachmentTransfer(
-  vault: BinaryVault,
-  markdown: string,
-  originalPath: string,
-  currentPath: string,
-  otherNotes: readonly MarkdownSnapshot[],
-  collectReferences: AttachmentReferenceCollector,
-  targetForHash: (hash: string, extension?: string) => string,
-  sourceLabel: string,
-  targetLabel: string
-): Promise<PrivateDraftPublicationPlan> {
-  const referenced = new Set([
-    ...collectReferences(markdown, originalPath),
-    ...collectReferences(markdown, currentPath)
-  ]);
-  const shared = new Set<string>();
-  for (const note of otherNotes) {
-    for (const path of collectReferences(note.content, note.path)) shared.add(path);
-  }
-
-  const attachments: PrivateDraftAttachmentPlan[] = [];
-  let rewritten = markdown;
-  for (const sourcePath of [...referenced].sort()) {
-    const source = await vault.stat(sourcePath);
-    if (!source || source.type !== "file") throw new Error(`${sourceLabel}附件不存在：${sourcePath}`);
-    const data = await vault.read(sourcePath);
-    const hash = await sha256Hex(data);
-    const filename = sourcePath.split("/").pop() ?? "";
-    const dot = filename.lastIndexOf(".");
-    const extension = dot > 0 ? filename.slice(dot + 1) : undefined;
-    const targetPath = targetForHash(hash, extension);
-    const target = await vault.stat(targetPath);
-    let createTarget = true;
-    if (target) {
-      if (target.type !== "file") throw new Error(`${targetLabel}附件路径无法使用：${targetPath}`);
-      const targetData = await vault.read(targetPath);
-      if (targetData.byteLength !== data.byteLength || await sha256Hex(targetData) !== hash) {
-        throw new Error(`${targetLabel}哈希附件与${sourceLabel}附件内容不一致：${targetPath}`);
-      }
-      createTarget = false;
-    }
-    attachments.push({ sourcePath, targetPath, data, createTarget, removeSource: !shared.has(sourcePath) });
-    rewritten = rewriteAssetReferences(rewritten, currentPath, sourcePath, targetPath, originalPath);
-    rewritten = rewriteAssetReferences(rewritten, currentPath, sourcePath, targetPath, currentPath);
-  }
-
-  const remaining = new Set([
-    ...collectReferences(rewritten, originalPath),
-    ...collectReferences(rewritten, currentPath)
-  ]);
-  for (const sourcePath of referenced) {
-    if (remaining.has(sourcePath)) throw new Error(`无法改写${sourceLabel}附件链接：${sourcePath}`);
-  }
-  return { markdown: rewritten, attachments };
-}
-
-/**
- * Builds a complete publication plan without changing the Vault. All private
- * attachment bytes and existing public destinations are verified up front so
- * the caller can safely materialize the plan before exposing the Markdown.
- */
-export async function planPrivateDraftPublication(
-  vault: BinaryVault,
-  markdown: string,
-  originalPath: string,
-  currentPath: string,
-  otherPrivateNotes: readonly MarkdownSnapshot[]
-): Promise<PrivateDraftPublicationPlan> {
-  return planAttachmentTransfer(
-    vault,
-    markdown,
-    originalPath,
-    currentPath,
-    otherPrivateNotes,
-    collectPrivateAttachmentReferences,
-    assetPathForHash,
-    "私人",
-    "公共"
-  );
-}
-
-export async function planPublicNotePrivatization(
-  vault: BinaryVault,
-  markdown: string,
-  originalPath: string,
-  currentPath: string,
-  otherPublicNotes: readonly MarkdownSnapshot[]
-): Promise<PrivateDraftPublicationPlan> {
-  return planAttachmentTransfer(
-    vault,
-    markdown,
-    originalPath,
-    currentPath,
-    otherPublicNotes,
-    collectMarkdownReferences,
-    (hash, extension) => `${PRIVATE_FOLDER}/${assetPathForHash(hash, extension)}`,
-    "公共",
-    "私人"
-  );
-}
-
-export interface RemoteReconciliationResult {
-  conflicts: string[];
-  deferred: boolean;
-}
-
-export async function pushWithNonFastForwardRetry(
-  push: () => Promise<void>,
-  reconcile: (attempt: number, maximum: number) => Promise<RemoteReconciliationResult>,
-  maximumRetries = MAX_PUSH_RECONCILIATION_RETRIES
-): Promise<RemoteReconciliationResult> {
-  let retries = 0;
-  while (true) {
-    try {
-      await push();
-      return { conflicts: [], deferred: false };
-    } catch (error) {
-      if (!isPushReconciliationError(error) || retries >= maximumRetries) throw error;
-      retries += 1;
-      const result = await reconcile(retries, maximumRetries);
-      if (result.conflicts.length || result.deferred) return result;
-    }
-  }
-}
-
-export function shouldMaterializeRemoteAttachment(previous: AssetManifestEntry | undefined, current: AssetManifestEntry, localFileExists: boolean): boolean {
-  return !localFileExists || !previous || previous.sha256 !== current.sha256 || previous.size !== current.size;
-}
-
-export function shouldProtectMismatchedLocalAttachment(
-  localFileExists: boolean,
-  uploadedBy: string,
-  uploadedFrom: string | undefined,
-  installationId: string,
-  username: string
-): boolean {
-  if (!localFileExists) return false;
-  // New manifest entries carry a durable installation identity. Only legacy
-  // entries without that field fall back to the mutable Git display name.
-  return uploadedFrom ? uploadedFrom === installationId : uploadedBy === username;
-}
-
-export function shouldTrackVaultEvent(path: string, configDir: string, sharedPluginIds: readonly string[]): boolean {
-  const normalized = normalizeVaultPath(path);
-  return normalized !== MANIFEST_PATH
-    && !isPrivatePath(normalized)
-    && (isAssetPath(normalized) || isManagedPath(normalized, configDir, sharedPluginIds));
-}
-
-/** Private Vault events are local-only unless the optional private sync is enabled. */
-export function shouldTrackPrivateSyncEvent(settings: Pick<TeamCoreSettings, "privateSyncEnabled">): boolean {
-  return settings.privateSyncEnabled;
-}
-
-/**
- * Vault events and internal writers already identify every managed change in
- * a normal cycle. Use those signals to avoid a redundant whole-vault status
- * scan before staging; the staging operation itself still performs the one
- * authoritative scan when a commit is actually required.
- */
-export function shouldCommitManagedChanges(signals: {
-  pendingNotes: number;
-  attachmentsChanged: boolean;
-  gitignoreChanged: boolean;
-  sharedPluginStateChanged: boolean;
-  recoveryCommitPending?: boolean;
-}): boolean {
-  return signals.pendingNotes > 0
-    || signals.attachmentsChanged
-    || signals.gitignoreChanged
-    || signals.sharedPluginStateChanged
-    || Boolean(signals.recoveryCommitPending);
-}
-
-export function shouldPublishPrivateDraftRename(
-  previousPath: string,
-  currentPath: string,
-  extension: string,
-  configDir: string,
-  sharedPluginIds: readonly string[]
-): boolean {
-  return extension === "md"
-    && isPrivatePath(previousPath)
-    && isManagedPath(currentPath, configDir, sharedPluginIds);
-}
-
-export function takePendingPaths(pending: Set<string>): Set<string> {
-  const snapshot = new Set(pending);
-  for (const path of snapshot) pending.delete(path);
-  return snapshot;
-}
-
-export function shouldNormalizeMovedAttachment(previousPath: string, currentPath: string, configDir: string): boolean {
-  const previous = normalizeVaultPath(previousPath);
-  const current = normalizeVaultPath(currentPath);
-  return (isAssetPath(previous) || isPrivateAssetPath(previous))
-    && !isConfigPath(current, configDir)
-    && isManagedPath(current, configDir);
 }
 
 export class SyncCoordinator {
