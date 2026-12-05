@@ -323,7 +323,7 @@ function basename(path: string): string {
   return clean.slice(clean.lastIndexOf("/") + 1);
 }
 
-export function createGitFs(vault: BinaryVault) {
+export function createGitFs(vault: BinaryVault, shouldPruneAssetsDir?: () => boolean) {
   const read = async (path: string, options?: { encoding?: string }): Promise<string | Uint8Array> => {
     try {
       const data = await vault.read(cleanPath(path));
@@ -346,8 +346,13 @@ export function createGitFs(vault: BinaryVault) {
       mkdir: (path: string) => vault.mkdir(cleanPath(path)),
       rename: (from: string, to: string) => vault.rename(cleanPath(from), cleanPath(to)),
       readdir: async (path: string) => {
-        const listed = await vault.list(cleanPath(path));
-        return [...(listed.files ?? []), ...(listed.folders ?? [])].map(basename);
+        const cleaned = cleanPath(path);
+        const listed = await vault.list(cleaned === "." ? "" : cleaned);
+        const names = [...(listed.files ?? []), ...(listed.folders ?? [])].map(basename);
+        if ((!cleaned || cleaned === ".") && shouldPruneAssetsDir?.()) {
+          return names.filter((name) => name !== "assets");
+        }
+        return names;
       },
       stat: async (path: string) => {
         const value = await vault.stat(cleanPath(path));
@@ -393,6 +398,7 @@ export function createGitFs(vault: BinaryVault) {
 
 export class GitRepository {
   readonly fs;
+  private pruneAssetsOnRootReaddir = false;
   private readonly http: ReturnType<typeof createGitHttp>;
   /** Git trees are immutable; reuse security validation within one operation. */
   private readonly validatedManagedTrees = new Map<string, { files: string[]; sharedPluginIds: string[] }>();
@@ -403,7 +409,7 @@ export class GitRepository {
     private readonly configDir: string,
     private readonly sharedPluginIds: readonly string[] = []
   ) {
-    this.fs = createGitFs(vault);
+    this.fs = createGitFs(vault, () => this.pruneAssetsOnRootReaddir);
     this.http = createGitHttp(logger);
   }
 
@@ -1849,23 +1855,38 @@ export class GitRepository {
 
   private async publicStatusMatrix(paths?: readonly string[]): Promise<Array<[string, number, number, number]>> {
     if (paths) {
-      const filepaths = [...new Set(paths.map(normalizeVaultPath).filter(Boolean))];
+      const filepaths = [...new Set(paths.map(normalizeVaultPath).filter(Boolean))].filter((path) => !isPrivatePath(path));
+      if (!filepaths.length) return [];
       return git.statusMatrix({ fs: this.fs, dir: "", filepaths, filter: (filepath) => !isPrivatePath(normalizeVaultPath(filepath)) });
     }
     const root = await this.vault.list("").catch(() => ({ files: [], folders: [] }));
     const indexed = await git.listFiles({ fs: this.fs, dir: "" }).catch(() => [] as string[]);
     const headed = await git.listFiles({ fs: this.fs, dir: "", ref: "HEAD" }).catch(() => [] as string[]);
+    const trackedAssets = new Set<string>(
+      [...indexed, ...headed].map(normalizeVaultPath).filter((path) => isAssetPath(path))
+    );
     const roots = [...(root.files ?? []), ...(root.folders ?? []), ...indexed, ...headed]
       .map(normalizeVaultPath)
       .map((path) => path.split("/", 1)[0])
-      .filter((path) => path && !isPrivatePath(path) && path !== ".git");
-    const filepaths = [...new Set(roots)].sort();
-    return git.statusMatrix({
-      fs: this.fs,
-      dir: "",
-      filepaths: filepaths.length ? filepaths : [".team"],
-      filter: (filepath) => !isPrivatePath(normalizeVaultPath(filepath))
-    });
+      .filter((path) => path && !isPrivatePath(path) && path !== ".git" && path !== "assets");
+    const filepaths = [...new Set([...roots, ...trackedAssets])].sort();
+    const prevPrune = this.pruneAssetsOnRootReaddir;
+    this.pruneAssetsOnRootReaddir = trackedAssets.size === 0;
+    try {
+      return await git.statusMatrix({
+        fs: this.fs,
+        dir: "",
+        filepaths: filepaths.length ? filepaths : [".team"],
+        filter: (filepath) => {
+          const normalized = normalizeVaultPath(filepath);
+          if (isPrivatePath(normalized)) return false;
+          if (normalized === "assets" || isAssetPath(normalized)) return trackedAssets.has(normalized) || (normalized === "assets" && trackedAssets.size > 0);
+          return true;
+        }
+      });
+    } finally {
+      this.pruneAssetsOnRootReaddir = prevPrune;
+    }
   }
 
   /** Clear pre-existing staged executable-bit noise after opting out of file modes. */

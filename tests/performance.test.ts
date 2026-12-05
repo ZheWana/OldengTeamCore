@@ -1,0 +1,126 @@
+import { describe, expect, it } from "vitest";
+import { DEFAULT_SETTINGS } from "../src/types";
+import { mergeSettings } from "../src/config";
+import { GitRepository } from "../src/git";
+import { normalizeVaultPath, type BinaryVault } from "../src/vault";
+
+const silentLogger = { debug: () => {}, warn: () => {}, error: () => {} };
+
+function createTrackedVault() {
+  const files = new Map<string, Uint8Array>();
+  const folders = new Set<string>([""]);
+  const listCalls: string[] = [];
+
+  const addParents = (p: string) => {
+    const parts = normalizeVaultPath(p).split("/").slice(0, -1);
+    let cur = "";
+    for (const part of parts) {
+      cur = cur ? `${cur}/${part}` : part;
+      folders.add(cur);
+    }
+  };
+
+  const vault: BinaryVault & { listCalls: string[]; writeText: (p: string, t: string) => Promise<void> } = {
+    listCalls,
+    async read(p: string) {
+      const data = files.get(normalizeVaultPath(p));
+      if (!data) throw new Error(`ENOENT: ${p}`);
+      return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
+    },
+    async write(p: string, data: ArrayBuffer) {
+      const key = normalizeVaultPath(p);
+      addParents(key);
+      files.set(key, new Uint8Array(data.slice(0)));
+    },
+    async writeText(p: string, text: string) {
+      const encoded = new TextEncoder().encode(text);
+      await this.write(p, encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength) as ArrayBuffer);
+    },
+    async append(p: string, data: ArrayBuffer) {
+      const key = normalizeVaultPath(p);
+      const prev = files.get(key) ?? new Uint8Array(0);
+      const next = new Uint8Array(prev.byteLength + data.byteLength);
+      next.set(prev, 0);
+      next.set(new Uint8Array(data), prev.byteLength);
+      addParents(key);
+      files.set(key, next);
+    },
+    async exists(p: string) {
+      const key = normalizeVaultPath(p);
+      return files.has(key) || folders.has(key);
+    },
+    async stat(p: string) {
+      const key = normalizeVaultPath(p);
+      const data = files.get(key);
+      if (data) return { type: "file" as const, size: data.byteLength, mtime: Date.now() };
+      if (folders.has(key)) return { type: "folder" as const, size: 0, mtime: Date.now() };
+      return null;
+    },
+    async list(p: string) {
+      const prefix = normalizeVaultPath(p);
+      listCalls.push(prefix);
+      const prefixSlash = prefix ? `${prefix}/` : "";
+      const outFiles = new Set<string>();
+      const outFolders = new Set<string>();
+      for (const key of files.keys()) {
+        if (!key.startsWith(prefixSlash)) continue;
+        const rest = key.slice(prefixSlash.length);
+        if (!rest) continue;
+        const slash = rest.indexOf("/");
+        if (slash === -1) outFiles.add(key);
+        else outFolders.add(`${prefixSlash}${rest.slice(0, slash)}`);
+      }
+      for (const folder of folders) {
+        if (!folder || folder === prefix || !folder.startsWith(prefixSlash)) continue;
+        const rest = folder.slice(prefixSlash.length);
+        if (!rest.includes("/")) outFolders.add(folder);
+      }
+      return { files: [...outFiles].sort(), folders: [...outFolders].sort() };
+    },
+    async mkdir(p: string) {
+      const key = normalizeVaultPath(p);
+      if (!key) return;
+      addParents(key);
+      folders.add(key);
+    },
+    async remove(p: string) {
+      const key = normalizeVaultPath(p);
+      files.delete(key);
+      folders.delete(key);
+    },
+    async rename(from: string, to: string) {
+      const src = normalizeVaultPath(from);
+      const dst = normalizeVaultPath(to);
+      const data = files.get(src);
+      if (!data) throw new Error(`ENOENT: ${src}`);
+      addParents(dst);
+      files.set(dst, data);
+      files.delete(src);
+    }
+  };
+  return vault;
+}
+
+describe("Performance pruning and lazyAttachments settings", () => {
+  it("persists lazyAttachments while defaulting legacy configs to false", () => {
+    expect(mergeSettings({ gitUsername: "wangzhe" }).lazyAttachments).toBe(false);
+    expect(mergeSettings({ lazyAttachments: true }).lazyAttachments).toBe(true);
+  });
+
+  it("prunes assets/ directory during publicStatusMatrix when no legacy asset is tracked", async () => {
+    const vault = createTrackedVault();
+    const repo = new GitRepository(vault, { ...DEFAULT_SETTINGS, gitUsername: "wangzhe" }, silentLogger, ".obsidian");
+    await repo.init();
+    await vault.writeText(".gitignore", "assets/\n私人笔记/\n");
+    await vault.writeText("notes/a.md", "# A\n");
+    for (let i = 0; i < 20; i++) {
+      await vault.writeText(`assets/pic-${i}.png`, `binary-${i}`);
+    }
+    await repo.commit("init");
+
+    vault.listCalls.length = 0;
+    const changes = await repo.listPublicWorktreeChanges();
+    expect(changes).toEqual([]);
+    expect(vault.listCalls.some((dir) => dir === "assets" || dir.startsWith("assets/"))).toBe(false);
+  });
+});

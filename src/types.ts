@@ -79,6 +79,8 @@ export interface TeamCoreSettings {
    * the knowledge base into plugin settings.
    */
   publicSyncTransaction?: PublicSyncTransaction;
+  /** Download remote attachments on demand when opening a note instead of eagerly during sync. */
+  lazyAttachments: boolean;
 }
 
 export const DEFAULT_SETTINGS: TeamCoreSettings = {
@@ -115,7 +117,8 @@ export const DEFAULT_SETTINGS: TeamCoreSettings = {
   pendingDeletionPaths: [],
   pendingDeletionFolders: [],
   pendingPublicMoves: [],
-  publicSyncTransaction: undefined
+  publicSyncTransaction: undefined,
+  lazyAttachments: false
 };
 
 export interface PendingPublicMove {

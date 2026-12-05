@@ -1108,7 +1108,8 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       ]),
       this.group("公共附件存储", this.attachmentStorageDefinitions()),
       this.group("同步", [
-        this.toggleDefinition("启用自动同步", "autoSync"),
+        this.toggleDefinition("启用自动同步", "autoSync", "关闭后不会因保存自动同步，只能通过“立即同步”手动执行。"),
+        this.toggleDefinition("按需下载附件", "lazyAttachments", "开启后仅在打开笔记时自动拉取缺失附件，大幅降低移动端与大库同步耗时。"),
         this.autoSyncIdleDefinition(),
         this.remoteOverwriteDefinition()
       ]),
@@ -1143,6 +1144,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     this.addAttachmentMigrationAction(new Setting(containerEl).setName("迁移已有附件到当前存储").setDesc("切换公共附件存储后执行。会复制清单中的全部附件到当前存储，不修改 Git、Markdown 或旧存储。"));
     new Setting(containerEl).setName("同步").setHeading();
     this.addToggleControl(new Setting(containerEl).setName("启用自动同步").setDesc("关闭后不会因保存自动同步，只能通过“立即同步”手动执行。"), "autoSync");
+    this.addToggleControl(new Setting(containerEl).setName("按需下载附件").setDesc("开启后仅在打开笔记时自动拉取缺失附件，大幅降低移动端与大库同步耗时。"), "lazyAttachments");
     this.addAutoSyncIdleControl(new Setting(containerEl));
     this.addRemoteOverwriteEntry(new Setting(containerEl).setName("重置本地并重新同步"));
     this.renderPrivateSyncSettings(containerEl);
@@ -1171,10 +1173,10 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     };
   }
 
-  private toggleDefinition(name: string, key: "autoSync"): SettingDefinition {
+  private toggleDefinition(name: string, key: "autoSync" | "lazyAttachments", desc: string): SettingDefinition {
     return {
       name,
-      desc: "关闭后不会因保存自动同步，只能通过“立即同步”手动执行。",
+      desc,
       aliases: [String(key)],
       render: (setting) => this.addToggleControl(setting, key)
     };
@@ -1545,7 +1547,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     });
   }
 
-  private addToggleControl(setting: Setting, key: "autoSync"): void {
+  private addToggleControl(setting: Setting, key: "autoSync" | "lazyAttachments"): void {
     setting.addToggle((component) => {
       component.setValue(this.teamPlugin.teamCoreSettings[key]);
       component.onChange(async (value) => {

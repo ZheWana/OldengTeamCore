@@ -98,6 +98,23 @@ interface AttachmentMaterializationOptions {
   deferRetryableFailures?: boolean;
   /** Internal test seam; production uses bounded exponential backoff. */
   retryDelaysMs?: readonly number[];
+  /** Optional subset of manifest asset paths to materialize on demand. */
+  targetPaths?: ReadonlySet<string>;
+}
+
+const ATTACHMENT_UPLOAD_CONCURRENCY = 4;
+
+async function runWithConcurrency<T>(items: readonly T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {
+  if (!items.length) return;
+  const concurrency = Math.max(1, Math.min(limit, items.length));
+  let index = 0;
+  const runners = Array.from({ length: concurrency }, async () => {
+    while (index < items.length) {
+      const current = items[index++];
+      await worker(current);
+    }
+  });
+  await Promise.all(runners);
 }
 
 interface DeferredAttachmentDownload {
@@ -1468,9 +1485,11 @@ export class SyncCoordinator {
       this.startProgress("检查远端附件", 1);
       const remoteManifest = await readManifest(vault);
       this.advanceProgress(MANIFEST_PATH);
-      await this.materializeRemoteAttachments(createEmptyManifest(), remoteManifest, {
-        deferRetryableFailures: true
-      });
+      if (!this.settings().lazyAttachments) {
+        await this.materializeRemoteAttachments(createEmptyManifest(), remoteManifest, {
+          deferRetryableFailures: true
+        });
+      }
       this.startProgress("整理本地目录", 1);
       await pruneEmptyManagedFolders(vault, this.app.vault.configDir);
       this.advanceProgress();
@@ -2064,7 +2083,12 @@ export class SyncCoordinator {
       manifestAfterRemote = retainedManifest;
     }
     const attachmentsStartedAt = Date.now();
-    await this.materializeRemoteAttachments(manifestBeforeRemote, manifestAfterRemote);
+    if (this.settings().lazyAttachments) {
+      const active = this.app.workspace.getActiveFile();
+      if (active) await this.ensureAttachmentsForFile(active);
+    } else {
+      await this.materializeRemoteAttachments(manifestBeforeRemote, manifestAfterRemote);
+    }
     const pruneStartedAt = Date.now();
     await pruneEmptyManagedFolders(vault, this.app.vault.configDir);
     this.logger.debug("Remote merge reconciliation completed", {
@@ -2422,7 +2446,7 @@ export class SyncCoordinator {
       const attachmentStore = createAttachmentStore(this.settings(), this.logger);
       if (!attachmentStore.enabled()) throw new Error("公共附件对象存储配置不完整");
       this.startProgress("上传新附件", uploads.length);
-      for (const plan of uploads) {
+      await runWithConcurrency(uploads, ATTACHMENT_UPLOAD_CONCURRENCY, async (plan) => {
         const uploadStartedAt = Date.now();
         this.logger.debug("Attachment upload started", { path: plan.sourcePath, hash: plan.hash, size: plan.size, mime: plan.mime });
         if (plan.size > VAULT_TRANSFER_CHUNK_SIZE) {
@@ -2437,7 +2461,7 @@ export class SyncCoordinator {
         }
         this.logger.debug("Attachment upload completed", { path: plan.sourcePath, hash: plan.hash, size: plan.size, durationMs: Date.now() - uploadStartedAt });
         this.advanceProgress(plan.sourcePath);
-      }
+      });
     }
 
     const renames = new Map<string, string>();
@@ -2906,9 +2930,53 @@ export class SyncCoordinator {
     return changed;
   }
 
+  async ensureAttachmentsForFile(file: TFile): Promise<void> {
+    if (file.extension !== "md") return;
+    const vault = this.createVault();
+    const manifest = await readManifest(vault);
+    const refs = new Set<string>();
+    const resolved = this.app.metadataCache?.resolvedLinks?.[file.path];
+    if (resolved) {
+      for (const target of Object.keys(resolved)) {
+        const normalized = normalizeVaultPath(target);
+        if (isAssetPath(normalized) && normalized in manifest.files) refs.add(normalized);
+      }
+    }
+    const content = await this.app.vault.cachedRead(file).catch(() => "");
+    for (const ref of collectMarkdownReferences(content, file.path)) {
+      const normalized = normalizeVaultPath(ref);
+      if (isAssetPath(normalized) && normalized in manifest.files) refs.add(normalized);
+    }
+    if (!refs.size) return;
+    try {
+      await this.materializeRemoteAttachments(createEmptyManifest(), manifest, {
+        targetPaths: refs,
+        deferRetryableFailures: true
+      });
+    } finally {
+      this.progress = undefined;
+      this.callbacks.onSnapshot(this.snapshot());
+    }
+  }
+
+  async downloadAllAttachments(): Promise<void> {
+    const vault = this.createVault();
+    const manifest = await readManifest(vault);
+    try {
+      await this.materializeRemoteAttachments(createEmptyManifest(), manifest, {
+        deferRetryableFailures: true
+      });
+    } finally {
+      this.progress = undefined;
+      this.callbacks.onSnapshot(this.snapshot());
+    }
+  }
+
   private async materializeRemoteAttachments(before: AssetManifest, after: AssetManifest, options: AttachmentMaterializationOptions = {}): Promise<void> {
     this.pruneRemoteAttachmentIssues(after);
+    const targetPaths = options.targetPaths;
     const entries = Object.entries(after.files).filter(([path, entry]) => {
+      if (targetPaths && !targetPaths.has(path)) return false;
       const previous = before.files[path];
       const localFileExists = isVaultFile(this.app.vault.getAbstractFileByPath(path));
       return this.remoteAttachmentIssues.has(path) || shouldMaterializeRemoteAttachment(previous, entry, localFileExists);

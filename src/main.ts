@@ -111,6 +111,16 @@ export default class TeamCorePlugin extends Plugin {
     this.addCommand({ id: "overwrite-private-notes", name: "重置私人笔记并重新同步", callback: () => void this.confirmPrivateRemoteOverwrite() });
     this.addCommand({ id: "resolve-conflicts", name: "解决同步冲突", callback: () => void this.openConflictEditor() });
     this.addCommand({ id: "normalize-attachments", name: "规范化全部附件", callback: () => void this.coordinator.normalizeAllAttachments() });
+    this.addCommand({
+      id: "download-all-attachments",
+      name: "下载全部远端附件",
+      callback: () => {
+        new Notice("正在检查并下载远端附件…");
+        void this.coordinator.downloadAllAttachments()
+          .then(() => new Notice("远端附件已同步完成"))
+          .catch((error) => new Notice(`下载远端附件失败：${error instanceof Error ? error.message : String(error)}`));
+      }
+    });
     this.addCommand({ id: "migrate-public-attachments", name: "迁移已有公共附件到当前存储", callback: () => void this.migratePublicAttachments() });
     this.registerView(COMMIT_HISTORY_VIEW_TYPE, (leaf) => new TeamCoreCommitHistoryView(
       leaf,
@@ -155,7 +165,12 @@ export default class TeamCorePlugin extends Plugin {
       if (event.defaultPrevented) return;
       if (this.coordinator.handleEditorPaste(event, editor, info.file)) event.preventDefault();
     }));
-    this.registerEvent(this.app.workspace.on("file-open", () => void this.refreshNoteAuthors()));
+    this.registerEvent(this.app.workspace.on("file-open", (file) => {
+      void this.refreshNoteAuthors();
+      if (file instanceof TFile && this.teamCoreSettings.lazyAttachments) {
+        void this.coordinator.ensureAttachmentsForFile(file);
+      }
+    }));
     this.registerEvent(this.app.workspace.on("layout-change", () => void this.refreshNoteAuthors()));
     this.app.workspace.onLayoutReady(() => {
       this.registerEvent(this.app.vault.on("create", (file) => {

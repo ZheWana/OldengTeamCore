@@ -191,7 +191,8 @@ export function mergeSettings(data: unknown): TeamCoreSettings {
     pendingDeletionPaths: Array.isArray(input.pendingDeletionPaths) ? input.pendingDeletionPaths : DEFAULT_SETTINGS.pendingDeletionPaths,
     pendingDeletionFolders: Array.isArray(input.pendingDeletionFolders) ? input.pendingDeletionFolders : DEFAULT_SETTINGS.pendingDeletionFolders,
     pendingPublicMoves: Array.isArray(input.pendingPublicMoves) ? input.pendingPublicMoves : DEFAULT_SETTINGS.pendingPublicMoves,
-    publicSyncTransaction: normalizePublicSyncTransaction(input.publicSyncTransaction)
+    publicSyncTransaction: normalizePublicSyncTransaction(input.publicSyncTransaction),
+    lazyAttachments: typeof input.lazyAttachments === "boolean" ? input.lazyAttachments : DEFAULT_SETTINGS.lazyAttachments
   });
 }
 
@@ -289,7 +290,8 @@ function normalizeSettings(input: TeamCoreSettings): TeamCoreSettings {
       ? [...new Set(input.pendingDeletionFolders.filter((path): path is string => typeof path === "string").map(normalizeVaultPath).filter(Boolean))].sort()
       : [],
     pendingPublicMoves: normalizePendingPublicMoves(input.pendingPublicMoves),
-    publicSyncTransaction: normalizePublicSyncTransaction(input.publicSyncTransaction)
+    publicSyncTransaction: normalizePublicSyncTransaction(input.publicSyncTransaction),
+    lazyAttachments: typeof input.lazyAttachments === "boolean" ? input.lazyAttachments : false
   };
   try {
     return { ...merged, authorDisplayMappings: normalizeAuthorDisplayMappings(input.authorDisplayMappings) };
