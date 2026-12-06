@@ -60,8 +60,8 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       ]),
       this.group("公共附件存储", this.attachmentStorageDefinitions()),
       this.group("同步", [
-        this.toggleDefinition("启用自动同步", "autoSync", "关闭后不会因保存自动同步，只能通过“立即同步”手动执行。"),
-        this.toggleDefinition("按需下载附件", "lazyAttachments", "开启后仅在打开笔记时自动拉取缺失附件，大幅降低移动端与大库同步耗时。"),
+        this.toggleDefinition("启用自动同步", "autoSync", "开启后停笔一会儿会自动同步；关闭后需要你手动点右下角状态栏才会同步。"),
+        this.toggleDefinition("按需下载附件", "lazyAttachments", "默认开启。平时同步不会一次性下载所有历史大图，只有你点开带图笔记时才会自动加载，打开速度更快、更省空间。"),
         this.autoSyncIdleDefinition(),
         this.syncQuickActionsDefinition(),
         this.downloadAllAttachmentsDefinition(),
@@ -91,26 +91,26 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     this.addTextControl(new Setting(containerEl).setName("个人 username"), "gitUsername", false);
     this.addTextControl(new Setting(containerEl).setName("团队密码"), "gitPassword", true);
     new Setting(containerEl).setName("公共附件存储").setHeading();
-    this.addAttachmentProviderControl(new Setting(containerEl).setName("存储方式").setDesc("团队公共附件会以 sha-256 命名并存入此处。切换前请确保所有成员已导入相同配置。"));
+    this.addAttachmentProviderControl(new Setting(containerEl).setName("存储方式").setDesc("团队笔记里的图片和附件会存在这里。如果要换存储位置，记得通知大家一起同步新配置。"));
     if (this.teamPlugin.teamCoreSettings.attachmentStorageProvider === "webdav") {
-      this.addTextControl(new Setting(containerEl).setName("WebDAV 地址").setDesc("填写团队共享的 WebDAV collection 地址。插件会在其中自动创建公共附件目录。"), "attachmentWebdavUrl", false);
+      this.addTextControl(new Setting(containerEl).setName("WebDAV 地址").setDesc("填写团队共享的 WebDAV 目录地址，插件会自动在里面建好附件文件夹。"), "attachmentWebdavUrl", false);
       this.addTextControl(new Setting(containerEl).setName("WebDAV 用户名"), "attachmentWebdavUsername", false);
       this.addTextControl(new Setting(containerEl).setName("WebDAV 密码"), "attachmentWebdavPassword", true);
     } else {
       for (const [name, key, secret] of [["Endpoint", "s3Endpoint", false], ["Region", "s3Region", false], ["Bucket / Space", "s3Bucket", false], ["Prefix", "s3Prefix", false], ["Access Key", "s3AccessKey", true], ["Secret Key", "s3SecretKey", true]] as const) this.addTextControl(new Setting(containerEl).setName(name), key, secret);
     }
-    this.addAttachmentMigrationAction(new Setting(containerEl).setName("迁移已有附件到当前存储").setDesc("切换公共附件存储后执行。会复制清单中的全部附件到当前存储，不修改 Git、Markdown 或旧存储。"));
-    this.addNormalizeAttachmentsAction(new Setting(containerEl).setName("规范化全部附件").setDesc("扫描公共笔记并统一重命名与更新附件引用，适用于初次迁移或修复外部变更。"));
+    this.addAttachmentMigrationAction(new Setting(containerEl).setName("迁移已有附件到当前存储").setDesc("换了新的图片/附件存储后点这里，把以前的图片全部搬过去（不会删旧数据，也不改文章）。"));
+    this.addNormalizeAttachmentsAction(new Setting(containerEl).setName("规范化全部附件").setDesc("批量整理所有公共图片的名称和链接，只在初次迁移或图片乱了时点一下就行，平时不用点。"));
     new Setting(containerEl).setName("同步").setHeading();
-    this.addToggleControl(new Setting(containerEl).setName("启用自动同步").setDesc("关闭后不会因保存自动同步，只能通过“立即同步”手动执行。"), "autoSync");
-    this.addToggleControl(new Setting(containerEl).setName("按需下载附件").setDesc("开启后仅在打开笔记时自动拉取缺失附件，大幅降低移动端与大库同步耗时。"), "lazyAttachments");
+    this.addToggleControl(new Setting(containerEl).setName("启用自动同步").setDesc("开启后停笔一会儿会自动同步；关闭后需要你手动点右下角状态栏才会同步。"), "autoSync");
+    this.addToggleControl(new Setting(containerEl).setName("按需下载附件").setDesc("默认开启。平时同步不会一次性下载所有历史大图，只有你点开带图笔记时才会自动加载，打开速度更快、更省空间。"), "lazyAttachments");
     this.addAutoSyncIdleControl(new Setting(containerEl));
-    this.addSyncQuickActions(new Setting(containerEl).setName("快捷同步操作").setDesc("手动执行双向同步、拉取灵感收件箱或处理同步冲突。"));
-    this.addDownloadAllAttachmentsAction(new Setting(containerEl).setName("下载全部远端附件").setDesc("一次性把远端公共附件全部缓存到本机，便于离线浏览。"));
-    this.addCloneRemoteAction(new Setting(containerEl).setName("从远端知识库导入").setDesc("适用于新成员首次在空知识库中接入已有团队远端。"));
+    this.addSyncQuickActions(new Setting(containerEl).setName("快捷同步操作").setDesc("手动同步团队笔记、立刻拉取灵感收件箱，或打开冲突处理界面。"));
+    this.addDownloadAllAttachmentsAction(new Setting(containerEl).setName("下载全部远端附件").setDesc("一次性把云端所有历史图片和附件都下载到本机，方便断网离线浏览。"));
+    this.addCloneRemoteAction(new Setting(containerEl).setName("从远端知识库导入").setDesc("新成员首次加入时用：把团队现有的文章、图片和公共插件一次性导入这个空知识库。"));
     this.addRemoteOverwriteEntry(new Setting(containerEl).setName("重置本地并重新同步"));
     new Setting(containerEl).setName("团队视图").setHeading();
-    this.addTeamViewsActions(new Setting(containerEl).setName("打开团队视图").setDesc("快速打开团队看板、查看未同步的本地修改或浏览提交历史。"));
+    this.addTeamViewsActions(new Setting(containerEl).setName("打开团队视图").setDesc("快速查看团队最新更新动态、本机还没同步的改动，或翻看历史提交记录。"));
     this.renderPrivateSyncSettings(containerEl);
     this.renderAiBridgeSettings(containerEl);
     new Setting(containerEl).setName("团队公共插件").setHeading();
@@ -192,7 +192,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   private autoSyncIdleDefinition(): SettingDefinition {
     return {
       name: "无操作后同步",
-      desc: "任意公共修改都会重置倒计时；独立私人笔记同步使用同一等待时间。手动同步不等待。",
+      desc: "开启自动同步后，停笔超过设定秒数就会自动同步一次；手动点同步不用等。",
       aliases: ["自动同步窗口", "无操作", "秒后同步"],
       render: (setting) => this.addAutoSyncIdleControl(setting)
     };
@@ -210,7 +210,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   private remoteOverwriteDefinition(): SettingDefinition {
     return {
       name: "重置本地并重新同步",
-      desc: "保留远端，清空本地公共知识库和 Git 元数据，再从远端完整下载。",
+      desc: "本地改乱想重来时用：清空本机公共笔记并从云端重新拉一份最新的（不会影响云端，也不会动私人笔记；本机未同步的改动会丢失）。",
       aliases: ["清空本地", "覆盖导入", "强制导入", "重新同步整个仓库"],
       render: (setting) => this.addRemoteOverwriteEntry(setting)
     };
@@ -219,12 +219,12 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   private attachmentStorageDefinitions(): SettingDefinition[] {
     const definitions: SettingDefinition[] = [{
       name: "存储方式",
-      desc: "团队公共附件会以 sha-256 命名并存入此处。切换前请确保所有成员已导入相同配置。",
+      desc: "团队笔记里的图片和附件会存在这里。如果要换存储位置，记得通知大家一起同步新配置。",
       render: (setting) => this.addAttachmentProviderControl(setting)
     }];
     if (this.teamPlugin.teamCoreSettings.attachmentStorageProvider === "webdav") {
       definitions.push(
-        { name: "WebDAV 地址", desc: "填写团队共享的 WebDAV collection 地址。插件会自动创建公共附件目录。", render: (setting) => this.addTextControl(setting, "attachmentWebdavUrl", false) },
+        { name: "WebDAV 地址", desc: "填写团队共享的 WebDAV 目录地址，插件会自动在里面建好附件文件夹。", render: (setting) => this.addTextControl(setting, "attachmentWebdavUrl", false) },
         { name: "WebDAV 用户名", render: (setting) => this.addTextControl(setting, "attachmentWebdavUsername", false) },
         { name: "WebDAV 密码", render: (setting) => this.addTextControl(setting, "attachmentWebdavPassword", true) }
       );
@@ -235,12 +235,12 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     }
     definitions.push({
       name: "迁移已有附件到当前存储",
-      desc: "切换公共附件存储后执行。会复制清单中的全部附件到当前存储，不修改 Git、Markdown 或旧存储。",
+      desc: "换了新的图片/附件存储后点这里，把以前的图片全部搬过去（不会删旧数据，也不改文章）。",
       render: (setting) => this.addAttachmentMigrationAction(setting)
     });
     definitions.push({
       name: "规范化全部附件",
-      desc: "扫描公共笔记并统一重命名与更新附件引用，适用于初次迁移或修复外部变更。",
+      desc: "批量整理所有公共图片的名称和链接，只在初次迁移或图片乱了时点一下就行，平时不用点。",
       aliases: ["规范化附件", "整理附件"],
       render: (setting) => this.addNormalizeAttachmentsAction(setting)
     });
@@ -262,7 +262,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   private syncQuickActionsDefinition(): SettingDefinition {
     return {
       name: "快捷同步操作",
-      desc: "手动执行双向同步、拉取灵感收件箱或处理同步冲突。",
+      desc: "手动同步团队笔记、立刻拉取灵感收件箱，或打开冲突处理界面。",
       aliases: ["立即同步", "拉取灵感收件箱", "解决同步冲突"],
       render: (setting) => this.addSyncQuickActions(setting)
     };
@@ -283,7 +283,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   private downloadAllAttachmentsDefinition(): SettingDefinition {
     return {
       name: "下载全部远端附件",
-      desc: "一次性把远端公共附件全部缓存到本机，便于离线浏览。",
+      desc: "一次性把云端所有历史图片和附件都下载到本机，方便断网离线浏览。",
       aliases: ["离线附件", "缓存附件"],
       render: (setting) => this.addDownloadAllAttachmentsAction(setting)
     };
@@ -304,7 +304,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   private cloneRemoteDefinition(): SettingDefinition {
     return {
       name: "从远端知识库导入",
-      desc: "适用于新成员首次在空知识库中接入已有团队远端。",
+      desc: "新成员首次加入时用：把团队现有的文章、图片和公共插件一次性导入这个空知识库。",
       aliases: ["克隆远端", "首次导入"],
       render: (setting) => this.addCloneRemoteAction(setting)
     };
@@ -321,7 +321,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   private teamViewsDefinition(): SettingDefinition {
     return {
       name: "打开团队视图",
-      desc: "快速打开团队看板、查看未同步的本地修改或浏览提交历史。",
+      desc: "快速查看团队最新更新动态、本机还没同步的改动，或翻看历史提交记录。",
       aliases: ["团队看板", "本地修改", "提交历史"],
       render: (setting) => this.addTeamViewsActions(setting)
     };
@@ -343,19 +343,19 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     return [
       {
         name: "诊断日志",
-        desc: "遇到同步异常时可导出脱敏诊断日志或复制到剪贴板，发送给管理员排查。",
+        desc: "遇到报错或同步卡住时，点这里导出日志发给管理员排查（已自动隐藏密码和正文，不会泄露隐私）。",
         aliases: ["导出诊断日志", "复制诊断信息", "排错"],
         render: (setting) => this.addDiagnosticsActions(setting)
       },
       {
         name: "初始化并同步当前知识库",
-        desc: "仅限管理员创建全新的空远端仓库时使用；普通成员请使用“从远端知识库导入”。",
+        desc: "仅限管理员建新团队库时用；普通成员请点上面的「从远端知识库导入」。",
         aliases: ["初始化远端", "管理员建库"],
         render: (setting) => this.addInitializeRemoteAction(setting)
       },
       {
         name: "测试：清空远端 Git 与公共附件",
-        desc: "仅用于测试环境，会删除远端主分支和公共附件对象，并要求二次确认。生产库切勿点击。",
+        desc: "仅用于测试环境，会彻底清空云端测试数据（有二次确认）。正式团队知识库千万别点！",
         aliases: ["清空远端", "测试清空"],
         render: (setting) => this.addClearRemoteAction(setting)
       }
@@ -364,9 +364,9 @@ export class TeamCoreSettingTab extends PluginSettingTab {
 
   private renderMaintenanceSettings(container: HTMLElement): void {
     new Setting(container).setName("维护与诊断").setHeading();
-    this.addDiagnosticsActions(new Setting(container).setName("诊断日志").setDesc("遇到同步异常时可导出脱敏诊断日志或复制到剪贴板，发送给管理员排查。"));
-    this.addInitializeRemoteAction(new Setting(container).setName("初始化并同步当前知识库").setDesc("仅限管理员创建全新的空远端仓库时使用；普通成员请使用“从远端知识库导入”。"));
-    this.addClearRemoteAction(new Setting(container).setName("测试：清空远端 Git 与公共附件").setDesc("仅用于测试环境，会删除远端主分支和公共附件对象，并要求二次确认。生产库切勿点击。"));
+    this.addDiagnosticsActions(new Setting(container).setName("诊断日志").setDesc("遇到报错或同步卡住时，点这里导出日志发给管理员排查（已自动隐藏密码和正文，不会泄露隐私）。"));
+    this.addInitializeRemoteAction(new Setting(container).setName("初始化并同步当前知识库").setDesc("仅限管理员建新团队库时用；普通成员请点上面的「从远端知识库导入」。"));
+    this.addClearRemoteAction(new Setting(container).setName("测试：清空远端 Git 与公共附件").setDesc("仅用于测试环境，会彻底清空云端测试数据（有二次确认）。正式团队知识库千万别点！"));
   }
 
   private addDiagnosticsActions(setting: Setting): void {
@@ -405,7 +405,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   }
 
   private addRemoteOverwriteEntry(setting: Setting): void {
-    setting.setDesc("远端 Git 与公共附件存储保持不变；清空本地公共知识库和 Git 元数据后，从远端完整下载。请先备份。");
+    setting.setDesc("本地改乱想重来时用：清空本机公共笔记并从云端重新拉一份最新的（不会影响云端，也不会动私人笔记；本机未同步的改动会丢失）。");
     setting.addButton((button) => {
       button.setIcon("refresh-cw").setTooltip("重置本地并重新同步");
       button.buttonEl.appendText("清空并重新同步");
@@ -417,7 +417,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   private sharedPluginsDefinition(): SettingDefinition {
     return {
       name: "公共插件管理",
-      desc: "仅供负责维护团队插件配置的核心成员使用。",
+      desc: "管理全队统一同步的常用插件。修改会影响所有成员，调整前请先在群里说一声。",
       aliases: ["团队插件", "共享插件", "插件同步", "gitignore"],
       render: (setting) => this.addSharedPluginsEntry(setting)
     };
@@ -426,7 +426,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   private authorDisplayMappingsDefinition(): SettingDefinition {
     return {
       name: "Git 作者显示名称",
-      desc: "将 Git 历史中的原始作者名映射为本地显示名称，不修改 Git 提交。",
+      desc: "把英文拼音用户名显示成中文名字（比如 wangxiaoming → 王小明），只改显示，不影响历史记录。",
       aliases: ["作者映射", "用户名映射", "中文作者", "Git 作者"],
       render: (setting) => this.addAuthorDisplayMappingsEntry(setting)
     };
@@ -443,14 +443,14 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   private privateSyncDefinitions(): SettingDefinition[] {
     const definitions: SettingDefinition[] = [{
       name: "启用私人笔记多端同步",
-      desc: "默认关闭。开启后，“私人笔记/”会通过你自己的 WebDAV 或 S3 账号同步，不会进入团队 Git、团队公共附件存储或团队配置字符串。",
+      desc: "用你自己的网盘在多台设备间同步「私人笔记/」，和团队知识库完全隔开，队友看不到。",
       aliases: ["私人同步", "WebDAV", "私人 S3"],
       render: (setting) => this.addPrivateToggle(setting)
     }];
     if (!this.teamPlugin.teamCoreSettings.privateSyncEnabled) return definitions;
     definitions.push({
       name: "随公共知识库一并同步",
-      desc: "默认关闭。开启后，普通同步、初始化、远端导入和重置本地公共知识库会执行对应的私人笔记同步操作。",
+      desc: "开启后，平时点右下角同步团队笔记时，顺便把你的私人笔记也一起同步了。",
       render: (setting) => this.addPrivateFollowToggle(setting)
     });
     definitions.push({ name: "同步方式", render: (setting) => this.addPrivateProviderControl(setting) });
@@ -468,17 +468,17 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     definitions.push(this.privateTransferDefinition());
     definitions.push({
       name: "立即同步私人笔记",
-      desc: "仅同步“私人笔记/”，不会提交或拉取团队知识库。",
+      desc: "只同步「私人笔记/」，不会动团队公共笔记。",
       render: (setting) => this.addPrivateSyncAction(setting)
     });
     definitions.push({
       name: "从远端导入私人笔记",
-      desc: "只下载远端新增或更新的私人笔记，不向远端上传或删除文件。",
+      desc: "只把云端新写的私人笔记拉下来，不会覆盖或删除云端已有内容。",
       render: (setting) => this.addPrivatePullAction(setting)
     });
     definitions.push({
       name: "重置私人笔记并重新同步",
-      desc: "清空本地“私人笔记/”后从远端完整恢复，远端不会修改。",
+      desc: "清空本机「私人笔记/」，从你自己的网盘完整恢复一份（不影响云端）。",
       render: (setting) => this.addPrivateOverwriteAction(setting)
     });
     return definitions;
@@ -486,14 +486,14 @@ export class TeamCoreSettingTab extends PluginSettingTab {
 
   private renderPrivateSyncSettings(container: HTMLElement): void {
     new Setting(container).setName("私人笔记多端同步").setHeading();
-    const toggle = new Setting(container).setName("启用私人笔记多端同步").setDesc("默认关闭。开启后，“私人笔记/”会通过你自己的 WebDAV 或 S3 账号同步，不会进入团队 Git、团队公共附件存储或团队配置字符串。");
+    const toggle = new Setting(container).setName("启用私人笔记多端同步").setDesc("用你自己的网盘在多台设备间同步「私人笔记/」，和团队知识库完全隔开，队友看不到。");
     this.addPrivateToggle(toggle);
     if (!this.teamPlugin.teamCoreSettings.privateSyncEnabled) return;
-    this.addPrivateFollowToggle(new Setting(container).setName("随公共知识库一并同步").setDesc("默认关闭。开启后，普通同步、初始化、远端导入和重置本地公共知识库会执行对应的私人笔记同步操作。"));
-    const provider = new Setting(container).setName("同步方式").setDesc("仅同步“私人笔记/”目录。切换方式会重置本机同步快照，不会删除任何文件。");
+    this.addPrivateFollowToggle(new Setting(container).setName("随公共知识库一并同步").setDesc("开启后，平时点右下角同步团队笔记时，顺便把你的私人笔记也一起同步了。"));
+    const provider = new Setting(container).setName("同步方式").setDesc("选择用哪家网盘同步「私人笔记/」。切换方式不会删除任何已有笔记。");
     this.addPrivateProviderControl(provider);
     if (this.teamPlugin.teamCoreSettings.privateSyncProvider === "webdav") {
-      this.addPrivateTextControl(new Setting(container).setName("WebDAV 地址").setDesc("填写 WebDAV collection 地址，例如 nextcloud 的 WebDAV 文件目录。插件会在其中自动创建私人同步目录。"), "privateWebdavUrl", false);
+      this.addPrivateTextControl(new Setting(container).setName("WebDAV 地址").setDesc("填写你自己的 WebDAV 目录地址（如坚果云、nextcloud），插件会自动建好私人同步文件夹。"), "privateWebdavUrl", false);
       this.addPrivateTextControl(new Setting(container).setName("WebDAV 用户名"), "privateWebdavUsername", false);
       this.addPrivateTextControl(new Setting(container).setName("WebDAV 密码"), "privateWebdavPassword", true);
     } else {
@@ -502,13 +502,13 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       }
     }
     this.addPrivateTransferControl(new Setting(container).setName("私人笔记配置字符串"));
-    this.addPrivateSyncAction(new Setting(container).setName("立即同步私人笔记").setDesc("仅同步“私人笔记/”，不会提交或拉取团队知识库。"));
-    this.addPrivatePullAction(new Setting(container).setName("从远端导入私人笔记").setDesc("只下载远端新增或更新的私人笔记，不向远端上传或删除文件。"));
-    this.addPrivateOverwriteAction(new Setting(container).setName("重置私人笔记并重新同步").setDesc("清空本地“私人笔记/”后从远端完整恢复，远端不会修改。"));
+    this.addPrivateSyncAction(new Setting(container).setName("立即同步私人笔记").setDesc("只同步「私人笔记/」，不会动团队公共笔记。"));
+    this.addPrivatePullAction(new Setting(container).setName("从远端导入私人笔记").setDesc("只把云端新写的私人笔记拉下来，不会覆盖或删除云端已有内容。"));
+    this.addPrivateOverwriteAction(new Setting(container).setName("重置私人笔记并重新同步").setDesc("清空本机「私人笔记/」，从你自己的网盘完整恢复一份（不影响云端）。"));
   }
 
   private privateTransferDefinition(): SettingDefinition {
-    return { name: "私人笔记配置字符串", desc: "仅导入或导出你的私人 WebDAV/S3 设置，不包含团队配置或同步快照。", render: (setting) => this.addPrivateTransferControl(setting) };
+    return { name: "私人笔记配置字符串", desc: "方便在你的多台设备间快速复制私人网盘配置，不包含团队配置。内含密码，请妥善保管。", render: (setting) => this.addPrivateTransferControl(setting) };
   }
 
   private aiBridgeStatusDescription(): string {
@@ -516,7 +516,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     if (info.running && info.port) {
       return `运行中：127.0.0.1:${info.port}（仅本机回环访问，鉴权令牌保存在本机配置目录中）。`;
     }
-    return "默认开启，仅桌面端可用。开启后在本机 127.0.0.1 自动运行本地协议服务，供外部 AI 工具安全读写公共与私人笔记。";
+    return "仅电脑端可用。开启后，本机 AI 助手就能通过安全接口帮你查笔记、改文章和同步（不对外网开放）。";
   }
 
   private aiBridgeDefinitions(): SettingDefinition[] {
@@ -529,25 +529,25 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       },
       {
         name: "允许 AI 执行写操作与同步",
-        desc: "允许通过本地桥接修改作者归属、编辑私人笔记、将私人草稿发布到公共库以及触发安全同步。关闭后仅允许只读查询。",
+        desc: "开启后，AI 可以帮你改笔记、调作者并触发同步；关掉后 AI 只能看，不能改。",
         aliases: ["aiBridgeAllowWrite", "AI 写权限"],
         render: (setting) => this.addAiBridgeToggle(setting, "aiBridgeAllowWrite")
       },
       {
         name: "允许 AI 管理私人笔记",
-        desc: `默认开启。开启后，本地桥接允许读写与发布“${PRIVATE_FOLDER}/”目录内的笔记；关闭时私人笔记对 AI 完全不可见。`,
+        desc: `默认开启。开启后，AI 可以读写「${PRIVATE_FOLDER}/」里的草稿并帮你发布；关掉后私人笔记对 AI 完全隐身。`,
         aliases: ["aiBridgeAllowPrivateNotes", "私人笔记 AI"],
         render: (setting) => this.addAiBridgeToggle(setting, "aiBridgeAllowPrivateNotes")
       },
       {
         name: "Agent 公共规范",
-        desc: `编辑保存在 ${AGENTS_RULES_PATH} 并随团队同步的公共 Agent 规范；插件会自动写入本机 ${AGENTS_GUIDE_PATH} 的托管区块，区块外可保留个人规范。`,
+        desc: `编辑团队共用的 AI 写作与协作要求（保存在 ${AGENTS_RULES_PATH}），会自动同步给所有成员。`,
         aliases: ["AGENTS.md", "agents-rules", "Agent 公共规范"],
         render: (setting) => this.addAgentsRulesEntry(setting)
       },
       {
         name: "生成知识库 AI 规范与目录级配置",
-        desc: "重新生成本地 AI 规范文件与目录级桥接配置。",
+        desc: "手动重新生成本机 AI 规范与接入配置文件（平时启动插件会自动维护）。",
         aliases: ["AI 规范", "生成桥接配置"],
         render: (setting) => this.addGenerateAiWorkspaceAction(setting)
       }
@@ -572,22 +572,22 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       "aiBridgeEnabled"
     );
     this.addAiBridgeToggle(
-      new Setting(container).setName("允许 AI 执行写操作与同步").setDesc("允许通过本地桥接修改作者归属、编辑私人笔记、将私人草稿发布到公共库以及触发安全同步。关闭后仅允许只读查询。"),
+      new Setting(container).setName("允许 AI 执行写操作与同步").setDesc("开启后，AI 可以帮你改笔记、调作者并触发同步；关掉后 AI 只能看，不能改。"),
       "aiBridgeAllowWrite"
     );
     this.addAiBridgeToggle(
-      new Setting(container).setName("允许 AI 管理私人笔记").setDesc(`默认开启。开启后，本地桥接允许读写与发布“${PRIVATE_FOLDER}/”目录内的笔记；关闭时私人笔记对 AI 完全不可见。`),
+      new Setting(container).setName("允许 AI 管理私人笔记").setDesc(`默认开启。开启后，AI 可以读写「${PRIVATE_FOLDER}/」里的草稿并帮你发布；关掉后私人笔记对 AI 完全隐身。`),
       "aiBridgeAllowPrivateNotes"
     );
     this.addAgentsRulesEntry(
       new Setting(container)
         .setName("Agent 公共规范")
-        .setDesc(`编辑保存在 ${AGENTS_RULES_PATH} 并随团队同步的公共 Agent 规范；插件会自动写入本机 ${AGENTS_GUIDE_PATH} 的托管区块，区块外可保留个人规范。`)
+        .setDesc(`编辑团队共用的 AI 写作与协作要求（保存在 ${AGENTS_RULES_PATH}），会自动同步给所有成员。`)
     );
     this.addGenerateAiWorkspaceAction(
       new Setting(container)
         .setName("生成知识库 AI 规范与目录级配置")
-        .setDesc("重新生成本地 AI 规范文件与目录级桥接配置。")
+        .setDesc("手动重新生成本机 AI 规范与接入配置文件（平时启动插件会自动维护）。")
     );
   }
 
@@ -625,7 +625,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   }
 
   private addSharedPluginsEntry(setting: Setting): void {
-    setting.setDesc("仅供负责维护团队插件配置的核心成员使用。");
+    setting.setDesc("管理全队统一同步的常用插件。修改会影响所有成员，调整前请先在群里说一声。");
     setting.addButton((button) => {
       button
         .setIcon("settings-2")
@@ -647,7 +647,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   }
 
   private addAuthorDisplayMappingsEntry(setting: Setting): void {
-    setting.setDesc("仅修改本机的作者显示；导出的配置字符串可同步给团队成员，不会改写 Git 历史。");
+    setting.setDesc("把英文拼音用户名显示成中文名字（比如 wangxiaoming → 王小明），只改显示，不影响历史记录。");
     setting.addButton((button) => {
       button
         .setIcon("languages")
@@ -677,14 +677,14 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   private remoteConfigDefinition(): SettingDefinition {
     return {
       name: "服务器加密配置",
-      desc: "通过 HTTPS 从服务器拉取或推送端到端加密的团队配置（口令仅用于本机加解密，不落盘，不上传明文）。",
+      desc: "填好地址和团队口令即可一键拉取团队配置；口令只在本机加解密，安全不泄露。",
       aliases: ["服务器配置", "remoteConfigUrl", "加密配置"],
       render: (setting) => this.addRemoteConfigControl(setting)
     };
   }
 
   private addRemoteConfigControl(setting: Setting): void {
-    setting.setDesc("通过 HTTPS 从服务器拉取或推送端到端加密的团队配置（口令仅用于本机加解密，不落盘，不上传明文）。");
+    setting.setDesc("填好地址和团队口令即可一键拉取团队配置；口令只在本机加解密，安全不泄露。");
     setting.setClass("team-core-config-transfer");
     const urlInput = setting.controlEl.createEl("input", {
       type: "text",
@@ -787,7 +787,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   }
 
   private addPrivateTransferControl(transfer: Setting): void {
-    transfer.setDesc("仅包含你的私人 WebDAV/S3 凭据，不包含团队 Git/S3 配置或同步快照。字符串未加密，请只通过可信私密渠道保存和传递。");
+    transfer.setDesc("方便在你的多台设备间快速复制私人网盘配置，不包含团队配置。内含密码，请妥善保管。");
     transfer.setClass("team-core-config-transfer");
     const input = transfer.controlEl.createEl("input", { type: "text", placeholder: "粘贴私人笔记配置字符串", cls: "team-core-config-input" });
     input.setAttr("aria-label", "私人笔记配置字符串");
@@ -914,7 +914,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     input.step = "1";
     input.value = String(Math.round(this.teamPlugin.teamCoreSettings.autoSyncIdleMs / 1_000));
     sentence.appendText("秒后同步");
-    const idleDesc = "任意公共或私人修改都会重置倒计时。到时有本地修改时执行完整双向同步；没有本地修改时仅拉取远端更新。手动同步不等待。";
+    const idleDesc = "开启自动同步后，停笔超过设定秒数就会自动同步一次；手动点同步不用等。";
     const iconEl = sentence.createSpan({ cls: "team-core-setting-info-icon" });
     iconEl.setAttr("tabindex", "0");
     iconEl.setAttr("role", "button");

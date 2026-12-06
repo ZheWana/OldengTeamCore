@@ -600,19 +600,19 @@ export default class TeamCorePlugin extends Plugin {
 
   openToolsMenu(): void {
     const items: TeamCoreToolItem[] = [
-      { category: "冲突与恢复", label: "解决同步冲突", description: "打开冲突编辑器对比并合并冲突文件", keywords: "conflict", run: () => void this.openConflictEditor() },
-      { category: "冲突与恢复", label: "重置本地并重新同步", description: "清空本地公共知识库后从远端完整恢复（保留私人笔记）", keywords: "reset overwrite", run: () => void this.confirmRemoteOverwrite() },
-      { category: "附件", label: "下载全部远端附件", description: "将远端公共附件一次性全部缓存到本机", keywords: "attachment download", run: () => void this.downloadAllRemoteAttachments() },
-      { category: "附件", label: "规范化全部附件", description: "统一重命名公共附件并更新笔记链接与清单", keywords: "normalize", run: () => void this.normalizeAllAttachments() },
-      { category: "附件", label: "迁移已有公共附件到当前存储", description: "切换附件存储后复制已有公共附件到当前存储", keywords: "migrate s3 webdav", run: () => void this.migratePublicAttachments() },
-      { category: "私人笔记", label: "仅同步私人笔记", description: "通过个人网盘同步私人笔记目录，不影响公共库", keywords: "private sync", run: () => void this.syncPrivateNotes() },
-      { category: "私人笔记", label: "从远端导入私人笔记", description: "仅下载个人远端新增或更新的私人笔记", keywords: "private pull", run: () => void this.pullPrivateNotes() },
-      { category: "私人笔记", label: "重置私人笔记并重新同步", description: "清空本地私人笔记后从个人远端完整恢复", keywords: "private reset", run: () => void this.confirmPrivateRemoteOverwrite() },
-      { category: "AI 与诊断", label: "生成知识库 AI 规范与目录级配置", description: "重新生成本地 AI 规范文档与目录级配置", keywords: "ai agents", run: () => void this.generateAiWorkspaceConfig() },
-      { category: "AI 与诊断", label: "导出诊断日志", description: "导出脱敏诊断日志到私人笔记目录发给管理员排查", keywords: "diagnostics log export", run: () => void this.exportDiagnosticsFile() },
-      { category: "AI 与诊断", label: "复制诊断信息", description: "复制脱敏诊断摘要到剪贴板", keywords: "diagnostics copy", run: () => void this.copyDiagnostics() },
-      { category: "管理员", label: "初始化并同步当前知识库", description: "仅限管理员创建全新空远端仓库时使用", keywords: "init admin", run: () => void this.confirmInitialize() },
-      { category: "管理员", label: "测试：清空远端 Git 与公共附件", description: "仅用于测试环境，会要求二次确认", keywords: "clear test admin", run: () => this.confirmClearRemote() }
+      { category: "冲突与恢复", label: "解决同步冲突", description: "和队友改到同一段话时，点这里并排对比选择保留哪个版本", keywords: "conflict", run: () => void this.openConflictEditor() },
+      { category: "冲突与恢复", label: "重置本地并重新同步", description: "本地改乱想重来时用：清空本机公共笔记并从云端重拉（不动私人笔记）", keywords: "reset overwrite", run: () => void this.confirmRemoteOverwrite() },
+      { category: "附件", label: "下载全部远端附件", description: "把云端所有历史图片和附件一次性下载到本机，方便离线浏览", keywords: "attachment download", run: () => void this.downloadAllRemoteAttachments() },
+      { category: "附件", label: "规范化全部附件", description: "批量整理所有公共图片名称与链接（仅在初次迁移或图片乱了时使用）", keywords: "normalize", run: () => void this.normalizeAllAttachments() },
+      { category: "附件", label: "迁移已有公共附件到当前存储", description: "换了新图片存储后，把旧存储里的全部图片复制过来", keywords: "migrate s3 webdav", run: () => void this.migratePublicAttachments() },
+      { category: "私人笔记", label: "仅同步私人笔记", description: "只通过你的个人网盘同步「私人笔记/」，不影响团队知识库", keywords: "private sync", run: () => void this.syncPrivateNotes() },
+      { category: "私人笔记", label: "从远端导入私人笔记", description: "只把个人网盘里新写的私人笔记拉下来，不改动云端", keywords: "private pull", run: () => void this.pullPrivateNotes() },
+      { category: "私人笔记", label: "重置私人笔记并重新同步", description: "清空本机「私人笔记/」并从个人网盘完整恢复", keywords: "private reset", run: () => void this.confirmPrivateRemoteOverwrite() },
+      { category: "AI 与诊断", label: "生成知识库 AI 规范与目录级配置", description: "手动重新生成本机 AI 规范与接入配置文件", keywords: "ai agents", run: () => void this.generateAiWorkspaceConfig() },
+      { category: "AI 与诊断", label: "导出诊断日志", description: "导出不含密码和正文的排查日志，方便发给管理员定位问题", keywords: "diagnostics log export", run: () => void this.exportDiagnosticsFile() },
+      { category: "AI 与诊断", label: "复制诊断信息", description: "复制脱敏诊断摘要到剪贴板发给管理员", keywords: "diagnostics copy", run: () => void this.copyDiagnostics() },
+      { category: "管理员", label: "初始化并同步当前知识库", description: "仅限管理员建全新空团队库时用；普通成员请用「从远端知识库导入」", keywords: "init admin", run: () => void this.confirmInitialize() },
+      { category: "管理员", label: "测试：清空远端 Git 与公共附件", description: "仅用于测试环境，会清空云端测试数据（有二次确认，正式库勿点）", keywords: "clear test admin", run: () => this.confirmClearRemote() }
     ];
     new TeamCoreToolsModal(this.app, items).open();
   }
