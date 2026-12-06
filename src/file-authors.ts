@@ -197,6 +197,22 @@ export class FileAuthorService {
     return countResolvedDocumentAuthors(authorsByPath);
   }
 
+  async getAuthorsByPaths(paths: readonly string[]): Promise<Map<string, string[]>> {
+    const normalizedPaths = [...new Set(paths.map(normalizeVaultPath).filter(isAuthorableFilePath))];
+    const registry = await this.getRegistry();
+    const unresolvedPaths = normalizedPaths.filter((path) => !registry.files[path]);
+    const historyIndex = unresolvedPaths.length && await this.repositoryExists() && this.history.fileAuthorsIndex
+      ? await this.getHistoryIndex()
+      : undefined;
+    const authorsByPath = new Map<string, string[]>();
+    for (const path of normalizedPaths) {
+      const assigned = registry.files[path];
+      const historical = historyIndex?.get(path);
+      authorsByPath.set(path, assigned ? this.displayAuthors(assigned) : historical ? this.displayAuthors(historical) : await this.getAuthors(path));
+    }
+    return authorsByPath;
+  }
+
   async setAuthors(paths: readonly string[], authors: readonly string[]): Promise<FileAuthorRegistry> {
     const registry = setFileAuthors(await readFileAuthorRegistry(this.vault), paths, authors);
     await this.persistRegistry(registry);

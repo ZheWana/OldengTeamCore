@@ -15,6 +15,8 @@ import { AuthorDisplayService } from "./author-display";
 import { FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
 import { SerializedPluginData } from "./persistence";
 import { QuickAuthorModal } from "./quick-author-modal";
+import { LocalAiBridgeServer, type AiBridgeRuntimeInfo } from "./ai-bridge";
+import { AGENTS_MD_PATH, CLAUDE_MD_PATH, PROJECT_MCP_CONFIG_PATH, syncAiWorkspaceFiles } from "./ai-workspace";
 
 function createInstallationId(): string {
   const bytes = new Uint8Array(24);
@@ -39,6 +41,7 @@ export default class TeamCorePlugin extends Plugin {
   private lastAuthorRefreshAt: number | undefined;
   private persistentData!: SerializedPluginData;
   private restartRequiredModalOpen = false;
+  private aiBridge!: LocalAiBridgeServer;
 
   async onload(): Promise<void> {
     const storedData: unknown = await this.loadData() as unknown;
@@ -98,6 +101,18 @@ export default class TeamCorePlugin extends Plugin {
       confirmPublicConfigurationChanges: (changes) => this.confirmPublicConfigurationChanges(changes)
     }, this.logger);
     this.authorService = this.createFileAuthorService();
+    this.aiBridge = new LocalAiBridgeServer({
+      app: this.app,
+      getSettings: () => this.teamCoreSettings,
+      getSnapshot: () => this.latestSnapshot,
+      getAuthorService: () => this.authorService,
+      getAuthorDisplay: () => this.authorDisplayService(),
+      getLocalChangeSnapshot: () => this.coordinator.getLocalChangeSnapshot(),
+      triggerPublicSync: async () => { await this.coordinator.runManual(); },
+      triggerPrivateSync: async () => { await this.coordinator.syncPrivateNotes(); },
+      refreshAuthorDisplays: () => this.refreshAuthorDisplays(),
+      logger: this.logger
+    });
     this.addSettingTab(new TeamCoreSettingTab(this.app, this));
     this.registerView(DASHBOARD_VIEW_TYPE, (leaf) => new TeamCoreDashboardView(
       leaf,
@@ -136,6 +151,7 @@ export default class TeamCorePlugin extends Plugin {
     this.addCommand({ id: "open-dashboard", name: "打开团队看板", callback: () => void this.openDashboard() });
     this.addCommand({ id: "open-commit-history", name: "打开提交历史", callback: () => void this.openCommitHistory() });
     this.addCommand({ id: "open-local-changes", name: "打开本地修改", callback: () => void this.openLocalChanges() });
+    this.addCommand({ id: "generate-ai-workspace", name: "生成知识库 AI 规范与目录级配置", callback: () => void this.generateAiWorkspaceConfig() });
     this.addCommand({ id: "initialize-remote", name: "初始化并同步当前知识库", callback: () => void this.confirmInitialize() });
     this.addCommand({ id: "clone-remote", name: "从远端知识库导入", callback: () => void this.confirmClone() });
     this.addCommand({ id: "overwrite-from-remote", name: "重置本地并重新同步", callback: () => void this.confirmRemoteOverwrite() });
@@ -183,6 +199,7 @@ export default class TeamCorePlugin extends Plugin {
         .catch((error) => new Notice(`无法创建“私人笔记”文件夹：${error instanceof Error ? error.message : String(error)}`))
         .finally(() => this.coordinator.start());
       void this.refreshNoteAuthors();
+      void this.syncAiBridgeState();
     });
     this.register(() => this.removeNoteAuthorDecorations());
     this.hideAssetsInFileExplorer();
@@ -198,6 +215,7 @@ export default class TeamCorePlugin extends Plugin {
     if (this.mobileSyncProgressOpenTimer !== undefined) window.clearTimeout(this.mobileSyncProgressOpenTimer);
     this.mobileSyncProgressOpenTimer = undefined;
     this.coordinator?.stop();
+    void this.aiBridge?.stop();
   }
 
   async saveSettings(): Promise<void> {
@@ -205,6 +223,34 @@ export default class TeamCorePlugin extends Plugin {
     this.authorService = this.createFileAuthorService();
     void this.refreshNoteAuthors();
     this.coordinator?.start();
+    await this.syncAiBridgeState();
+  }
+
+  getAiBridgeRuntimeInfo(): AiBridgeRuntimeInfo {
+    return this.aiBridge?.getRuntimeInfo() ?? { running: false };
+  }
+
+  async syncAiBridgeState(): Promise<void> {
+    if (!this.aiBridge) return;
+    if (Platform.isDesktop && this.teamCoreSettings.aiBridgeEnabled) {
+      try {
+        await this.aiBridge.start();
+      } catch (error) {
+        this.logger.error("启动本地 AI MCP 服务失败", { error: error instanceof Error ? error.message : String(error) });
+        new Notice(`启动本地 AI MCP 服务失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+      return;
+    }
+    await this.aiBridge.stop();
+  }
+
+  async generateAiWorkspaceConfig(): Promise<string[]> {
+    const written = await syncAiWorkspaceFiles(this.app, this.teamCoreSettings, { includeClaudePointer: true });
+    for (const path of [AGENTS_MD_PATH, PROJECT_MCP_CONFIG_PATH, CLAUDE_MD_PATH]) {
+      if (written.includes(path)) this.coordinator.markManagedPathChanged(path);
+    }
+    new Notice(`已生成目录级 AI 配置：${written.join("、")}`);
+    return written;
   }
 
   private async confirmRemoteDeletions(groups: RemoteDeletionGroups): Promise<RemoteDeletionDecision> {

@@ -1,0 +1,874 @@
+import { Platform, TFile, type App, type CachedMetadata } from "obsidian";
+import type { AuthorDisplayService } from "./author-display";
+import { PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
+import type { FileAuthorService } from "./file-authors";
+import type { PluginLogger } from "./logger";
+import type { LocalChangeSnapshot, SyncSnapshot, TeamCoreSettings } from "./types";
+import { isAssetPath, isConfigPath, isManagedPath, isPrivatePath, normalizeVaultPath } from "./vault";
+import { aiBridgeStatePath, ensureAiBridgeShim } from "./ai-workspace";
+
+const SUPPORTED_PROTOCOLS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
+const SERVER_INFO = { name: "oldeng-team-core", version: "1.0.0" };
+const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024;
+
+export interface AiBridgeContext {
+  app: App;
+  getSettings: () => TeamCoreSettings;
+  getSnapshot: () => SyncSnapshot;
+  getAuthorService: () => FileAuthorService;
+  getAuthorDisplay: () => AuthorDisplayService;
+  getLocalChangeSnapshot: () => Promise<LocalChangeSnapshot>;
+  triggerPublicSync: () => Promise<void>;
+  triggerPrivateSync: () => Promise<void>;
+  refreshAuthorDisplays: () => void;
+  logger?: PluginLogger;
+}
+
+export interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+export interface JsonRpcResponse {
+  jsonrpc: "2.0";
+  id: string | number | null;
+  result?: unknown;
+  error?: { code: number; message: string };
+}
+
+export interface AiBridgeRuntimeInfo {
+  running: boolean;
+  port?: number;
+  endpoint?: string;
+  stateFile?: string;
+}
+
+interface McpToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export const AI_BRIDGE_TOOLS: readonly McpToolDefinition[] = [
+  {
+    name: "get_vault_overview",
+    description: "Get Team Core sync state, pending changes count, conflicts, current user, member name mappings, private sync status, and AI Bridge permissions.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false }
+  },
+  {
+    name: "list_local_changes",
+    description: "List pending local public and private workspace changes tracked by Team Core.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false }
+  },
+  {
+    name: "get_note_info",
+    description: "Inspect a note using Obsidian metadataCache: authors, frontmatter, tags, headings outline, outgoing links, and incoming backlinks.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Vault-relative path to the Markdown note." }
+      },
+      required: ["path"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "search_notes",
+    description: "Search notes by title/path query, tag, author name, or broken unresolved links using Obsidian metadataCache.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Optional case-insensitive substring match against path or basename." },
+        tag: { type: "string", description: "Optional tag filter (with or without leading '#')." },
+        author: { type: "string", description: "Optional author display name or raw Git username filter (public notes)." },
+        only_unresolved_links: { type: "boolean", description: "When true, return only notes containing unresolved/broken links." },
+        scope: { type: "string", enum: ["public", "private", "all"], description: "Note scope (default: 'public'). Private requires permission." },
+        limit: { type: "integer", minimum: 1, maximum: 200 }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: "list_unclaimed_notes",
+    description: `List public Markdown notes currently attributed to '${UNCLAIMED_AUTHOR}' (untouched initial bulk-import notes).`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        folder: { type: "string", description: "Optional folder prefix filter." },
+        limit: { type: "integer", minimum: 1, maximum: 500 }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: "set_note_authors",
+    description: "Set manual author attribution for one or more public notes via Team Core's author registry.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        paths: { type: "array", items: { type: "string" }, minItems: 1, description: "Public Markdown note paths." },
+        authors: { type: "array", items: { type: "string" }, minItems: 1, description: "Author display names or usernames." }
+      },
+      required: ["paths", "authors"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "clear_note_authors",
+    description: "Clear manual author overrides for one or more public notes so Git history attribution takes over.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        paths: { type: "array", items: { type: "string" }, minItems: 1 }
+      },
+      required: ["paths"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "trigger_sync",
+    description: "Trigger Team Core's guarded synchronization (public team vault, private notes, or both).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", enum: ["public", "private", "both"], description: "Sync target (default: 'public')." }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: "list_private_notes",
+    description: `List Markdown notes inside '${PRIVATE_FOLDER}/' sorted by recent modification time (requires private-notes permission).`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        folder: { type: "string", description: `Optional subfolder inside '${PRIVATE_FOLDER}/'.` },
+        query: { type: "string", description: "Optional case-insensitive path/title filter." },
+        limit: { type: "integer", minimum: 1, maximum: 200 }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: "read_private_note",
+    description: `Read the full Markdown content and metadata of a private note inside '${PRIVATE_FOLDER}/' (requires private-notes permission).`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: `Path inside '${PRIVATE_FOLDER}/' (prefix optional).` }
+      },
+      required: ["path"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "write_private_note",
+    description: `Create, overwrite, or append to a Markdown note inside '${PRIVATE_FOLDER}/' (requires write and private-notes permissions).`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: `Target Markdown path inside '${PRIVATE_FOLDER}/' (prefix optional).` },
+        content: { type: "string", description: "Markdown content to write or append." },
+        mode: { type: "string", enum: ["overwrite", "append", "create_only"], description: "Write mode (default: 'overwrite')." }
+      },
+      required: ["path", "content"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "publish_private_note",
+    description: `Move a private Markdown draft from '${PRIVATE_FOLDER}/' into the public team knowledge base and optionally set authors (requires write and private-notes permissions).`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        source_path: { type: "string", description: `Source note inside '${PRIVATE_FOLDER}/'.` },
+        target_path: { type: "string", description: "Destination public Markdown path (outside private/assets/config folders)." },
+        authors: { type: "array", items: { type: "string" }, description: "Optional explicit authors to assign after publishing." }
+      },
+      required: ["source_path", "target_path"],
+      additionalProperties: false
+    }
+  }
+];
+
+function assertNoTraversal(rawPath: string): void {
+  const segments = rawPath.replace(/\\/g, "/").split("/");
+  if (segments.some((segment) => segment === "..")) {
+    throw new Error(`路径不允许包含上级目录跳转（..）：${rawPath}`);
+  }
+}
+
+export function resolvePrivateMarkdownPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) throw new Error("私人笔记路径不能为空");
+  assertNoTraversal(trimmed);
+  let normalized = normalizeVaultPath(trimmed);
+  if (!isPrivatePath(normalized)) {
+    normalized = normalizeVaultPath(`${PRIVATE_FOLDER}/${normalized}`);
+  }
+  if (!isPrivatePath(normalized) || normalized === PRIVATE_FOLDER) {
+    throw new Error(`路径必须位于“${PRIVATE_FOLDER}/”目录内：${rawPath}`);
+  }
+  if (!normalized.toLowerCase().endsWith(".md")) {
+    normalized = `${normalized}.md`;
+  }
+  return normalized;
+}
+
+export function resolvePublicMarkdownPath(rawPath: string, configDir: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) throw new Error("公共笔记路径不能为空");
+  assertNoTraversal(trimmed);
+  let normalized = normalizeVaultPath(trimmed);
+  if (!normalized.toLowerCase().endsWith(".md")) {
+    normalized = `${normalized}.md`;
+  }
+  if (isPrivatePath(normalized) || isAssetPath(normalized) || isConfigPath(normalized, configDir) || !isManagedPath(normalized, configDir)) {
+    throw new Error(`目标路径不是受控公共笔记路径：${rawPath}`);
+  }
+  return normalized;
+}
+
+function extractTags(cache: CachedMetadata | null | undefined): string[] {
+  if (!cache) return [];
+  const tags = new Set<string>();
+  for (const item of cache.tags ?? []) {
+    if (item.tag) tags.add(item.tag.startsWith("#") ? item.tag : `#${item.tag}`);
+  }
+  const frontmatterTags = cache.frontmatter?.tags as unknown;
+  if (typeof frontmatterTags === "string") {
+    for (const part of frontmatterTags.split(/[\s,]+/)) {
+      const clean = part.trim();
+      if (clean) tags.add(clean.startsWith("#") ? clean : `#${clean}`);
+    }
+  } else if (Array.isArray(frontmatterTags)) {
+    for (const item of frontmatterTags) {
+      if (typeof item === "string" && item.trim()) {
+        const clean = item.trim();
+        tags.add(clean.startsWith("#") ? clean : `#${clean}`);
+      }
+    }
+  }
+  return [...tags].sort();
+}
+
+function requireWritePermission(settings: TeamCoreSettings): void {
+  if (!settings.aiBridgeAllowWrite) {
+    throw new Error("当前已限制为只读模式。请在 Obsidian 的 Oldeng Team Core 设置中开启「允许 AI 执行写操作与同步」。");
+  }
+}
+
+function requirePrivatePermission(settings: TeamCoreSettings): void {
+  if (!settings.aiBridgeAllowPrivateNotes) {
+    throw new Error(`当前未授权 AI 访问“${PRIVATE_FOLDER}/”。请在 Obsidian 的 Oldeng Team Core 设置中开启「允许 AI 管理私人笔记」。`);
+  }
+}
+
+async function ensureParentFolder(app: App, filePath: string): Promise<void> {
+  const slash = filePath.lastIndexOf("/");
+  if (slash <= 0) return;
+  const folder = filePath.slice(0, slash);
+  const parts = folder.split("/");
+  let current = "";
+  for (const part of parts) {
+    current = current ? `${current}/${part}` : part;
+    if (!(await app.vault.adapter.exists(current))) {
+      await app.vault.createFolder(current).catch(async () => {
+        if (!(await app.vault.adapter.exists(current))) await app.vault.adapter.mkdir(current);
+      });
+    }
+  }
+}
+
+function isVaultFile(value: unknown): value is TFile {
+  if (!value || typeof value !== "object") return false;
+  if (typeof TFile === "function" && value instanceof TFile) return true;
+  const candidate = value as { path?: unknown; stat?: unknown; basename?: unknown };
+  return typeof candidate.path === "string" && typeof candidate.basename === "string" && typeof candidate.stat === "object" && candidate.stat !== null;
+}
+
+function listBacklinks(app: App, targetPath: string): string[] {
+  const resolved = app.metadataCache.resolvedLinks ?? {};
+  const backlinks: string[] = [];
+  for (const [sourcePath, targets] of Object.entries(resolved)) {
+    if (targets && Object.prototype.hasOwnProperty.call(targets, targetPath)) {
+      backlinks.push(sourcePath);
+    }
+  }
+  return backlinks.sort();
+}
+
+export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args: Record<string, unknown> = {}): Promise<unknown> {
+  const settings = ctx.getSettings();
+  const display = ctx.getAuthorDisplay();
+
+  switch (name) {
+    case "get_vault_overview": {
+      const snapshot = ctx.getSnapshot();
+      const changes = await ctx.getLocalChangeSnapshot().catch(() => ({
+        publicChanges: [],
+        privateChanges: [],
+        privateSyncEnabled: settings.privateSyncEnabled
+      }));
+      const allMarkdown = ctx.app.vault.getMarkdownFiles();
+      const privateCount = allMarkdown.filter((file) => isPrivatePath(file.path)).length;
+      return {
+        sync_state: snapshot.state,
+        last_sync_at: snapshot.lastSyncAt ?? null,
+        last_error: snapshot.lastError ?? null,
+        pending_files: snapshot.pendingFiles,
+        local_change_areas: snapshot.localChangeAreas ?? [],
+        current_user: settings.gitUsername || null,
+        current_user_display: settings.gitUsername ? display.display(settings.gitUsername) : null,
+        public_notes_count: allMarkdown.length - privateCount,
+        private_notes_count: settings.aiBridgeAllowPrivateNotes ? privateCount : null,
+        pending_public_changes: changes.publicChanges.length,
+        pending_private_changes: settings.aiBridgeAllowPrivateNotes ? changes.privateChanges.length : null,
+        private_sync_enabled: settings.privateSyncEnabled,
+        author_display_mappings: settings.authorDisplayMappings,
+        permissions: {
+          allow_write: settings.aiBridgeAllowWrite,
+          allow_private_notes: settings.aiBridgeAllowPrivateNotes
+        }
+      };
+    }
+
+    case "list_local_changes": {
+      const changes = await ctx.getLocalChangeSnapshot();
+      return {
+        public_changes: changes.publicChanges,
+        private_sync_enabled: changes.privateSyncEnabled,
+        private_changes: settings.aiBridgeAllowPrivateNotes ? changes.privateChanges : []
+      };
+    }
+
+    case "get_note_info": {
+      const rawPath = typeof args.path === "string" ? args.path.trim() : "";
+      if (!rawPath) throw new Error("缺少必需参数：path");
+      assertNoTraversal(rawPath);
+      const normalized = normalizeVaultPath(rawPath);
+      if (isPrivatePath(normalized)) requirePrivatePermission(settings);
+      const file = ctx.app.vault.getAbstractFileByPath(normalized);
+      if (!isVaultFile(file)) throw new Error(`未找到笔记：${normalized}`);
+      const cache = ctx.app.metadataCache.getFileCache(file);
+      const authors = isPrivatePath(normalized)
+        ? []
+        : await ctx.getAuthorService().getAuthors(normalized).catch(() => []);
+      const resolvedTargets = Object.keys(ctx.app.metadataCache.resolvedLinks?.[normalized] ?? {}).sort();
+      const unresolvedTargets = Object.keys(ctx.app.metadataCache.unresolvedLinks?.[normalized] ?? {}).sort();
+      const backlinks = listBacklinks(ctx.app, normalized).filter((source) =>
+        settings.aiBridgeAllowPrivateNotes || !isPrivatePath(source)
+      );
+      return {
+        path: file.path,
+        basename: file.basename,
+        is_private: isPrivatePath(file.path),
+        size: file.stat.size,
+        mtime: file.stat.mtime,
+        authors,
+        tags: extractTags(cache),
+        frontmatter: cache?.frontmatter ?? null,
+        headings: (cache?.headings ?? []).map((h) => ({ level: h.level, heading: h.heading })),
+        outgoing_links: resolvedTargets,
+        unresolved_links: unresolvedTargets,
+        backlinks
+      };
+    }
+
+    case "search_notes": {
+      const scope = args.scope === "private" || args.scope === "all" ? args.scope : "public";
+      if (scope !== "public") requirePrivatePermission(settings);
+      const query = typeof args.query === "string" ? args.query.trim().toLowerCase() : "";
+      const tagFilter = typeof args.tag === "string" && args.tag.trim()
+        ? (args.tag.trim().startsWith("#") ? args.tag.trim().toLowerCase() : `#${args.tag.trim().toLowerCase()}`)
+        : "";
+      const authorFilter = typeof args.author === "string" ? args.author.trim().toLowerCase() : "";
+      const onlyUnresolved = args.only_unresolved_links === true;
+      const limit = typeof args.limit === "number" && Number.isFinite(args.limit)
+        ? Math.max(1, Math.min(200, Math.floor(args.limit)))
+        : 50;
+
+      const candidates = ctx.app.vault.getMarkdownFiles().filter((file) => {
+        const priv = isPrivatePath(file.path);
+        if (scope === "public") return !priv;
+        if (scope === "private") return priv;
+        return true;
+      });
+
+      const authorIndex = authorFilter
+        ? await ctx.getAuthorService().getAuthorsByPaths(candidates.filter((f) => !isPrivatePath(f.path)).map((f) => f.path)).catch(() => new Map<string, string[]>())
+        : undefined;
+
+      const results: Array<{
+        path: string;
+        basename: string;
+        is_private: boolean;
+        mtime: number;
+        tags: string[];
+        unresolved_links?: string[];
+        authors?: string[];
+      }> = [];
+
+      for (const file of candidates) {
+        if (query && !file.path.toLowerCase().includes(query) && !file.basename.toLowerCase().includes(query)) continue;
+        const cache = ctx.app.metadataCache.getFileCache(file);
+        const tags = extractTags(cache);
+        if (tagFilter && !tags.some((t) => t.toLowerCase() === tagFilter)) continue;
+        const unresolved = Object.keys(ctx.app.metadataCache.unresolvedLinks?.[file.path] ?? {});
+        if (onlyUnresolved && unresolved.length === 0) continue;
+        let displayAuthors: string[] | undefined;
+        if (authorFilter) {
+          if (isPrivatePath(file.path)) continue;
+          const resolved = authorIndex?.get(file.path) ?? [];
+          displayAuthors = resolved;
+          const matched = resolved.some((a) => a.toLowerCase().includes(authorFilter));
+          if (!matched) continue;
+        }
+        results.push({
+          path: file.path,
+          basename: file.basename,
+          is_private: isPrivatePath(file.path),
+          mtime: file.stat.mtime,
+          tags,
+          ...(unresolved.length ? { unresolved_links: unresolved } : {}),
+          ...(displayAuthors ? { authors: displayAuthors } : {})
+        });
+        if (results.length >= limit) break;
+      }
+
+      return { total_returned: results.length, notes: results };
+    }
+
+    case "list_unclaimed_notes": {
+      const folder = typeof args.folder === "string" ? normalizeVaultPath(args.folder) : "";
+      const limit = typeof args.limit === "number" && Number.isFinite(args.limit)
+        ? Math.max(1, Math.min(500, Math.floor(args.limit)))
+        : 100;
+      const publicFiles = ctx.app.vault.getMarkdownFiles().filter((file) => {
+        if (isPrivatePath(file.path)) return false;
+        if (folder && file.path !== folder && !file.path.startsWith(`${folder}/`)) return false;
+        return true;
+      });
+      const index = await ctx.getAuthorService().getAuthorsByPaths(publicFiles.map((file) => file.path));
+      const unclaimed = publicFiles
+        .filter((file) => {
+          const authors = index.get(file.path) ?? [];
+          return authors.length === 1 && authors[0] === UNCLAIMED_AUTHOR;
+        })
+        .sort((a, b) => a.path.localeCompare(b.path));
+      return {
+        total_unclaimed: unclaimed.length,
+        notes: unclaimed.slice(0, limit).map((file) => ({
+          path: file.path,
+          basename: file.basename,
+          mtime: file.stat.mtime
+        }))
+      };
+    }
+
+    case "set_note_authors": {
+      requireWritePermission(settings);
+      const rawPaths = Array.isArray(args.paths) ? args.paths.filter((p): p is string => typeof p === "string") : [];
+      const rawAuthors = Array.isArray(args.authors) ? args.authors.filter((a): a is string => typeof a === "string" && a.trim().length > 0) : [];
+      if (!rawPaths.length || !rawAuthors.length) throw new Error("paths 和 authors 均为必填非空数组");
+      const normalizedPaths = rawPaths.map((p) => resolvePublicMarkdownPath(p, ctx.app.vault.configDir));
+      await ctx.getAuthorService().setAuthors(normalizedPaths, rawAuthors);
+      ctx.refreshAuthorDisplays();
+      return {
+        updated_paths: normalizedPaths,
+        authors: rawAuthors.map((a) => display.display(a))
+      };
+    }
+
+    case "clear_note_authors": {
+      requireWritePermission(settings);
+      const rawPaths = Array.isArray(args.paths) ? args.paths.filter((p): p is string => typeof p === "string") : [];
+      if (!rawPaths.length) throw new Error("paths 必须为非空数组");
+      const normalizedPaths = rawPaths.map((p) => resolvePublicMarkdownPath(p, ctx.app.vault.configDir));
+      await ctx.getAuthorService().clearAuthors(normalizedPaths);
+      ctx.refreshAuthorDisplays();
+      return { cleared_paths: normalizedPaths };
+    }
+
+    case "trigger_sync": {
+      requireWritePermission(settings);
+      const target = args.target === "private" || args.target === "both" ? args.target : "public";
+      if (target === "private" || target === "both") {
+        requirePrivatePermission(settings);
+        if (!settings.privateSyncEnabled) {
+          throw new Error("未启用私人笔记多端同步，无法执行私人同步。");
+        }
+      }
+      if (target === "public" || target === "both") {
+        await ctx.triggerPublicSync();
+      }
+      if (target === "private" || target === "both") {
+        await ctx.triggerPrivateSync();
+      }
+      return {
+        synced: target,
+        state: ctx.getSnapshot().state
+      };
+    }
+
+    case "list_private_notes": {
+      requirePrivatePermission(settings);
+      const rawFolder = typeof args.folder === "string" ? args.folder.trim() : "";
+      let folderPrefix = PRIVATE_FOLDER;
+      if (rawFolder) {
+        assertNoTraversal(rawFolder);
+        const norm = normalizeVaultPath(rawFolder);
+        folderPrefix = isPrivatePath(norm) ? norm : normalizeVaultPath(`${PRIVATE_FOLDER}/${norm}`);
+      }
+      const query = typeof args.query === "string" ? args.query.trim().toLowerCase() : "";
+      const limit = typeof args.limit === "number" && Number.isFinite(args.limit)
+        ? Math.max(1, Math.min(200, Math.floor(args.limit)))
+        : 100;
+      const files = ctx.app.vault.getMarkdownFiles()
+        .filter((file) => {
+          if (!isPrivatePath(file.path)) return false;
+          if (file.path !== folderPrefix && !file.path.startsWith(`${folderPrefix}/`)) return false;
+          if (query && !file.path.toLowerCase().includes(query) && !file.basename.toLowerCase().includes(query)) return false;
+          return true;
+        })
+        .sort((a, b) => b.stat.mtime - a.stat.mtime);
+
+      return {
+        total_private_notes: files.length,
+        notes: files.slice(0, limit).map((file) => ({
+          path: file.path,
+          basename: file.basename,
+          size: file.stat.size,
+          mtime: file.stat.mtime,
+          tags: extractTags(ctx.app.metadataCache.getFileCache(file))
+        }))
+      };
+    }
+
+    case "read_private_note": {
+      requirePrivatePermission(settings);
+      const rawPath = typeof args.path === "string" ? args.path : "";
+      const targetPath = resolvePrivateMarkdownPath(rawPath);
+      const file = ctx.app.vault.getAbstractFileByPath(targetPath);
+      if (!isVaultFile(file)) throw new Error(`未找到私人笔记：${targetPath}`);
+      const content = await ctx.app.vault.read(file);
+      const cache = ctx.app.metadataCache.getFileCache(file);
+      return {
+        path: file.path,
+        basename: file.basename,
+        size: file.stat.size,
+        mtime: file.stat.mtime,
+        tags: extractTags(cache),
+        frontmatter: cache?.frontmatter ?? null,
+        content
+      };
+    }
+
+    case "write_private_note": {
+      requireWritePermission(settings);
+      requirePrivatePermission(settings);
+      const rawPath = typeof args.path === "string" ? args.path : "";
+      const content = typeof args.content === "string" ? args.content : undefined;
+      if (content === undefined) throw new Error("缺少必需参数：content");
+      const mode = args.mode === "append" || args.mode === "create_only" ? args.mode : "overwrite";
+      const targetPath = resolvePrivateMarkdownPath(rawPath);
+      const existing = ctx.app.vault.getAbstractFileByPath(targetPath);
+
+      if (isVaultFile(existing)) {
+        if (mode === "create_only") {
+          throw new Error(`私人笔记已存在（mode=create_only）：${targetPath}`);
+        }
+        if (mode === "append") {
+          await ctx.app.vault.append(existing, content);
+        } else {
+          await ctx.app.vault.modify(existing, content);
+        }
+        return { path: targetPath, action: mode === "append" ? "appended" : "updated" };
+      }
+
+      await ensureParentFolder(ctx.app, targetPath);
+      await ctx.app.vault.create(targetPath, content);
+      return { path: targetPath, action: "created" };
+    }
+
+    case "publish_private_note": {
+      requireWritePermission(settings);
+      requirePrivatePermission(settings);
+      const sourcePath = resolvePrivateMarkdownPath(typeof args.source_path === "string" ? args.source_path : "");
+      const targetPath = resolvePublicMarkdownPath(typeof args.target_path === "string" ? args.target_path : "", ctx.app.vault.configDir);
+      const sourceFile = ctx.app.vault.getAbstractFileByPath(sourcePath);
+      if (!isVaultFile(sourceFile)) throw new Error(`未找到待发布的私人草稿：${sourcePath}`);
+      if (ctx.app.vault.getAbstractFileByPath(targetPath)) {
+        throw new Error(`目标公共路径已存在文件：${targetPath}`);
+      }
+      await ensureParentFolder(ctx.app, targetPath);
+      await ctx.app.fileManager.renameFile(sourceFile, targetPath);
+      const explicitAuthors = Array.isArray(args.authors)
+        ? args.authors.filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+        : [];
+      if (explicitAuthors.length) {
+        await ctx.getAuthorService().setAuthors([targetPath], explicitAuthors);
+        ctx.refreshAuthorDisplays();
+      }
+      return {
+        published_from: sourcePath,
+        published_to: targetPath,
+        authors: explicitAuthors.map((a) => display.display(a))
+      };
+    }
+
+    default:
+      throw new Error(`未知工具：${name}`);
+  }
+}
+
+export async function handleAiMcpRequest(ctx: AiBridgeContext, msg: JsonRpcRequest): Promise<JsonRpcResponse | null> {
+  if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") {
+    return {
+      jsonrpc: "2.0",
+      id: msg?.id ?? null,
+      error: { code: -32600, message: "Invalid Request" }
+    };
+  }
+
+  const hasId = "id" in msg;
+  const id = msg.id ?? null;
+  if (!hasId) return null;
+
+  switch (msg.method) {
+    case "initialize": {
+      const requested = typeof msg.params?.protocolVersion === "string" ? msg.params.protocolVersion : "";
+      const protocolVersion = SUPPORTED_PROTOCOLS.has(requested) ? requested : "2025-03-26";
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          protocolVersion,
+          capabilities: { tools: {} },
+          serverInfo: SERVER_INFO
+        }
+      };
+    }
+
+    case "ping":
+      return { jsonrpc: "2.0", id, result: {} };
+
+    case "tools/list":
+      return { jsonrpc: "2.0", id, result: { tools: AI_BRIDGE_TOOLS } };
+
+    case "tools/call": {
+      const toolName = typeof msg.params?.name === "string" ? msg.params.name : "";
+      const toolArgs = (msg.params?.arguments && typeof msg.params.arguments === "object" && !Array.isArray(msg.params.arguments))
+        ? msg.params.arguments as Record<string, unknown>
+        : {};
+      try {
+        const result = await callAiBridgeTool(ctx, toolName, toolArgs);
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify(result, null, 2) }]
+          }
+        };
+      } catch (error) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            isError: true,
+            content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }]
+          }
+        };
+      }
+    }
+
+    default:
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32601, message: `Method not found: ${msg.method ?? ""}` }
+      };
+  }
+}
+
+interface NodeIncomingMessage {
+  method?: string;
+  url?: string;
+  headers: Record<string, string | string[] | undefined>;
+  on(event: "data", listener: (chunk: Uint8Array) => void): void;
+  on(event: "end", listener: () => void): void;
+  on(event: "error", listener: (err: Error) => void): void;
+}
+
+interface NodeServerResponse {
+  writeHead(status: number, headers?: Record<string, string>): void;
+  end(body?: string): void;
+}
+
+interface NodeHttpServer {
+  listen(port: number, host: string, callback?: () => void): void;
+  address(): { port: number; address: string } | string | null;
+  close(callback?: () => void): void;
+  on(event: "error", listener: (err: Error) => void): void;
+}
+
+interface NodeHttpModule {
+  createServer(handler: (req: NodeIncomingMessage, res: NodeServerResponse) => void): NodeHttpServer;
+}
+
+function desktopHttp(): NodeHttpModule | undefined {
+  const runtime = window as Window & { require?: (name: string) => unknown };
+  if (!Platform.isDesktop || typeof runtime.require !== "function") return undefined;
+  try {
+    return runtime.require("http") as NodeHttpModule;
+  } catch {
+    return undefined;
+  }
+}
+
+function generateToken(): string {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function readHttpBody(req: NodeIncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    req.on("data", (chunk) => {
+      total += chunk.byteLength;
+      if (total > MAX_HTTP_BODY_BYTES) {
+        reject(new Error("Request body too large"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      resolve(new TextDecoder("utf-8").decode(merged));
+    });
+    req.on("error", reject);
+  });
+}
+
+export class LocalAiBridgeServer {
+  private server: NodeHttpServer | undefined;
+  private port: number | undefined;
+  private token = "";
+
+  constructor(private readonly ctx: AiBridgeContext) {}
+
+  getRuntimeInfo(): AiBridgeRuntimeInfo {
+    const stateFile = aiBridgeStatePath(this.ctx.app.vault.configDir);
+    if (!this.server || !this.port) return { running: false, stateFile };
+    return {
+      running: true,
+      port: this.port,
+      endpoint: `http://127.0.0.1:${this.port}/mcp`,
+      stateFile
+    };
+  }
+
+  async start(): Promise<AiBridgeRuntimeInfo> {
+    if (this.server && this.port) return this.getRuntimeInfo();
+    const http = desktopHttp();
+    if (!http) return { running: false };
+
+    this.token = generateToken();
+    const server = http.createServer((req, res) => {
+      void this.handleHttpRequest(req, res);
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      server.on("error", reject);
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+
+    const addr = server.address();
+    const port = addr && typeof addr === "object" ? addr.port : 0;
+    if (!port) {
+      server.close();
+      throw new Error("无法分配本机回环监听端口");
+    }
+
+    this.server = server;
+    this.port = port;
+
+    await ensureAiBridgeShim(this.ctx.app);
+    const stateFile = aiBridgeStatePath(this.ctx.app.vault.configDir);
+    await this.ctx.app.vault.adapter.write(stateFile, JSON.stringify({
+      port,
+      token: this.token,
+      startedAt: new Date().toISOString()
+    }, null, 2));
+
+    this.ctx.logger?.debug("本地 AI MCP 服务已启动", { port });
+    return this.getRuntimeInfo();
+  }
+
+  async stop(): Promise<void> {
+    const server = this.server;
+    this.server = undefined;
+    this.port = undefined;
+    this.token = "";
+    if (server) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    const stateFile = aiBridgeStatePath(this.ctx.app.vault.configDir);
+    if (await this.ctx.app.vault.adapter.exists(stateFile).catch(() => false)) {
+      await this.ctx.app.vault.adapter.remove(stateFile).catch(() => {});
+    }
+  }
+
+  private async handleHttpRequest(req: NodeIncomingMessage, res: NodeServerResponse): Promise<void> {
+    const urlPath = (req.url || "").split("?")[0];
+    if (req.method === "GET" && urlPath === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, server: SERVER_INFO }));
+      return;
+    }
+
+    const authHeader = Array.isArray(req.headers.authorization)
+      ? req.headers.authorization[0]
+      : req.headers.authorization;
+    if (authHeader !== `Bearer ${this.token}`) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Unauthorized" }));
+      return;
+    }
+
+    if (req.method !== "POST" || urlPath !== "/mcp") {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Not Found" }));
+      return;
+    }
+
+    try {
+      const raw = await readHttpBody(req);
+      const parsed = JSON.parse(raw) as unknown;
+      const reply = await handleAiMcpRequest(this.ctx, parsed as JsonRpcRequest);
+      if (!reply) {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(reply));
+    } catch (error) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: error instanceof Error ? error.message : String(error) }
+      }));
+    }
+  }
+}

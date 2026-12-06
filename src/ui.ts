@@ -10,6 +10,8 @@ import { requestConfirmation } from "./confirm";
 import { createEmptyFileAuthorRegistry, listAuthorableMarkdownFiles, type FileAuthorRegistry, type FileAuthorService } from "./file-authors";
 import { AuthorDisplayService, parseAuthorDisplayMappings, type AuthorDisplayMappings } from "./author-display";
 import { PRIVATE_FOLDER } from "./constants";
+import type { AiBridgeRuntimeInfo } from "./ai-bridge";
+import { renderMcpConfigJson } from "./ai-workspace";
 
 export const DASHBOARD_VIEW_TYPE = "team-core-history";
 export const COMMIT_HISTORY_VIEW_TYPE = "team-core-commit-history";
@@ -1084,6 +1086,8 @@ type TeamCorePluginHost = Plugin & {
   confirmPrivateRemoteOverwrite(): Promise<void>;
   refreshAuthorDisplays(): void;
   confirmRemoteOverwrite(): Promise<void>;
+  getAiBridgeRuntimeInfo(): AiBridgeRuntimeInfo;
+  generateAiWorkspaceConfig(): Promise<string[]>;
 };
 
 type TextSettingKey = "gitUrl" | "gitUsername" | "gitPassword" | "s3Endpoint" | "s3Region" | "s3Bucket" | "s3Prefix" | "s3AccessKey" | "s3SecretKey" | "attachmentWebdavUrl" | "attachmentWebdavUsername" | "attachmentWebdavPassword";
@@ -1114,6 +1118,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
         this.remoteOverwriteDefinition()
       ]),
       this.group("私人笔记多端同步", this.privateSyncDefinitions()),
+      this.group("AI 协作与本地接口", this.aiBridgeDefinitions()),
       this.group("团队公共插件", [this.sharedPluginsDefinition()]),
       this.group("Git 作者显示", [this.authorDisplayMappingsDefinition()]),
       this.group("快速导入 / 导出", [this.transferDefinition()])
@@ -1148,6 +1153,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     this.addAutoSyncIdleControl(new Setting(containerEl));
     this.addRemoteOverwriteEntry(new Setting(containerEl).setName("重置本地并重新同步"));
     this.renderPrivateSyncSettings(containerEl);
+    this.renderAiBridgeSettings(containerEl);
     new Setting(containerEl).setName("团队公共插件").setHeading();
     this.addSharedPluginsEntry(new Setting(containerEl).setName("公共插件管理"));
     new Setting(containerEl).setName("Git 作者显示").setHeading();
@@ -1333,6 +1339,103 @@ export class TeamCoreSettingTab extends PluginSettingTab {
 
   private privateTransferDefinition(): SettingDefinition {
     return { name: "私人笔记配置字符串", desc: "仅导入或导出你的私人 WebDAV/S3 设置，不包含团队配置或同步快照。", render: (setting) => this.addPrivateTransferControl(setting) };
+  }
+
+  private aiBridgeStatusDescription(): string {
+    const info = this.teamPlugin.getAiBridgeRuntimeInfo();
+    if (info.running && info.port) {
+      return `运行中：127.0.0.1:${info.port}（仅本机回环访问，鉴权令牌保存在本机配置目录中）。`;
+    }
+    return "默认关闭，仅桌面端可用。开启后在本机 127.0.0.1 启动本地协议服务，供外部 AI 工具安全管理公共与私人笔记。";
+  }
+
+  private aiBridgeDefinitions(): SettingDefinition[] {
+    const definitions: SettingDefinition[] = [
+      {
+        name: "启用本地 AI 桥接服务",
+        desc: this.aiBridgeStatusDescription(),
+        aliases: ["AI", "MCP", "AGENTS.md", "aiBridgeEnabled"],
+        render: (setting) => this.addAiBridgeToggle(setting, "aiBridgeEnabled")
+      },
+      {
+        name: "允许 AI 执行写操作与同步",
+        desc: "允许通过本地桥接修改作者归属、编辑私人笔记、将私人草稿发布到公共库以及触发安全同步。关闭后仅允许只读查询。",
+        aliases: ["aiBridgeAllowWrite", "AI 写权限"],
+        render: (setting) => this.addAiBridgeToggle(setting, "aiBridgeAllowWrite")
+      },
+      {
+        name: "允许 AI 管理私人笔记",
+        desc: `默认关闭。开启后，本地桥接允许读写与发布“${PRIVATE_FOLDER}/”目录内的笔记；关闭时私人笔记对 AI 完全不可见。`,
+        aliases: ["aiBridgeAllowPrivateNotes", "私人笔记 AI"],
+        render: (setting) => this.addAiBridgeToggle(setting, "aiBridgeAllowPrivateNotes")
+      },
+      {
+        name: "生成目录级 AI 配置",
+        desc: "在当前知识库写入通用 AGENTS.md、.mcp.json、CLAUDE.md 与零依赖 Stdio 桥接脚本（不含任何密钥或绝对路径），兼容主流 AI 工具。",
+        aliases: ["AGENTS.md", ".mcp.json", "CLAUDE.md"],
+        render: (setting) => this.addAiWorkspaceActions(setting)
+      }
+    ];
+    return definitions;
+  }
+
+  private renderAiBridgeSettings(container: HTMLElement): void {
+    new Setting(container).setName("AI 协作与本地接口").setHeading();
+    this.addAiBridgeToggle(
+      new Setting(container).setName("启用本地 AI 桥接服务").setDesc(this.aiBridgeStatusDescription()),
+      "aiBridgeEnabled"
+    );
+    this.addAiBridgeToggle(
+      new Setting(container).setName("允许 AI 执行写操作与同步").setDesc("允许通过本地桥接修改作者归属、编辑私人笔记、将私人草稿发布到公共库以及触发安全同步。关闭后仅允许只读查询。"),
+      "aiBridgeAllowWrite"
+    );
+    this.addAiBridgeToggle(
+      new Setting(container).setName("允许 AI 管理私人笔记").setDesc(`默认关闭。开启后，本地桥接允许读写与发布“${PRIVATE_FOLDER}/”目录内的笔记；关闭时私人笔记对 AI 完全不可见。`),
+      "aiBridgeAllowPrivateNotes"
+    );
+    this.addAiWorkspaceActions(
+      new Setting(container).setName("生成目录级 AI 配置").setDesc("在当前知识库写入通用 AGENTS.md、.mcp.json、CLAUDE.md 与零依赖 Stdio 桥接脚本（不含任何密钥或绝对路径），兼容主流 AI 工具。")
+    );
+  }
+
+  private addAiBridgeToggle(setting: Setting, key: "aiBridgeEnabled" | "aiBridgeAllowWrite" | "aiBridgeAllowPrivateNotes"): void {
+    setting.addToggle((toggle) => {
+      toggle.setValue(this.teamPlugin.teamCoreSettings[key]).onChange(async (value) => {
+        this.teamPlugin.teamCoreSettings[key] = value;
+        await this.teamPlugin.saveSettings();
+        this.refreshSettings();
+      });
+    });
+  }
+
+  private addAiWorkspaceActions(setting: Setting): void {
+    setting.addButton((button) => {
+      button.setIcon("file-code").setTooltip("生成或更新 AGENTS.md、.mcp.json 与桥接脚本");
+      button.buttonEl.appendText("生成目录配置");
+      button.onClick(async () => {
+        button.setDisabled(true);
+        try {
+          await this.teamPlugin.generateAiWorkspaceConfig();
+        } catch (error) {
+          new Notice(`生成目录级 AI 配置失败：${error instanceof Error ? error.message : String(error)}`);
+        } finally {
+          button.setDisabled(false);
+        }
+      });
+    });
+    setting.addButton((button) => {
+      button.setIcon("copy").setTooltip("复制通用目录级 JSON 配置");
+      button.buttonEl.appendText("复制 JSON 配置");
+      button.onClick(async () => {
+        const snippet = renderMcpConfigJson(this.app.vault.configDir);
+        try {
+          await navigator.clipboard.writeText(snippet);
+          new Notice("已复制通用目录级 JSON 配置");
+        } catch {
+          new Notice("无法访问剪贴板，请直接查看知识库根目录的 .mcp.json");
+        }
+      });
+    });
   }
 
   private addSharedPluginsEntry(setting: Setting): void {

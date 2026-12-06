@@ -81,6 +81,12 @@ export interface TeamCoreSettings {
   publicSyncTransaction?: PublicSyncTransaction;
   /** Download remote attachments on demand when opening a note instead of eagerly during sync. */
   lazyAttachments: boolean;
+  /** Enable local-only loopback MCP server (127.0.0.1) for external AI agents on desktop. */
+  aiBridgeEnabled: boolean;
+  /** Allow external AI agents to perform write actions (author updates, private note edits, sync). */
+  aiBridgeAllowWrite: boolean;
+  /** Allow external AI agents to access and manage notes under the private folder. */
+  aiBridgeAllowPrivateNotes: boolean;
 }
 
 export const DEFAULT_SETTINGS: TeamCoreSettings = {
@@ -118,7 +124,10 @@ export const DEFAULT_SETTINGS: TeamCoreSettings = {
   pendingDeletionFolders: [],
   pendingPublicMoves: [],
   publicSyncTransaction: undefined,
-  lazyAttachments: false
+  lazyAttachments: false,
+  aiBridgeEnabled: false,
+  aiBridgeAllowWrite: true,
+  aiBridgeAllowPrivateNotes: false
 };
 
 export interface PendingPublicMove {

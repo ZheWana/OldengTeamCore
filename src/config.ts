@@ -192,7 +192,10 @@ export function mergeSettings(data: unknown): TeamCoreSettings {
     pendingDeletionFolders: Array.isArray(input.pendingDeletionFolders) ? input.pendingDeletionFolders : DEFAULT_SETTINGS.pendingDeletionFolders,
     pendingPublicMoves: Array.isArray(input.pendingPublicMoves) ? input.pendingPublicMoves : DEFAULT_SETTINGS.pendingPublicMoves,
     publicSyncTransaction: normalizePublicSyncTransaction(input.publicSyncTransaction),
-    lazyAttachments: typeof input.lazyAttachments === "boolean" ? input.lazyAttachments : DEFAULT_SETTINGS.lazyAttachments
+    lazyAttachments: typeof input.lazyAttachments === "boolean" ? input.lazyAttachments : DEFAULT_SETTINGS.lazyAttachments,
+    aiBridgeEnabled: typeof input.aiBridgeEnabled === "boolean" ? input.aiBridgeEnabled : DEFAULT_SETTINGS.aiBridgeEnabled,
+    aiBridgeAllowWrite: typeof input.aiBridgeAllowWrite === "boolean" ? input.aiBridgeAllowWrite : DEFAULT_SETTINGS.aiBridgeAllowWrite,
+    aiBridgeAllowPrivateNotes: typeof input.aiBridgeAllowPrivateNotes === "boolean" ? input.aiBridgeAllowPrivateNotes : DEFAULT_SETTINGS.aiBridgeAllowPrivateNotes
   });
 }
 
@@ -291,7 +294,10 @@ function normalizeSettings(input: TeamCoreSettings): TeamCoreSettings {
       : [],
     pendingPublicMoves: normalizePendingPublicMoves(input.pendingPublicMoves),
     publicSyncTransaction: normalizePublicSyncTransaction(input.publicSyncTransaction),
-    lazyAttachments: typeof input.lazyAttachments === "boolean" ? input.lazyAttachments : false
+    lazyAttachments: typeof input.lazyAttachments === "boolean" ? input.lazyAttachments : false,
+    aiBridgeEnabled: typeof input.aiBridgeEnabled === "boolean" ? input.aiBridgeEnabled : false,
+    aiBridgeAllowWrite: typeof input.aiBridgeAllowWrite === "boolean" ? input.aiBridgeAllowWrite : true,
+    aiBridgeAllowPrivateNotes: typeof input.aiBridgeAllowPrivateNotes === "boolean" ? input.aiBridgeAllowPrivateNotes : false
   };
   try {
     return { ...merged, authorDisplayMappings: normalizeAuthorDisplayMappings(input.authorDisplayMappings) };
