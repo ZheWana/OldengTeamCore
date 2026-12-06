@@ -1,4 +1,4 @@
-import { ButtonComponent, ItemView, Modal, Notice, PluginSettingTab, Setting, TFile, WorkspaceLeaf, setIcon, setTooltip, type App, type Plugin, type SettingDefinition, type SettingDefinitionItem } from "obsidian";
+import { ButtonComponent, FuzzySuggestModal, ItemView, Modal, Notice, PluginSettingTab, Setting, TFile, WorkspaceLeaf, setIcon, setTooltip, type App, type FuzzyMatch, type Plugin, type SettingDefinition, type SettingDefinitionItem } from "obsidian";
 import { exportPrivateSettings, exportSettings, importPrivateSettings, importSettings } from "./config";
 import { readManifest } from "./manifest";
 import { GitRepository } from "./git";
@@ -1077,14 +1077,66 @@ class FileAuthorManagerModal extends Modal {
   }
 }
 
+export interface TeamCoreToolItem {
+  category: string;
+  label: string;
+  description: string;
+  keywords?: string;
+  run: () => void;
+}
+
+export class TeamCoreToolsModal extends FuzzySuggestModal<TeamCoreToolItem> {
+  private readonly items: readonly TeamCoreToolItem[];
+
+  constructor(app: App, items: readonly TeamCoreToolItem[]) {
+    super(app);
+    this.items = items;
+    this.setPlaceholder("搜索工具与高级操作…");
+  }
+
+  getItems(): TeamCoreToolItem[] {
+    return [...this.items];
+  }
+
+  getItemText(item: TeamCoreToolItem): string {
+    return `${item.category} ${item.label} ${item.description} ${item.keywords ?? ""}`;
+  }
+
+  renderSuggestion(match: FuzzyMatch<TeamCoreToolItem>, el: HTMLElement): void {
+    const { item } = match;
+    const row = el.createDiv({ cls: "team-core-tool-item" });
+    const title = row.createDiv({ cls: "team-core-tool-title" });
+    title.createSpan({ text: `[${item.category}] `, cls: "team-core-tool-category" });
+    title.createSpan({ text: item.label });
+    row.createDiv({ text: item.description, cls: "team-core-tool-desc" });
+  }
+
+  onChooseItem(item: TeamCoreToolItem): void {
+    item.run();
+  }
+}
+
 type TeamCorePluginHost = Plugin & {
   teamCoreSettings: TeamCoreSettings;
   coordinator: SyncCoordinator;
   saveSettings(): Promise<void>;
+  handleSyncAction(): Promise<void>;
+  pullQqInbox(notifyWhenEmpty?: boolean): Promise<void>;
+  openConflictEditor(): Promise<void>;
+  downloadAllRemoteAttachments(): Promise<void>;
+  normalizeAllAttachments(): Promise<void>;
   migratePublicAttachments(): Promise<void>;
   syncPrivateNotes(): Promise<void>;
   pullPrivateNotes(): Promise<void>;
   confirmPrivateRemoteOverwrite(): Promise<void>;
+  openDashboard(): Promise<void>;
+  openCommitHistory(): Promise<void>;
+  openLocalChanges(): Promise<void>;
+  confirmClone(): Promise<void>;
+  confirmInitialize(): Promise<void>;
+  confirmClearRemote(): void;
+  copyDiagnostics(): Promise<void>;
+  exportDiagnosticsFile(): Promise<void>;
   refreshAuthorDisplays(): void;
   confirmRemoteOverwrite(): Promise<void>;
   getAiBridgeRuntimeInfo(): AiBridgeRuntimeInfo;
@@ -1116,13 +1168,18 @@ export class TeamCoreSettingTab extends PluginSettingTab {
         this.toggleDefinition("启用自动同步", "autoSync", "关闭后不会因保存自动同步，只能通过“立即同步”手动执行。"),
         this.toggleDefinition("按需下载附件", "lazyAttachments", "开启后仅在打开笔记时自动拉取缺失附件，大幅降低移动端与大库同步耗时。"),
         this.autoSyncIdleDefinition(),
+        this.syncQuickActionsDefinition(),
+        this.downloadAllAttachmentsDefinition(),
+        this.cloneRemoteDefinition(),
         this.remoteOverwriteDefinition()
       ]),
+      this.group("团队视图", [this.teamViewsDefinition()]),
       this.group("私人笔记多端同步", this.privateSyncDefinitions()),
       this.group("AI 协作与本地接口", this.aiBridgeDefinitions()),
       this.group("团队公共插件", [this.sharedPluginsDefinition()]),
       this.group("Git 作者显示", [this.authorDisplayMappingsDefinition()]),
-      this.group("快速导入 / 导出", [this.remoteConfigDefinition(), this.transferDefinition()])
+      this.group("快速导入 / 导出", [this.remoteConfigDefinition(), this.transferDefinition()]),
+      this.group("维护与诊断", this.maintenanceDefinitions())
     ];
   }
 
@@ -1148,11 +1205,17 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       for (const [name, key, secret] of [["Endpoint", "s3Endpoint", false], ["Region", "s3Region", false], ["Bucket / Space", "s3Bucket", false], ["Prefix", "s3Prefix", false], ["Access Key", "s3AccessKey", true], ["Secret Key", "s3SecretKey", true]] as const) this.addTextControl(new Setting(containerEl).setName(name), key, secret);
     }
     this.addAttachmentMigrationAction(new Setting(containerEl).setName("迁移已有附件到当前存储").setDesc("切换公共附件存储后执行。会复制清单中的全部附件到当前存储，不修改 Git、Markdown 或旧存储。"));
+    this.addNormalizeAttachmentsAction(new Setting(containerEl).setName("规范化全部附件").setDesc("扫描公共笔记并统一重命名与更新附件引用，适用于初次迁移或修复外部变更。"));
     new Setting(containerEl).setName("同步").setHeading();
     this.addToggleControl(new Setting(containerEl).setName("启用自动同步").setDesc("关闭后不会因保存自动同步，只能通过“立即同步”手动执行。"), "autoSync");
     this.addToggleControl(new Setting(containerEl).setName("按需下载附件").setDesc("开启后仅在打开笔记时自动拉取缺失附件，大幅降低移动端与大库同步耗时。"), "lazyAttachments");
     this.addAutoSyncIdleControl(new Setting(containerEl));
+    this.addSyncQuickActions(new Setting(containerEl).setName("快捷同步操作").setDesc("手动执行双向同步、拉取灵感收件箱或处理同步冲突。"));
+    this.addDownloadAllAttachmentsAction(new Setting(containerEl).setName("下载全部远端附件").setDesc("一次性把远端公共附件全部缓存到本机，便于离线浏览。"));
+    this.addCloneRemoteAction(new Setting(containerEl).setName("从远端知识库导入").setDesc("适用于新成员首次在空知识库中接入已有团队远端。"));
     this.addRemoteOverwriteEntry(new Setting(containerEl).setName("重置本地并重新同步"));
+    new Setting(containerEl).setName("团队视图").setHeading();
+    this.addTeamViewsActions(new Setting(containerEl).setName("打开团队视图").setDesc("快速打开团队看板、查看未同步的本地修改或浏览提交历史。"));
     this.renderPrivateSyncSettings(containerEl);
     this.renderAiBridgeSettings(containerEl);
     new Setting(containerEl).setName("团队公共插件").setHeading();
@@ -1162,6 +1225,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName("快速导入 / 导出").setHeading();
     this.addRemoteConfigControl(new Setting(containerEl).setName("服务器加密配置"));
     this.addTransferControl(new Setting(containerEl).setName("配置字符串"));
+    this.renderMaintenanceSettings(containerEl);
   }
 
   private group(heading: string, items: SettingDefinition[]): SettingDefinitionItem {
@@ -1221,7 +1285,158 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       desc: "切换公共附件存储后执行。会复制清单中的全部附件到当前存储，不修改 Git、Markdown 或旧存储。",
       render: (setting) => this.addAttachmentMigrationAction(setting)
     });
+    definitions.push({
+      name: "规范化全部附件",
+      desc: "扫描公共笔记并统一重命名与更新附件引用，适用于初次迁移或修复外部变更。",
+      aliases: ["规范化附件", "整理附件"],
+      render: (setting) => this.addNormalizeAttachmentsAction(setting)
+    });
     return definitions;
+  }
+
+  private addNormalizeAttachmentsAction(setting: Setting): void {
+    setting.addButton((button) => {
+      button.setIcon("wand-2").setTooltip("规范化全部附件");
+      button.buttonEl.appendText("规范化附件");
+      button.onClick(async () => {
+        button.setDisabled(true);
+        try { await this.teamPlugin.normalizeAllAttachments(); }
+        finally { button.setDisabled(false); }
+      });
+    });
+  }
+
+  private syncQuickActionsDefinition(): SettingDefinition {
+    return {
+      name: "快捷同步操作",
+      desc: "手动执行双向同步、拉取灵感收件箱或处理同步冲突。",
+      aliases: ["立即同步", "拉取灵感收件箱", "解决同步冲突"],
+      render: (setting) => this.addSyncQuickActions(setting)
+    };
+  }
+
+  private addSyncQuickActions(setting: Setting): void {
+    setting.addButton((button) => {
+      button.setButtonText("立即同步").onClick(() => void this.teamPlugin.handleSyncAction());
+    });
+    setting.addButton((button) => {
+      button.setButtonText("拉取收件箱").onClick(() => void this.teamPlugin.pullQqInbox(true));
+    });
+    setting.addButton((button) => {
+      button.setButtonText("解决冲突").onClick(() => void this.teamPlugin.openConflictEditor());
+    });
+  }
+
+  private downloadAllAttachmentsDefinition(): SettingDefinition {
+    return {
+      name: "下载全部远端附件",
+      desc: "一次性把远端公共附件全部缓存到本机，便于离线浏览。",
+      aliases: ["离线附件", "缓存附件"],
+      render: (setting) => this.addDownloadAllAttachmentsAction(setting)
+    };
+  }
+
+  private addDownloadAllAttachmentsAction(setting: Setting): void {
+    setting.addButton((button) => {
+      button.setIcon("download").setTooltip("下载全部远端附件");
+      button.buttonEl.appendText("下载全部附件");
+      button.onClick(async () => {
+        button.setDisabled(true);
+        try { await this.teamPlugin.downloadAllRemoteAttachments(); }
+        finally { button.setDisabled(false); }
+      });
+    });
+  }
+
+  private cloneRemoteDefinition(): SettingDefinition {
+    return {
+      name: "从远端知识库导入",
+      desc: "适用于新成员首次在空知识库中接入已有团队远端。",
+      aliases: ["克隆远端", "首次导入"],
+      render: (setting) => this.addCloneRemoteAction(setting)
+    };
+  }
+
+  private addCloneRemoteAction(setting: Setting): void {
+    setting.addButton((button) => {
+      button.setIcon("folder-down").setTooltip("从远端知识库导入");
+      button.buttonEl.appendText("导入远端");
+      button.onClick(() => void this.teamPlugin.confirmClone());
+    });
+  }
+
+  private teamViewsDefinition(): SettingDefinition {
+    return {
+      name: "打开团队视图",
+      desc: "快速打开团队看板、查看未同步的本地修改或浏览提交历史。",
+      aliases: ["团队看板", "本地修改", "提交历史"],
+      render: (setting) => this.addTeamViewsActions(setting)
+    };
+  }
+
+  private addTeamViewsActions(setting: Setting): void {
+    setting.addButton((button) => {
+      button.setButtonText("团队看板").onClick(() => void this.teamPlugin.openDashboard());
+    });
+    setting.addButton((button) => {
+      button.setButtonText("本地修改").onClick(() => void this.teamPlugin.openLocalChanges());
+    });
+    setting.addButton((button) => {
+      button.setButtonText("提交历史").onClick(() => void this.teamPlugin.openCommitHistory());
+    });
+  }
+
+  private maintenanceDefinitions(): SettingDefinition[] {
+    return [
+      {
+        name: "诊断日志",
+        desc: "遇到同步异常时可导出脱敏诊断日志或复制到剪贴板，发送给管理员排查。",
+        aliases: ["导出诊断日志", "复制诊断信息", "排错"],
+        render: (setting) => this.addDiagnosticsActions(setting)
+      },
+      {
+        name: "初始化并同步当前知识库",
+        desc: "仅限管理员创建全新的空远端仓库时使用；普通成员请使用“从远端知识库导入”。",
+        aliases: ["初始化远端", "管理员建库"],
+        render: (setting) => this.addInitializeRemoteAction(setting)
+      },
+      {
+        name: "测试：清空远端 Git 与公共附件",
+        desc: "仅用于测试环境，会删除远端主分支和公共附件对象，并要求二次确认。生产库切勿点击。",
+        aliases: ["清空远端", "测试清空"],
+        render: (setting) => this.addClearRemoteAction(setting)
+      }
+    ];
+  }
+
+  private renderMaintenanceSettings(container: HTMLElement): void {
+    new Setting(container).setName("维护与诊断").setHeading();
+    this.addDiagnosticsActions(new Setting(container).setName("诊断日志").setDesc("遇到同步异常时可导出脱敏诊断日志或复制到剪贴板，发送给管理员排查。"));
+    this.addInitializeRemoteAction(new Setting(container).setName("初始化并同步当前知识库").setDesc("仅限管理员创建全新的空远端仓库时使用；普通成员请使用“从远端知识库导入”。"));
+    this.addClearRemoteAction(new Setting(container).setName("测试：清空远端 Git 与公共附件").setDesc("仅用于测试环境，会删除远端主分支和公共附件对象，并要求二次确认。生产库切勿点击。"));
+  }
+
+  private addDiagnosticsActions(setting: Setting): void {
+    setting.addButton((button) => {
+      button.setButtonText("导出诊断日志").onClick(() => void this.teamPlugin.exportDiagnosticsFile());
+    });
+    setting.addButton((button) => {
+      button.setButtonText("复制诊断信息").onClick(() => void this.teamPlugin.copyDiagnostics());
+    });
+  }
+
+  private addInitializeRemoteAction(setting: Setting): void {
+    setting.addButton((button) => {
+      button.setButtonText("初始化远端").onClick(() => void this.teamPlugin.confirmInitialize());
+    });
+  }
+
+  private addClearRemoteAction(setting: Setting): void {
+    setting.addButton((button) => {
+      button.setButtonText("清空远端测试数据");
+      button.buttonEl.addClass("team-core-destructive-button");
+      button.onClick(() => void this.teamPlugin.confirmClearRemote());
+    });
   }
 
   private addAttachmentMigrationAction(setting: Setting): void {
@@ -1376,9 +1591,25 @@ export class TeamCoreSettingTab extends PluginSettingTab {
         desc: `编辑保存在 ${AGENTS_RULES_PATH} 并随团队同步的公共 Agent 规范；插件会自动写入本机 ${AGENTS_GUIDE_PATH} 的托管区块，区块外可保留个人规范。`,
         aliases: ["AGENTS.md", "agents-rules", "Agent 公共规范"],
         render: (setting) => this.addAgentsRulesEntry(setting)
+      },
+      {
+        name: "生成知识库 AI 规范与目录级配置",
+        desc: "重新生成本地 AI 规范文件与目录级桥接配置。",
+        aliases: ["AI 规范", "生成桥接配置"],
+        render: (setting) => this.addGenerateAiWorkspaceAction(setting)
       }
     ];
     return definitions;
+  }
+
+  private addGenerateAiWorkspaceAction(setting: Setting): void {
+    setting.addButton((button) => {
+      button.setButtonText("立即生成").onClick(async () => {
+        button.setDisabled(true);
+        try { await this.teamPlugin.generateAiWorkspaceConfig(); }
+        finally { button.setDisabled(false); }
+      });
+    });
   }
 
   private renderAiBridgeSettings(container: HTMLElement): void {
@@ -1399,6 +1630,11 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       new Setting(container)
         .setName("Agent 公共规范")
         .setDesc(`编辑保存在 ${AGENTS_RULES_PATH} 并随团队同步的公共 Agent 规范；插件会自动写入本机 ${AGENTS_GUIDE_PATH} 的托管区块，区块外可保留个人规范。`)
+    );
+    this.addGenerateAiWorkspaceAction(
+      new Setting(container)
+        .setName("生成知识库 AI 规范与目录级配置")
+        .setDesc("重新生成本地 AI 规范文件与目录级桥接配置。")
     );
   }
 

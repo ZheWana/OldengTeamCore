@@ -5,7 +5,7 @@ import { DiagnosticsModal } from "./diagnostics-ui";
 import { parseLogEntries, PluginLogger, type LogEntry } from "./logger";
 import { SyncCoordinator, type RemoteDeletionDecision, type RemoteDeletionGroups } from "./sync";
 import type { PublicWorktreeChange } from "./git";
-import { COMMIT_HISTORY_VIEW_TYPE, DASHBOARD_VIEW_TYPE, LOCAL_CHANGES_VIEW_TYPE, TeamCoreCommitHistoryView, TeamCoreDashboardView, TeamCoreLocalChangesView, TeamCoreSettingTab } from "./ui";
+import { COMMIT_HISTORY_VIEW_TYPE, DASHBOARD_VIEW_TYPE, LOCAL_CHANGES_VIEW_TYPE, TeamCoreCommitHistoryView, TeamCoreDashboardView, TeamCoreLocalChangesView, TeamCoreSettingTab, TeamCoreToolsModal, type TeamCoreToolItem } from "./ui";
 import { ConflictEditorModal } from "./conflict-ui";
 import { requestConfirmation, requestDeletionConfirmation, type DeletionRestoreItem } from "./confirm";
 import { createVaultAdapter, isHiddenAssetsFolderPath, isPrivatePath } from "./vault";
@@ -127,24 +127,6 @@ export default class TeamCorePlugin extends Plugin {
       () => this.authorDisplayService(),
       () => this.coordinator.markManagedPathChanged(MANIFEST_PATH)
     ));
-    this.addCommand({ id: "sync-now", name: "立即同步", callback: () => void this.handleSyncAction() });
-    this.addCommand({ id: "pull-qq-inbox", name: "拉取灵感收件箱", callback: () => void this.pullQqInbox(true) });
-    this.addCommand({ id: "sync-private-notes", name: "仅同步私人笔记", callback: () => void this.syncPrivateNotes() });
-    this.addCommand({ id: "pull-private-notes", name: "从远端导入私人笔记", callback: () => void this.pullPrivateNotes() });
-    this.addCommand({ id: "overwrite-private-notes", name: "重置私人笔记并重新同步", callback: () => void this.confirmPrivateRemoteOverwrite() });
-    this.addCommand({ id: "resolve-conflicts", name: "解决同步冲突", callback: () => void this.openConflictEditor() });
-    this.addCommand({ id: "normalize-attachments", name: "规范化全部附件", callback: () => void this.coordinator.normalizeAllAttachments() });
-    this.addCommand({
-      id: "download-all-attachments",
-      name: "下载全部远端附件",
-      callback: () => {
-        new Notice("正在检查并下载远端附件…");
-        void this.coordinator.downloadAllAttachments()
-          .then(() => new Notice("远端附件已同步完成"))
-          .catch((error) => new Notice(`下载远端附件失败：${error instanceof Error ? error.message : String(error)}`));
-      }
-    });
-    this.addCommand({ id: "migrate-public-attachments", name: "迁移已有公共附件到当前存储", callback: () => void this.migratePublicAttachments() });
     this.registerView(COMMIT_HISTORY_VIEW_TYPE, (leaf) => new TeamCoreCommitHistoryView(
       leaf,
       () => this.teamCoreSettings,
@@ -155,16 +137,13 @@ export default class TeamCorePlugin extends Plugin {
       () => this.coordinator.getLocalChangeSnapshot(),
       (item) => this.coordinator.discardLocalChange(item)
     ));
-    this.addCommand({ id: "open-dashboard", name: "打开团队看板", callback: () => void this.openDashboard() });
-    this.addCommand({ id: "open-commit-history", name: "打开提交历史", callback: () => void this.openCommitHistory() });
-    this.addCommand({ id: "open-local-changes", name: "打开本地修改", callback: () => void this.openLocalChanges() });
-    this.addCommand({ id: "generate-ai-workspace", name: "生成知识库 AI 规范与目录级配置", callback: () => void this.generateAiWorkspaceConfig() });
-    this.addCommand({ id: "initialize-remote", name: "初始化并同步当前知识库", callback: () => void this.confirmInitialize() });
+    this.addCommand({ id: "sync-now", name: "立即同步", callback: () => void this.handleSyncAction() });
     this.addCommand({ id: "clone-remote", name: "从远端知识库导入", callback: () => void this.confirmClone() });
-    this.addCommand({ id: "overwrite-from-remote", name: "重置本地并重新同步", callback: () => void this.confirmRemoteOverwrite() });
-    this.addCommand({ id: "clear-remote-test-data", name: "测试：清空远端 Git 与公共附件", callback: () => this.confirmClearRemote() });
-    this.addCommand({ id: "copy-diagnostics", name: "复制诊断信息", callback: () => void this.copyDiagnostics() });
-    this.addCommand({ id: "export-diagnostics-log", name: "导出诊断日志", callback: () => void this.exportDiagnosticsFile() });
+    this.addCommand({ id: "pull-qq-inbox", name: "拉取灵感收件箱", callback: () => void this.pullQqInbox(true) });
+    this.addCommand({ id: "open-dashboard", name: "打开团队看板", callback: () => void this.openDashboard() });
+    this.addCommand({ id: "open-local-changes", name: "打开本地修改", callback: () => void this.openLocalChanges() });
+    this.addCommand({ id: "open-commit-history", name: "打开提交历史", callback: () => void this.openCommitHistory() });
+    this.addCommand({ id: "open-tools-menu", name: "更多工具与高级操作…", callback: () => this.openToolsMenu() });
     this.registerEvent(this.app.vault.on("modify", (file) => {
       if (!(file instanceof TFile)) return;
       if (file.path === FILE_AUTHORS_PATH) this.invalidateFileAuthors();
@@ -549,7 +528,7 @@ export default class TeamCorePlugin extends Plugin {
     }
   }
 
-  private async handleSyncAction(): Promise<void> {
+  async handleSyncAction(): Promise<void> {
     if (this.latestSnapshot.state === "conflict") {
       await this.openConflictEditor();
       return;
@@ -619,7 +598,40 @@ export default class TeamCorePlugin extends Plugin {
     }
   }
 
-  private async openConflictEditor(): Promise<void> {
+  openToolsMenu(): void {
+    const items: TeamCoreToolItem[] = [
+      { category: "冲突与恢复", label: "解决同步冲突", description: "打开冲突编辑器对比并合并冲突文件", keywords: "conflict", run: () => void this.openConflictEditor() },
+      { category: "冲突与恢复", label: "重置本地并重新同步", description: "清空本地公共知识库后从远端完整恢复（保留私人笔记）", keywords: "reset overwrite", run: () => void this.confirmRemoteOverwrite() },
+      { category: "附件", label: "下载全部远端附件", description: "将远端公共附件一次性全部缓存到本机", keywords: "attachment download", run: () => void this.downloadAllRemoteAttachments() },
+      { category: "附件", label: "规范化全部附件", description: "统一重命名公共附件并更新笔记链接与清单", keywords: "normalize", run: () => void this.normalizeAllAttachments() },
+      { category: "附件", label: "迁移已有公共附件到当前存储", description: "切换附件存储后复制已有公共附件到当前存储", keywords: "migrate s3 webdav", run: () => void this.migratePublicAttachments() },
+      { category: "私人笔记", label: "仅同步私人笔记", description: "通过个人网盘同步私人笔记目录，不影响公共库", keywords: "private sync", run: () => void this.syncPrivateNotes() },
+      { category: "私人笔记", label: "从远端导入私人笔记", description: "仅下载个人远端新增或更新的私人笔记", keywords: "private pull", run: () => void this.pullPrivateNotes() },
+      { category: "私人笔记", label: "重置私人笔记并重新同步", description: "清空本地私人笔记后从个人远端完整恢复", keywords: "private reset", run: () => void this.confirmPrivateRemoteOverwrite() },
+      { category: "AI 与诊断", label: "生成知识库 AI 规范与目录级配置", description: "重新生成本地 AI 规范文档与目录级配置", keywords: "ai agents", run: () => void this.generateAiWorkspaceConfig() },
+      { category: "AI 与诊断", label: "导出诊断日志", description: "导出脱敏诊断日志到私人笔记目录发给管理员排查", keywords: "diagnostics log export", run: () => void this.exportDiagnosticsFile() },
+      { category: "AI 与诊断", label: "复制诊断信息", description: "复制脱敏诊断摘要到剪贴板", keywords: "diagnostics copy", run: () => void this.copyDiagnostics() },
+      { category: "管理员", label: "初始化并同步当前知识库", description: "仅限管理员创建全新空远端仓库时使用", keywords: "init admin", run: () => void this.confirmInitialize() },
+      { category: "管理员", label: "测试：清空远端 Git 与公共附件", description: "仅用于测试环境，会要求二次确认", keywords: "clear test admin", run: () => this.confirmClearRemote() }
+    ];
+    new TeamCoreToolsModal(this.app, items).open();
+  }
+
+  async downloadAllRemoteAttachments(): Promise<void> {
+    new Notice("正在检查并下载远端附件…");
+    try {
+      await this.coordinator.downloadAllAttachments();
+      new Notice("远端附件已同步完成");
+    } catch (error) {
+      new Notice(`下载远端附件失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  async normalizeAllAttachments(): Promise<void> {
+    await this.coordinator.normalizeAllAttachments();
+  }
+
+  async openConflictEditor(): Promise<void> {
     if (this.conflictEditor || this.openingConflictEditor) return;
     this.openingConflictEditor = true;
     try {
@@ -646,25 +658,25 @@ export default class TeamCorePlugin extends Plugin {
     }
   }
 
-  private async openDashboard(): Promise<void> {
+  async openDashboard(): Promise<void> {
     const leaf = this.app.workspace.getLeaf(true);
     await leaf.setViewState({ type: DASHBOARD_VIEW_TYPE, active: true });
     await this.app.workspace.revealLeaf(leaf);
   }
 
-  private async openCommitHistory(): Promise<void> {
+  async openCommitHistory(): Promise<void> {
     const leaf = this.app.workspace.getLeaf(true);
     await leaf.setViewState({ type: COMMIT_HISTORY_VIEW_TYPE, active: true });
     await this.app.workspace.revealLeaf(leaf);
   }
 
-  private async openLocalChanges(): Promise<void> {
+  async openLocalChanges(): Promise<void> {
     const leaf = this.app.workspace.getLeaf(true);
     await leaf.setViewState({ type: LOCAL_CHANGES_VIEW_TYPE, active: true });
     await this.app.workspace.revealLeaf(leaf);
   }
 
-  private async confirmInitialize(): Promise<void> {
+  async confirmInitialize(): Promise<void> {
     if (!this.teamCoreSettings.gitUrl) { new Notice("请先配置 Git 远端 URL"); return; }
     try {
       const info = await this.coordinator.inspectConnection();
@@ -695,7 +707,7 @@ export default class TeamCorePlugin extends Plugin {
     catch (error) { new Notice(`初始化失败：${error instanceof Error ? error.message : String(error)}`); }
   }
 
-  private async confirmClone(): Promise<void> {
+  async confirmClone(): Promise<void> {
     if (!this.teamCoreSettings.gitUrl) { new Notice("请先配置 Git 远端 URL"); return; }
     try {
       const info = await this.coordinator.inspectConnection();
@@ -762,7 +774,7 @@ export default class TeamCorePlugin extends Plugin {
     } catch (error) { new Notice(`重新同步失败：${error instanceof Error ? error.message : String(error)}`, 10_000); }
   }
 
-  private confirmClearRemote(): void {
+  confirmClearRemote(): void {
     new ClearRemoteConfirmationModal(this.app, this.teamCoreSettings, async () => {
       const result = await this.coordinator.clearRemoteData();
       const git = result.deletedGitBranch ? "远端 Git main 已删除" : "远端 Git main 原本为空";
@@ -782,7 +794,7 @@ export default class TeamCorePlugin extends Plugin {
     }
   }
 
-  private async copyDiagnostics(): Promise<void> {
+  async copyDiagnostics(): Promise<void> {
     const diagnostics = this.logger.exportText({
       pluginVersion: this.manifest.version,
       state: this.latestSnapshot.state,
@@ -801,7 +813,7 @@ export default class TeamCorePlugin extends Plugin {
     }
   }
 
-  private async exportDiagnosticsFile(): Promise<void> {
+  async exportDiagnosticsFile(): Promise<void> {
     const diagnostics = this.logger.exportText({
       pluginVersion: this.manifest.version,
       state: this.latestSnapshot.state,
