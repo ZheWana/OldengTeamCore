@@ -126,10 +126,10 @@ export const DEFAULT_SETTINGS: TeamCoreSettings = {
   pendingDeletionFolders: [],
   pendingPublicMoves: [],
   publicSyncTransaction: undefined,
-  lazyAttachments: false,
+  lazyAttachments: true,
   aiBridgeEnabled: true,
   aiBridgeAllowWrite: true,
-  aiBridgeAllowPrivateNotes: false,
+  aiBridgeAllowPrivateNotes: true,
   remoteConfigUrl: ""
 };
 

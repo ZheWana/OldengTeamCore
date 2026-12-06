@@ -102,9 +102,9 @@ function createTrackedVault() {
 }
 
 describe("Performance pruning and lazyAttachments settings", () => {
-  it("persists lazyAttachments while defaulting legacy configs to false", () => {
-    expect(mergeSettings({ gitUsername: "wangzhe" }).lazyAttachments).toBe(false);
-    expect(mergeSettings({ lazyAttachments: true }).lazyAttachments).toBe(true);
+  it("persists lazyAttachments while defaulting new/legacy configs to true", () => {
+    expect(mergeSettings({ gitUsername: "wangzhe" }).lazyAttachments).toBe(true);
+    expect(mergeSettings({ lazyAttachments: false }).lazyAttachments).toBe(false);
   });
 
   it("prunes assets/ directory during publicStatusMatrix when no legacy asset is tracked", async () => {

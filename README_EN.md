@@ -55,7 +55,7 @@ If the Community Plugins directory is unavailable, download the matching `main.j
 
 - Keeps `assets/` outside Git and uploads files with 4x concurrency as `tc-sha256-<sha256>.<extension>` to S3-compatible or WebDAV object storage.
 - Tracks only `.team/assets-manifest.json` in Git, commits the manifest after uploads succeed, and prunes `assets/` during status scans when no legacy asset is tracked.
-- Supports optional **on-demand attachment downloads** (`lazyAttachments`) plus a **Download all remote attachments** command.
+- Enables **on-demand attachment downloads** (`lazyAttachments`) by default, plus a **Download all remote attachments** command.
 - Downloads files larger than 8 MiB in 8 MiB Range chunks, writing to a temporary file before atomic replacement and SHA-256 verification.
 - Provides attachment auditing, orphan cleanup, and normalization of existing attachments.
 - Hides `assets/`, `私人笔记/assets/`, and local `AGENTS.md` from Obsidian's file explorer.

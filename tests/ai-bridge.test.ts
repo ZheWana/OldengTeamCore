@@ -169,13 +169,14 @@ describe("AI workspace config & local MCP bridge", () => {
 
   it("keeps AI Bridge toggles local-only and excludes them from shared team config bundles", () => {
     expect(mergeSettings({}).aiBridgeEnabled).toBe(true);
+    expect(mergeSettings({}).aiBridgeAllowPrivateNotes).toBe(true);
     const merged = mergeSettings({ aiBridgeEnabled: false, aiBridgeAllowWrite: false, aiBridgeAllowPrivateNotes: true });
     expect(merged.aiBridgeEnabled).toBe(false);
     expect(merged.aiBridgeAllowWrite).toBe(false);
     expect(merged.aiBridgeAllowPrivateNotes).toBe(true);
 
     const exported = exportSettings(merged);
-    const imported = importSettings(exported, { ...DEFAULT_SETTINGS, aiBridgeEnabled: false });
+    const imported = importSettings(exported, { ...DEFAULT_SETTINGS, aiBridgeEnabled: false, aiBridgeAllowPrivateNotes: false });
     expect(imported.aiBridgeEnabled).toBe(false);
     expect(imported.aiBridgeAllowPrivateNotes).toBe(false);
   });

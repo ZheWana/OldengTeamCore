@@ -2,7 +2,7 @@
 
 ## 0.1.28 - 2026-12-06
 
-- Improve large-vault and mobile sync performance: prune `assets/` during `statusMatrix` scans when no legacy asset is tracked, upload attachments with 4x concurrency, and add optional on-demand attachment downloads (`lazyAttachments`) plus a `下载全部远端附件` command.
+- Improve large-vault and mobile sync performance: prune `assets/` during `statusMatrix` scans when no legacy asset is tracked, upload attachments with 4x concurrency, and enable on-demand attachment downloads (`lazyAttachments`) by default plus a `下载全部远端附件` command.
 - Improve author attribution: automatically mark untouched initial bulk-import notes as `待认领`, and make the inline title author decoration hover-clickable to open a quick author editor modal without changing note typography.
 - Add end-to-end encrypted remote team configuration sync (`PBKDF2-SHA256` + `AES-256-GCM`) under Quick Import / Export so members can pull team settings via HTTPS + team passphrase without copying long `tc1.` strings.
 - Add AI collaboration infrastructure and four-layer safety guardrails:

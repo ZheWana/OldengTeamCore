@@ -1367,7 +1367,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       },
       {
         name: "允许 AI 管理私人笔记",
-        desc: `默认关闭。开启后，本地桥接允许读写与发布“${PRIVATE_FOLDER}/”目录内的笔记；关闭时私人笔记对 AI 完全不可见。`,
+        desc: `默认开启。开启后，本地桥接允许读写与发布“${PRIVATE_FOLDER}/”目录内的笔记；关闭时私人笔记对 AI 完全不可见。`,
         aliases: ["aiBridgeAllowPrivateNotes", "私人笔记 AI"],
         render: (setting) => this.addAiBridgeToggle(setting, "aiBridgeAllowPrivateNotes")
       },
@@ -1392,7 +1392,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       "aiBridgeAllowWrite"
     );
     this.addAiBridgeToggle(
-      new Setting(container).setName("允许 AI 管理私人笔记").setDesc(`默认关闭。开启后，本地桥接允许读写与发布“${PRIVATE_FOLDER}/”目录内的笔记；关闭时私人笔记对 AI 完全不可见。`),
+      new Setting(container).setName("允许 AI 管理私人笔记").setDesc(`默认开启。开启后，本地桥接允许读写与发布“${PRIVATE_FOLDER}/”目录内的笔记；关闭时私人笔记对 AI 完全不可见。`),
       "aiBridgeAllowPrivateNotes"
     );
     this.addAgentsRulesEntry(

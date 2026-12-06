@@ -34,8 +34,9 @@ describe("End-to-end encrypted remote team config", () => {
       ...DEFAULT_SETTINGS,
       gitUsername: "alice",
       autoSync: false,
-      lazyAttachments: true,
+      lazyAttachments: false,
       aiBridgeEnabled: false,
+      aiBridgeAllowPrivateNotes: false,
       remoteConfigUrl: "https://zhewana.cn/team-core-inbox/api/team-config"
     };
 
@@ -46,7 +47,7 @@ describe("End-to-end encrypted remote team config", () => {
     // Local-only member preferences are preserved
     expect(imported.gitUsername).toBe("alice");
     expect(imported.autoSync).toBe(false);
-    expect(imported.lazyAttachments).toBe(true);
+    expect(imported.lazyAttachments).toBe(false);
     expect(imported.aiBridgeEnabled).toBe(false);
     expect(imported.aiBridgeAllowPrivateNotes).toBe(false);
     expect(imported.remoteConfigUrl).toBe("https://zhewana.cn/team-core-inbox/api/team-config");

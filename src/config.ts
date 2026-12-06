@@ -295,10 +295,10 @@ function normalizeSettings(input: TeamCoreSettings): TeamCoreSettings {
       : [],
     pendingPublicMoves: normalizePendingPublicMoves(input.pendingPublicMoves),
     publicSyncTransaction: normalizePublicSyncTransaction(input.publicSyncTransaction),
-    lazyAttachments: typeof input.lazyAttachments === "boolean" ? input.lazyAttachments : false,
-    aiBridgeEnabled: typeof input.aiBridgeEnabled === "boolean" ? input.aiBridgeEnabled : true,
-    aiBridgeAllowWrite: typeof input.aiBridgeAllowWrite === "boolean" ? input.aiBridgeAllowWrite : true,
-    aiBridgeAllowPrivateNotes: typeof input.aiBridgeAllowPrivateNotes === "boolean" ? input.aiBridgeAllowPrivateNotes : false,
+    lazyAttachments: typeof input.lazyAttachments === "boolean" ? input.lazyAttachments : DEFAULT_SETTINGS.lazyAttachments,
+    aiBridgeEnabled: typeof input.aiBridgeEnabled === "boolean" ? input.aiBridgeEnabled : DEFAULT_SETTINGS.aiBridgeEnabled,
+    aiBridgeAllowWrite: typeof input.aiBridgeAllowWrite === "boolean" ? input.aiBridgeAllowWrite : DEFAULT_SETTINGS.aiBridgeAllowWrite,
+    aiBridgeAllowPrivateNotes: typeof input.aiBridgeAllowPrivateNotes === "boolean" ? input.aiBridgeAllowPrivateNotes : DEFAULT_SETTINGS.aiBridgeAllowPrivateNotes,
     remoteConfigUrl: typeof input.remoteConfigUrl === "string" ? input.remoteConfigUrl.trim() : ""
   };
   try {
