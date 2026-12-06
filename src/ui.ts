@@ -2019,9 +2019,17 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     input.step = "1";
     input.value = String(Math.round(this.teamPlugin.teamCoreSettings.autoSyncIdleMs / 1_000));
     sentence.appendText("秒后同步");
-    setting.settingEl.createDiv({
-      text: "任意公共或私人修改都会重置倒计时。到时有本地修改时执行完整双向同步；没有本地修改时仅拉取远端更新。手动同步不等待。",
-      cls: "team-core-auto-sync-window-desc"
+    const idleDesc = "任意公共或私人修改都会重置倒计时。到时有本地修改时执行完整双向同步；没有本地修改时仅拉取远端更新。手动同步不等待。";
+    const iconEl = sentence.createSpan({ cls: "team-core-setting-info-icon" });
+    iconEl.setAttr("tabindex", "0");
+    iconEl.setAttr("role", "button");
+    iconEl.setAttr("aria-label", idleDesc);
+    setIcon(iconEl, "info");
+    setTooltip(iconEl, idleDesc, { placement: "top" });
+    iconEl.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      new Notice(idleDesc, 6000);
     });
     input.addEventListener("change", () => {
       const seconds = Number(input.value);

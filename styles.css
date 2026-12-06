@@ -254,8 +254,9 @@ button.team-core-destructive-button { background-color: var(--color-red); color:
 .team-core-update-notes { margin-top: .4em; color: var(--text-muted); font-size: var(--font-ui-smaller); }
 .team-core-update-actions { display: flex; justify-content: flex-end; gap: .5em; margin-top: .7em; }
 .team-core-settings .setting-item:not(.setting-item-heading) { align-items: center; gap: 1rem; }
-.team-core-settings .setting-item:not(.setting-item-heading) > .setting-item-info { min-width: 10rem; }
-.team-core-settings .setting-item:not(.setting-item-heading) > .setting-item-control { flex: 0 1 36rem; width: min(58%, 36rem); }
+.team-core-settings .setting-item:not(.setting-item-heading) > .setting-item-info { flex: 1 1 auto; min-width: 0; }
+.team-core-settings .setting-item:not(.setting-item-heading) > .setting-item-control { flex: 0 0 auto; width: auto; }
+.team-core-settings .setting-item:not(.setting-item-heading):has(input[type="text"], input[type="password"], input[type="number"]) > .setting-item-control { flex: 0 1 28rem; width: min(52%, 28rem); }
 .team-core-settings .setting-item-control input[type="text"],
 .team-core-settings .setting-item-control input[type="password"],
 .team-core-settings .setting-item-control input[type="number"] { width: 100%; min-width: 0; max-width: none; }
@@ -440,6 +441,7 @@ button.team-core-destructive-button { background-color: var(--color-red); color:
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   color: var(--text-faint);
   cursor: help;
   transition: color 120ms ease;
