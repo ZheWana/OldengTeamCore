@@ -76,15 +76,45 @@ export function renderClaudeMdPointer(): string {
   return `@${AGENTS_MD_PATH}\n`;
 }
 
-export function renderMcpConfigJson(configDir: string): string {
+export function renderMcpConfigJson(configDir: string, absoluteShimPath?: string): string {
   return `${JSON.stringify({
     mcpServers: {
       [AI_BRIDGE_SERVER_NAME]: {
         command: "node",
-        args: [aiBridgeShimPath(configDir)]
+        args: [absoluteShimPath || aiBridgeShimPath(configDir)]
       }
     }
   }, null, 2)}\n`;
+}
+
+export async function ensureProjectMcpConfig(app: App): Promise<boolean> {
+  const configDir = app.vault.configDir;
+  const expectedEntry = {
+    command: "node",
+    args: [aiBridgeShimPath(configDir)]
+  };
+  let root: Record<string, unknown> = {};
+  let existingRaw: string | undefined;
+  if (await app.vault.adapter.exists(PROJECT_MCP_CONFIG_PATH)) {
+    existingRaw = await app.vault.adapter.read(PROJECT_MCP_CONFIG_PATH);
+    try {
+      const parsed: unknown = JSON.parse(existingRaw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        root = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Preserve malformed user file instead of overwriting it silently
+      return false;
+    }
+  }
+  const servers = (root.mcpServers && typeof root.mcpServers === "object" && !Array.isArray(root.mcpServers))
+    ? { ...(root.mcpServers as Record<string, unknown>) }
+    : {};
+  servers[AI_BRIDGE_SERVER_NAME] = expectedEntry;
+  const nextRaw = `${JSON.stringify({ ...root, mcpServers: servers }, null, 2)}\n`;
+  if (existingRaw === nextRaw) return false;
+  await app.vault.adapter.write(PROJECT_MCP_CONFIG_PATH, nextRaw);
+  return true;
 }
 
 export function renderMcpStdioShimScript(): string {
@@ -191,8 +221,9 @@ export async function syncAiWorkspaceFiles(
   await ensureAgentsGuide(createVaultAdapter(app.vault.adapter), configDir);
   written.push(AGENTS_MD_PATH);
 
-  await app.vault.adapter.write(PROJECT_MCP_CONFIG_PATH, renderMcpConfigJson(configDir));
-  written.push(PROJECT_MCP_CONFIG_PATH);
+  if (await ensureProjectMcpConfig(app)) {
+    written.push(PROJECT_MCP_CONFIG_PATH);
+  }
 
   const shimPath = await ensureAiBridgeShim(app);
   written.push(shimPath);

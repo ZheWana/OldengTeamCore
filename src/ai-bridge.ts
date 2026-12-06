@@ -5,7 +5,7 @@ import type { FileAuthorService } from "./file-authors";
 import type { PluginLogger } from "./logger";
 import type { LocalChangeSnapshot, SyncSnapshot, TeamCoreSettings } from "./types";
 import { isAssetPath, isConfigPath, isManagedPath, isPrivatePath, normalizeVaultPath } from "./vault";
-import { aiBridgeStatePath, ensureAiBridgeShim } from "./ai-workspace";
+import { aiBridgeStatePath, ensureAiBridgeShim, ensureProjectMcpConfig } from "./ai-workspace";
 
 const SUPPORTED_PROTOCOLS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
 const SERVER_INFO = { name: "oldeng-team-core", version: "1.0.0" };
@@ -898,6 +898,7 @@ export class LocalAiBridgeServer {
     this.port = port;
 
     await ensureAiBridgeShim(this.ctx.app);
+    await ensureProjectMcpConfig(this.ctx.app).catch(() => {});
     const stateFile = aiBridgeStatePath(this.ctx.app.vault.configDir);
     await this.ctx.app.vault.adapter.write(stateFile, JSON.stringify({
       port,
