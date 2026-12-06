@@ -1226,6 +1226,40 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     this.addRemoteConfigControl(new Setting(containerEl).setName("服务器加密配置"));
     this.addTransferControl(new Setting(containerEl).setName("配置字符串"));
     this.renderMaintenanceSettings(containerEl);
+    this.compactSettingDescriptions(containerEl);
+  }
+
+  private compactSettingDescriptions(container: HTMLElement): void {
+    const items = container.querySelectorAll<HTMLElement>(".setting-item:not(.setting-item-heading)");
+    items.forEach((item) => {
+      const nameEl = item.querySelector<HTMLElement>(".setting-item-name");
+      const descEl = item.querySelector<HTMLElement>(".setting-item-description");
+      if (!nameEl || !descEl) return;
+      if (nameEl.querySelector(".team-core-setting-info-icon")) return;
+      const text = descEl.textContent?.trim() ?? "";
+      if (!text) return;
+
+      const iconEl = nameEl.createSpan({ cls: "team-core-setting-info-icon" });
+      iconEl.setAttr("tabindex", "0");
+      iconEl.setAttr("role", "button");
+      iconEl.setAttr("aria-label", text);
+      setIcon(iconEl, "info");
+      setTooltip(iconEl, text, { placement: "top" });
+      iconEl.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        new Notice(text, 6000);
+      });
+
+      const liveMatch = /^运行中：127\.0\.0\.1:\d+/.exec(text);
+      if (liveMatch) {
+        descEl.setText(liveMatch[0]);
+        descEl.addClass("team-core-setting-live-status");
+      } else {
+        descEl.setText("");
+        descEl.addClass("team-core-desc-hidden");
+      }
+    });
   }
 
   private group(heading: string, items: SettingDefinition[]): SettingDefinitionItem {

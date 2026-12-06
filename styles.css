@@ -429,3 +429,38 @@ button.team-core-destructive-button { background-color: var(--color-red); color:
   color: var(--text-muted);
   font-size: var(--font-ui-smaller);
 }
+
+.team-core-settings .setting-item-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.team-core-setting-info-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-faint);
+  cursor: help;
+  transition: color 120ms ease;
+}
+
+.team-core-setting-info-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.team-core-setting-info-icon:hover,
+.team-core-setting-info-icon:focus-visible {
+  color: var(--text-accent);
+  outline: none;
+}
+
+.team-core-desc-hidden {
+  display: none;
+}
+
+.team-core-setting-live-status {
+  color: var(--color-green);
+  font-size: var(--font-ui-smaller);
+}
