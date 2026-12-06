@@ -1,4 +1,4 @@
-import { ButtonComponent, FileSystemAdapter, ItemView, Modal, Notice, PluginSettingTab, Setting, TFile, WorkspaceLeaf, setIcon, setTooltip, type App, type Plugin, type SettingDefinition, type SettingDefinitionItem } from "obsidian";
+import { ButtonComponent, ItemView, Modal, Notice, PluginSettingTab, Setting, TFile, WorkspaceLeaf, setIcon, setTooltip, type App, type Plugin, type SettingDefinition, type SettingDefinitionItem } from "obsidian";
 import { exportPrivateSettings, exportSettings, importPrivateSettings, importSettings } from "./config";
 import { readManifest } from "./manifest";
 import { GitRepository } from "./git";
@@ -12,7 +12,6 @@ import { AuthorDisplayService, parseAuthorDisplayMappings, type AuthorDisplayMap
 import { AGENTS_GUIDE_PATH, AGENTS_RULES_PATH, PRIVATE_FOLDER } from "./constants";
 import { buildDefaultAgentsRules } from "./agents-guide";
 import type { AiBridgeRuntimeInfo } from "./ai-bridge";
-import { aiBridgeShimPath, renderMcpConfigJson } from "./ai-workspace";
 import { fetchRemoteTeamConfig, pushRemoteTeamConfig } from "./remote-config";
 
 export const DASHBOARD_VIEW_TYPE = "team-core-history";
@@ -1377,12 +1376,6 @@ export class TeamCoreSettingTab extends PluginSettingTab {
         desc: `编辑保存在 ${AGENTS_RULES_PATH} 并随团队同步的公共 Agent 规范；插件会自动写入本机 ${AGENTS_GUIDE_PATH} 的托管区块，区块外可保留个人规范。`,
         aliases: ["AGENTS.md", "agents-rules", "Agent 公共规范"],
         render: (setting) => this.addAgentsRulesEntry(setting)
-      },
-      {
-        name: "目录级 AI 配置",
-        desc: "开启本地 AI 桥接服务时会自动生成 .mcp.json 与桥接脚本（无需手动操作）；此处可一键复制含本机绝对路径的 JSON 片段用于全局客户端。",
-        aliases: ["AGENTS.md", ".mcp.json", "CLAUDE.md"],
-        render: (setting) => this.addAiWorkspaceActions(setting)
       }
     ];
     return definitions;
@@ -1406,9 +1399,6 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       new Setting(container)
         .setName("Agent 公共规范")
         .setDesc(`编辑保存在 ${AGENTS_RULES_PATH} 并随团队同步的公共 Agent 规范；插件会自动写入本机 ${AGENTS_GUIDE_PATH} 的托管区块，区块外可保留个人规范。`)
-    );
-    this.addAiWorkspaceActions(
-      new Setting(container).setName("目录级 AI 配置").setDesc("开启本地 AI 桥接服务时会自动生成 .mcp.json 与桥接脚本（无需手动操作）；此处可一键复制含本机绝对路径的 JSON 片段用于全局客户端。")
     );
   }
 
@@ -1443,40 +1433,6 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     } catch (error) {
       new Notice(`读取团队 Agent 公共规范失败：${error instanceof Error ? error.message : String(error)}`);
     }
-  }
-
-  private addAiWorkspaceActions(setting: Setting): void {
-    setting.addButton((button) => {
-      button.setIcon("file-code").setTooltip("生成或更新 AGENTS.md、.mcp.json 与桥接脚本");
-      button.buttonEl.appendText("生成目录配置");
-      button.onClick(async () => {
-        button.setDisabled(true);
-        try {
-          await this.teamPlugin.generateAiWorkspaceConfig();
-        } catch (error) {
-          new Notice(`生成目录级 AI 配置失败：${error instanceof Error ? error.message : String(error)}`);
-        } finally {
-          button.setDisabled(false);
-        }
-      });
-    });
-    setting.addButton((button) => {
-      button.setIcon("copy").setTooltip("复制含本机绝对路径的 JSON 配置（适用于全局配置型客户端）");
-      button.buttonEl.appendText("复制全局配置");
-      button.onClick(async () => {
-        const shimRel = aiBridgeShimPath(this.app.vault.configDir);
-        const absShim = this.app.vault.adapter instanceof FileSystemAdapter
-          ? this.app.vault.adapter.getFullPath(shimRel)
-          : shimRel;
-        const snippet = renderMcpConfigJson(this.app.vault.configDir, absShim);
-        try {
-          await navigator.clipboard.writeText(snippet);
-          new Notice("已复制含本机绝对路径的 JSON 配置");
-        } catch {
-          new Notice("无法访问剪贴板，请直接查看知识库根目录的 .mcp.json");
-        }
-      });
-    });
   }
 
   private addSharedPluginsEntry(setting: Setting): void {

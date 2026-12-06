@@ -21,10 +21,15 @@ export function buildDefaultAgentsRules(configDir: string): string {
   const config = normalizeConfigDir(configDir);
   return [
     "## 1. 强制通过 oldeng-team-core MCP 工具读写笔记",
-    "- **必须**优先且强制使用本目录 `.mcp.json` 提供的 **`oldeng-team-core` MCP 工具**来读取、检索、新建、编辑、归属与同步知识库笔记，**禁止**绕过 MCP 直接用 shell 或文件系统脚本批量改写、移动、删除笔记。",
+    "- **必须**优先且强制使用 **`oldeng-team-core` MCP 工具**来读取、检索、新建、编辑、归属与同步知识库笔记，**禁止**绕过 MCP 直接用 shell 或文件系统脚本批量改写、移动、删除笔记。",
     "- 公共笔记读写与检索：`read_note`、`write_note`、`get_note_info`、`search_notes`、`list_unclaimed_notes`、`set_note_authors`、`clear_note_authors`、`get_vault_overview`、`list_local_changes`、`trigger_sync`。",
     `- 私人笔记管理（需用户在插件设置中授权）：\`list_private_notes\`、\`read_private_note\`、\`write_private_note\`、\`publish_private_note\`（将 \`${PRIVATE_FOLDER}/\` 草稿安全发布到公共区）。`,
-    "- 插件在桌面端默认自动运行本地 AI 桥接服务；若 MCP 暂时无法连接，应先提示用户打开 Obsidian 桌面端并确认插件已启用，切勿绕过工具直接硬改仓库。",
+    `- **未检测到 \`oldeng-team-core\` MCP 时的自动安装指引（AI 自行完成）**：`,
+    `  - 插件在桌面端默认自动运行本地桥接服务，并已在本目录生成 \`.mcp.json\` 与零依赖 Stdio 桥接脚本 \`${config}/plugins/team-core/mcp-stdio.mjs\`（自动读取同目录 \`ai-bridge.json\` 的动态端口与令牌，**无明文密钥**）。`,
+    `  - 若当前 Agent 未自动加载 \`.mcp.json\`（例如仅读取全局 MCP 配置的客户端，如 Antigravity 的 \`~/.gemini/config/mcp_config.json\`、OpenCode 或其他客户端），**请主动帮用户将以下条目写入当前 Agent 的 MCP 配置文件**（将路径替换为当前知识库的绝对路径），然后提示用户刷新 MCP 或重开会话即可生效：`,
+    `    - 服务名：\`oldeng-team-core\``,
+    `    - 启动方式（Stdio）：\`command: "node"\`，\`args: ["<当前知识库绝对路径>/${config}/plugins/team-core/mcp-stdio.mjs"]\``,
+    "  - 若已接入但连接报错，请提示用户先打开 Obsidian 桌面端并确认 **Oldeng Team Core** 插件已启用，切勿绕过 MCP 硬改仓库。",
     "",
     "## 2. 严禁直接操作根目录 Git 仓库",
     "- **禁止**对本工作区根目录执行任何会修改 Git 状态或历史的命令（如 `git add`、`git commit`、`git push`、`git pull`、`git fetch`、`git merge`、`git rebase`、`git reset`、`git checkout`、`git stash`、`git clean`）以及直接读写 `.git/` 目录。",
