@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.28 - 2026-12-06
+
+- Improve large-vault and mobile sync performance: prune `assets/` during `statusMatrix` scans when no legacy asset is tracked, upload attachments with 4x concurrency, and add optional on-demand attachment downloads (`lazyAttachments`) plus a `下载全部远端附件` command.
+- Improve author attribution: automatically mark untouched initial bulk-import notes as `待认领`, and make the inline title author decoration hover-clickable to open a quick author editor modal without changing note typography.
+- Add end-to-end encrypted remote team configuration sync (`PBKDF2-SHA256` + `AES-256-GCM`) under Quick Import / Export so members can pull team settings via HTTPS + team passphrase without copying long `tc1.` strings.
+- Add AI collaboration infrastructure and four-layer safety guardrails:
+  - Desktop-only local loopback MCP server (`127.0.0.1`, enabled by default) with 18 tools covering public/private note read/write, full-text search, folder listing, link-safe move/trash, author management, guarded sync, and content-addressed `import_attachment` with real-time image link validation, anti-truncation guard, and 60s burst circuit breaker.
+  - Sync team public AI rules via `.team/agents-rules.md` (editable in Settings) into local-only `AGENTS.md` (hidden in Obsidian file explorer, git-ignored, preserving personal sections) and auto-maintain `.mcp.json` + zero-dependency `mcp-stdio.mjs`.
+  - Automatically install local `.git/hooks/{pre-commit, pre-push, reference-transaction}` CLI write-guard hooks with actionable Agent guidance, plus a Pre-Sync Gate blocking corrupted `.team/*.json`, cross-zone private links, leaked credentials, raw images, junk files, and oversized binaries.
+- Add minimal remote inbox pulling into `私人笔记/灵感收件箱.md` on startup, every 5 minutes, on window focus (15s debounce), on sync, and via command palette.
+
 ## 0.1.27 - 2026-09-08
 
 - Rework public synchronization into a durable pull-first transaction: safely fetch and integrate remote changes, replay local staged work with three-way merging, then request destructive/configuration confirmation and push. Identical remote changes no longer create duplicate commits; real conflicts continue in the conflict editor.

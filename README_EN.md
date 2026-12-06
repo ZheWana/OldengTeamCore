@@ -26,9 +26,10 @@ Oldeng Team Core synchronizes Markdown notes and shared plugin configuration thr
 
 1. Open Obsidian **Settings → Community plugins → Browse**.
 2. Search for **Oldeng Team Core**, then install and enable it.
-3. Open **Settings → Oldeng Team Core → Quick Import / Export** and paste the configuration string supplied by an administrator.
-4. Enter your Git `username`. The team convention is lowercase full-name pinyin, for example `wangxiaoming`.
-5. For an existing remote vault, run **Oldeng Team Core: Import from remote knowledge base** from the command palette.
+3. Open **Settings → Oldeng Team Core → Quick Import / Export**:
+   - **Recommended (Encrypted Remote Config)**: enter your `username`, team password, remote config URL, and team passphrase, then select **Pull from server**;
+   - **Or offline import**: paste the `tc1.` configuration string supplied by an administrator and fill in your Git `username` (lowercase full-name pinyin, e.g. `wangxiaoming`).
+4. For an existing remote vault, run **Oldeng Team Core: Import from remote knowledge base** from the command palette.
 
 Normal use does not require the command palette. Select the Team Core status item in Obsidian's bottom-right status bar to start a bidirectional sync. Automatic synchronization is disabled by default and can be enabled in settings.
 
@@ -52,19 +53,31 @@ If the Community Plugins directory is unavailable, download the matching `main.j
 
 ### Attachment synchronization
 
-- Keeps `assets/` outside Git and stores files as `tc-sha256-<sha256>.<extension>` in S3-compatible object storage.
-- Tracks only `.team/assets-manifest.json` in Git and commits the manifest after every required object is available.
+- Keeps `assets/` outside Git and uploads files with 4x concurrency as `tc-sha256-<sha256>.<extension>` to S3-compatible or WebDAV object storage.
+- Tracks only `.team/assets-manifest.json` in Git, commits the manifest after uploads succeed, and prunes `assets/` during status scans when no legacy asset is tracked.
+- Supports optional **on-demand attachment downloads** (`lazyAttachments`) plus a **Download all remote attachments** command.
 - Downloads files larger than 8 MiB in 8 MiB Range chunks, writing to a temporary file before atomic replacement and SHA-256 verification.
 - Provides attachment auditing, orphan cleanup, and normalization of existing attachments.
-- Hides `assets/` and `私人笔记/assets/` from Obsidian's file explorer and search.
+- Hides `assets/`, `私人笔记/assets/`, and local `AGENTS.md` from Obsidian's file explorer.
 
 ### Dashboard and history
 
 - Shows local article and attachment totals, a full-year contribution wall, and document author distribution.
 - Lists recently saved Markdown files using local modification time, with `置顶-` pinning, pagination, and refresh.
 - Provides a separate paginated commit-history view with file-path search.
-- Decorates open note titles with file authors. Manual ownership takes precedence and falls back to complete Git history when absent.
+- Decorates open note titles with file authors (untouched initial bulk imports show as `待认领`); hover and click the inline author label to quickly claim or edit ownership.
 - Maps Git author names to team display names without rewriting Git history.
+
+### AI collaboration and safety guardrails
+
+- **Local loopback MCP bridge (desktop-only, enabled by default)**: binds strictly to `127.0.0.1` with a random port and local bearer token, automatically maintaining `.mcp.json` and zero-dependency `mcp-stdio.mjs`. Exposes 18 tools for public/private note read/write, full-text search, folder listing, link-safe move/trash, author management, guarded sync, and content-addressed `import_attachment`.
+- **Shared team AI rules**: edits `.team/agents-rules.md` in Settings and automatically synthesizes local-only `AGENTS.md` (git-ignored, preserving personal sections outside the managed block).
+- **Multi-layer hard guardrails**: installs `.git/hooks/{pre-commit, pre-push, reference-transaction}` to block external Git CLI mutations with actionable Agent guidance; enforces real-time image link validation, anti-truncation checks, and a 60s burst circuit breaker in MCP; and runs a Pre-Sync Gate blocking corrupted `.team/*.json`, private-link leaks, leaked credentials, raw images, junk files, and oversized binaries.
+
+### Encrypted remote config and inbox pull
+
+- **End-to-end encrypted remote config**: encrypts and decrypts team settings client-side using `PBKDF2-SHA256 + AES-256-GCM` so servers never see plaintext credentials while preserving each member's local username, auto-sync, and AI toggles.
+- **Minimal remote inbox pull**: pulls captured ideas from an optional companion API into `私人笔记/灵感收件箱.md` as clean Obsidian callouts on startup, every 5 minutes, on window focus (15s debounce), on sync, and via command palette.
 
 ### Shared plugins
 
