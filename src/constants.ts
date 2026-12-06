@@ -1,5 +1,7 @@
 export const MANIFEST_PATH = ".team/assets-manifest.json";
 export const FILE_AUTHORS_PATH = ".team/file-authors.json";
+export const AGENTS_RULES_PATH = ".team/agents-rules.md";
+export const AGENTS_GUIDE_PATH = "AGENTS.md";
 export const ASSETS_PREFIX = "assets/";
 export const PRIVATE_FOLDER = "私人笔记";
 export const PRIVATE_PREFIX = `${PRIVATE_FOLDER}/`;

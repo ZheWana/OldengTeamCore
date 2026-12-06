@@ -1,4 +1,4 @@
-import { FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER } from "./constants";
+import { AGENTS_RULES_PATH, FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER } from "./constants";
 import { isPushReconciliationError } from "./git";
 import { SHARED_PLUGIN_STATE_PATH } from "./shared-plugins";
 import type { AssetManifestEntry, LocalChangeCategory, PendingPublicMove, TeamCoreSettings } from "./types";
@@ -37,7 +37,8 @@ export function isPublicPluginConfigurationPath(path: string, configDir: string)
   const normalized = normalizeVaultPath(path);
   return isConfigPath(normalized, configDir)
     || normalized === ".gitignore"
-    || normalized === SHARED_PLUGIN_STATE_PATH;
+    || normalized === SHARED_PLUGIN_STATE_PATH
+    || normalized === AGENTS_RULES_PATH;
 }
 
 export async function runWithConcurrency<T>(items: readonly T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {
@@ -57,7 +58,7 @@ export function classifyPublicLocalChange(path: string, configDir: string): Loca
   const normalized = normalizeVaultPath(path);
   if (normalized === MANIFEST_PATH) return "attachments";
   if (normalized === ".gitignore" || normalized === FILE_AUTHORS_PATH || normalized === SHARED_PLUGIN_STATE_PATH
-    || isConfigPath(normalized, configDir)) return "settings";
+    || normalized === AGENTS_RULES_PATH || isConfigPath(normalized, configDir)) return "settings";
   if (normalized.endsWith(".md")) return "documents";
   return "other";
 }
@@ -67,7 +68,7 @@ export function groupRemoteDeletionPaths(paths: readonly string[], configDir: st
   const configurationPaths: string[] = [];
   for (const candidate of [...new Set(paths.map(normalizeVaultPath).filter(Boolean))].sort()) {
     if (candidate === ".gitignore" || candidate === FILE_AUTHORS_PATH || candidate === SHARED_PLUGIN_STATE_PATH
-      || isConfigPath(candidate, configDir)) configurationPaths.push(candidate);
+      || candidate === AGENTS_RULES_PATH || isConfigPath(candidate, configDir)) configurationPaths.push(candidate);
     else knowledgePaths.push(candidate);
   }
   const allPaths = new Set([...knowledgePaths, ...configurationPaths]);

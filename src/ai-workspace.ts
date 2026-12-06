@@ -1,7 +1,8 @@
 import type { App } from "obsidian";
 import { ASSETS_PREFIX, FILE_AUTHORS_PATH, PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
 import type { TeamCoreSettings } from "./types";
-import { normalizeVaultPath } from "./vault";
+import { ensureAgentsGuide } from "./agents-guide";
+import { createVaultAdapter, normalizeVaultPath } from "./vault";
 
 export const AGENTS_MD_PATH = "AGENTS.md";
 export const CLAUDE_MD_PATH = "CLAUDE.md";
@@ -187,7 +188,7 @@ export async function syncAiWorkspaceFiles(
   const configDir = app.vault.configDir;
   const written: string[] = [];
 
-  await app.vault.adapter.write(AGENTS_MD_PATH, renderAgentsMarkdown(settings, configDir));
+  await ensureAgentsGuide(createVaultAdapter(app.vault.adapter), configDir);
   written.push(AGENTS_MD_PATH);
 
   await app.vault.adapter.write(PROJECT_MCP_CONFIG_PATH, renderMcpConfigJson(configDir));

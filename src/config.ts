@@ -195,7 +195,8 @@ export function mergeSettings(data: unknown): TeamCoreSettings {
     lazyAttachments: typeof input.lazyAttachments === "boolean" ? input.lazyAttachments : DEFAULT_SETTINGS.lazyAttachments,
     aiBridgeEnabled: typeof input.aiBridgeEnabled === "boolean" ? input.aiBridgeEnabled : DEFAULT_SETTINGS.aiBridgeEnabled,
     aiBridgeAllowWrite: typeof input.aiBridgeAllowWrite === "boolean" ? input.aiBridgeAllowWrite : DEFAULT_SETTINGS.aiBridgeAllowWrite,
-    aiBridgeAllowPrivateNotes: typeof input.aiBridgeAllowPrivateNotes === "boolean" ? input.aiBridgeAllowPrivateNotes : DEFAULT_SETTINGS.aiBridgeAllowPrivateNotes
+    aiBridgeAllowPrivateNotes: typeof input.aiBridgeAllowPrivateNotes === "boolean" ? input.aiBridgeAllowPrivateNotes : DEFAULT_SETTINGS.aiBridgeAllowPrivateNotes,
+    remoteConfigUrl: typeof input.remoteConfigUrl === "string" ? input.remoteConfigUrl.trim() : DEFAULT_SETTINGS.remoteConfigUrl
   });
 }
 
@@ -297,7 +298,8 @@ function normalizeSettings(input: TeamCoreSettings): TeamCoreSettings {
     lazyAttachments: typeof input.lazyAttachments === "boolean" ? input.lazyAttachments : false,
     aiBridgeEnabled: typeof input.aiBridgeEnabled === "boolean" ? input.aiBridgeEnabled : false,
     aiBridgeAllowWrite: typeof input.aiBridgeAllowWrite === "boolean" ? input.aiBridgeAllowWrite : true,
-    aiBridgeAllowPrivateNotes: typeof input.aiBridgeAllowPrivateNotes === "boolean" ? input.aiBridgeAllowPrivateNotes : false
+    aiBridgeAllowPrivateNotes: typeof input.aiBridgeAllowPrivateNotes === "boolean" ? input.aiBridgeAllowPrivateNotes : false,
+    remoteConfigUrl: typeof input.remoteConfigUrl === "string" ? input.remoteConfigUrl.trim() : ""
   };
   try {
     return { ...merged, authorDisplayMappings: normalizeAuthorDisplayMappings(input.authorDisplayMappings) };

@@ -4,6 +4,7 @@ import { requestUrl, type RequestUrlParam } from "obsidian";
 import type { AssetManifest, CommitChangeDetails, CommitDocumentChange, CommitPluginChange, Logger, CommitSummary, PendingPublicMove, TeamCoreSettings } from "./types";
 import { collectMarkdownReferences, isAssetPath, isManagedPath, isPrivatePath, normalizeVaultPath, type BinaryVault } from "./vault";
 import { DEFAULT_BRANCH, FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
+import { ensureAgentsGuide } from "./agents-guide";
 import { mergeAssetManifests, serializeManifest, validateManifest } from "./manifest";
 import { isPotentialPluginPath, isSharedPluginPath, mergeSharedPluginIds, mergeSharedPluginState, parseSharedPluginState, pluginIdFromPath, readSharedPluginIds, readSharedPluginIdsFromGitignore, readSharedPluginState, SHARED_PLUGIN_STATE_PATH, serializeSharedPluginState, stripSharedPluginsFromGitignore, updateSharedPluginsInGitignore, writeSharedPluginIds } from "./shared-plugins";
 import { mergeFileAuthorRegistries, parseFileAuthorRegistry, serializeFileAuthorRegistry } from "./file-authors";
@@ -852,6 +853,10 @@ export class GitRepository {
 
   async ensureGitignore(): Promise<boolean> {
     return writeSharedPluginIds(this.vault, this.configDir, this.sharedPluginIds);
+  }
+
+  async ensureAgentsGuide(): Promise<boolean> {
+    return ensureAgentsGuide(this.vault, this.configDir);
   }
 
   private async currentSharedPluginIds(): Promise<readonly string[]> {

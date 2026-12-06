@@ -12,7 +12,7 @@ import { createVaultAdapter, isHiddenAssetsFolderPath } from "./vault";
 import { GitRepository } from "./git";
 import { createEmptyFileAuthorRegistry, FileAuthorService } from "./file-authors";
 import { AuthorDisplayService } from "./author-display";
-import { FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
+import { AGENTS_GUIDE_PATH, FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
 import { SerializedPluginData } from "./persistence";
 import { QuickAuthorModal } from "./quick-author-modal";
 import { LocalAiBridgeServer, type AiBridgeRuntimeInfo } from "./ai-bridge";
@@ -337,11 +337,17 @@ export default class TeamCorePlugin extends Plugin {
 
   private hideAssetsInFileExplorer(): void {
     const apply = (): void => {
-      const titles = document.body?.findAll(".nav-files-container .nav-folder-title") ?? [];
-      for (const title of titles) {
+      const folderTitles = document.body?.findAll(".nav-files-container .nav-folder-title") ?? [];
+      for (const title of folderTitles) {
         const folder = title.matchParent(".tree-item.nav-folder");
         if (!folder) continue;
         folder.toggleClass("team-core-assets-hidden", isHiddenAssetsFolderPath(title.getAttr("data-path") ?? ""));
+      }
+      const fileTitles = document.body?.findAll(".nav-files-container .nav-file-title") ?? [];
+      for (const title of fileTitles) {
+        const fileItem = title.matchParent(".tree-item.nav-file");
+        if (!fileItem) continue;
+        fileItem.toggleClass("team-core-assets-hidden", (title.getAttr("data-path") ?? "") === AGENTS_GUIDE_PATH);
       }
     };
     apply();

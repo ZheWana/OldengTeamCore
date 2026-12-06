@@ -9,9 +9,11 @@ import { listLocalCommunityPlugins, readSharedPluginIds } from "./shared-plugins
 import { requestConfirmation } from "./confirm";
 import { createEmptyFileAuthorRegistry, listAuthorableMarkdownFiles, type FileAuthorRegistry, type FileAuthorService } from "./file-authors";
 import { AuthorDisplayService, parseAuthorDisplayMappings, type AuthorDisplayMappings } from "./author-display";
-import { PRIVATE_FOLDER } from "./constants";
+import { AGENTS_GUIDE_PATH, AGENTS_RULES_PATH, PRIVATE_FOLDER } from "./constants";
+import { buildDefaultAgentsRules } from "./agents-guide";
 import type { AiBridgeRuntimeInfo } from "./ai-bridge";
 import { renderMcpConfigJson } from "./ai-workspace";
+import { fetchRemoteTeamConfig, pushRemoteTeamConfig } from "./remote-config";
 
 export const DASHBOARD_VIEW_TYPE = "team-core-history";
 export const COMMIT_HISTORY_VIEW_TYPE = "team-core-commit-history";
@@ -1121,7 +1123,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       this.group("AI 协作与本地接口", this.aiBridgeDefinitions()),
       this.group("团队公共插件", [this.sharedPluginsDefinition()]),
       this.group("Git 作者显示", [this.authorDisplayMappingsDefinition()]),
-      this.group("快速导入 / 导出", [this.transferDefinition()])
+      this.group("快速导入 / 导出", [this.remoteConfigDefinition(), this.transferDefinition()])
     ];
   }
 
@@ -1159,6 +1161,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName("Git 作者显示").setHeading();
     this.addAuthorDisplayMappingsEntry(new Setting(containerEl).setName("Git 作者显示名称"));
     new Setting(containerEl).setName("快速导入 / 导出").setHeading();
+    this.addRemoteConfigControl(new Setting(containerEl).setName("服务器加密配置"));
     this.addTransferControl(new Setting(containerEl).setName("配置字符串"));
   }
 
@@ -1370,6 +1373,12 @@ export class TeamCoreSettingTab extends PluginSettingTab {
         render: (setting) => this.addAiBridgeToggle(setting, "aiBridgeAllowPrivateNotes")
       },
       {
+        name: "Agent 公共规范",
+        desc: `编辑保存在 ${AGENTS_RULES_PATH} 并随团队同步的公共 Agent 规范；插件会自动写入本机 ${AGENTS_GUIDE_PATH} 的托管区块，区块外可保留个人规范。`,
+        aliases: ["AGENTS.md", "agents-rules", "Agent 公共规范"],
+        render: (setting) => this.addAgentsRulesEntry(setting)
+      },
+      {
         name: "生成目录级 AI 配置",
         desc: "在当前知识库写入通用 AGENTS.md、.mcp.json、CLAUDE.md 与零依赖 Stdio 桥接脚本（不含任何密钥或绝对路径），兼容主流 AI 工具。",
         aliases: ["AGENTS.md", ".mcp.json", "CLAUDE.md"],
@@ -1393,6 +1402,11 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       new Setting(container).setName("允许 AI 管理私人笔记").setDesc(`默认关闭。开启后，本地桥接允许读写与发布“${PRIVATE_FOLDER}/”目录内的笔记；关闭时私人笔记对 AI 完全不可见。`),
       "aiBridgeAllowPrivateNotes"
     );
+    this.addAgentsRulesEntry(
+      new Setting(container)
+        .setName("Agent 公共规范")
+        .setDesc(`编辑保存在 ${AGENTS_RULES_PATH} 并随团队同步的公共 Agent 规范；插件会自动写入本机 ${AGENTS_GUIDE_PATH} 的托管区块，区块外可保留个人规范。`)
+    );
     this.addAiWorkspaceActions(
       new Setting(container).setName("生成目录级 AI 配置").setDesc("在当前知识库写入通用 AGENTS.md、.mcp.json、CLAUDE.md 与零依赖 Stdio 桥接脚本（不含任何密钥或绝对路径），兼容主流 AI 工具。")
     );
@@ -1406,6 +1420,29 @@ export class TeamCoreSettingTab extends PluginSettingTab {
         this.refreshSettings();
       });
     });
+  }
+
+  private addAgentsRulesEntry(setting: Setting): void {
+    setting.addButton((button) => {
+      button
+        .setIcon("scroll-text")
+        .setTooltip(`编辑 ${AGENTS_RULES_PATH} 中的团队公共 Agent 规范`)
+        .onClick(() => void this.openAgentsRulesManager());
+      button.buttonEl.appendText("编辑公共规范");
+    });
+  }
+
+  private async openAgentsRulesManager(): Promise<void> {
+    try {
+      const { content } = await this.teamPlugin.coordinator.readTeamAgentsRules();
+      const defaultContent = buildDefaultAgentsRules(this.app.vault.configDir);
+      new AgentsRulesModal(this.app, content, defaultContent, async (nextContent) => {
+        await this.teamPlugin.coordinator.saveTeamAgentsRules(nextContent);
+        new Notice(`已保存团队公共规范到 ${AGENTS_RULES_PATH}，并更新本机 ${AGENTS_GUIDE_PATH}`);
+      }).open();
+    } catch (error) {
+      new Notice(`读取团队 Agent 公共规范失败：${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   private addAiWorkspaceActions(setting: Setting): void {
@@ -1486,6 +1523,101 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       this.refreshSettings();
       new Notice("Git 作者显示名称已保存");
     }).open();
+  }
+
+  private remoteConfigDefinition(): SettingDefinition {
+    return {
+      name: "服务器加密配置",
+      desc: "通过 HTTPS 从服务器拉取或推送端到端加密的团队配置（口令仅用于本机加解密，不落盘，不上传明文）。",
+      aliases: ["服务器配置", "remoteConfigUrl", "加密配置"],
+      render: (setting) => this.addRemoteConfigControl(setting)
+    };
+  }
+
+  private addRemoteConfigControl(setting: Setting): void {
+    setting.setDesc("通过 HTTPS 从服务器拉取或推送端到端加密的团队配置（口令仅用于本机加解密，不落盘，不上传明文）。");
+    setting.setClass("team-core-config-transfer");
+    const urlInput = setting.controlEl.createEl("input", {
+      type: "text",
+      placeholder: "服务器配置地址（如 https://example.com/team-core-inbox/api/team-config）",
+      cls: "team-core-config-input"
+    });
+    urlInput.value = this.teamPlugin.teamCoreSettings.remoteConfigUrl;
+    urlInput.setAttr("aria-label", "服务器配置地址");
+    urlInput.addEventListener("change", () => {
+      this.teamPlugin.teamCoreSettings.remoteConfigUrl = urlInput.value.trim();
+      void this.teamPlugin.saveSettings();
+    });
+
+    const passInput = setting.controlEl.createEl("input", {
+      type: "password",
+      placeholder: "团队口令（至少 4 位）",
+      cls: "team-core-config-input"
+    });
+    passInput.setAttr("aria-label", "团队口令");
+
+    const pullButton = setting.controlEl.createEl("button", { text: "从服务器拉取", cls: "team-core-config-action" });
+    pullButton.type = "button";
+    const pushButton = setting.controlEl.createEl("button", { text: "加密推送到服务器", cls: "team-core-config-action" });
+    pushButton.type = "button";
+
+    pullButton.addEventListener("click", () => {
+      void (async () => {
+        pullButton.disabled = true;
+        pushButton.disabled = true;
+        try {
+          const current = this.teamPlugin.teamCoreSettings;
+          const result = await fetchRemoteTeamConfig(
+            urlInput.value,
+            current.gitUsername,
+            current.gitPassword,
+            passInput.value,
+            current
+          );
+          this.teamPlugin.teamCoreSettings = result.settings;
+          await this.teamPlugin.saveSettings();
+          this.teamPlugin.refreshAuthorDisplays();
+          passInput.value = "";
+          const meta = result.updatedBy ? `（由 ${result.updatedBy} 更新）` : "";
+          new Notice(`已从服务器解密并导入团队配置${meta}`);
+          this.refreshSettings();
+        } catch (error) {
+          new Notice(error instanceof Error ? error.message : "从服务器拉取配置失败", 8000);
+        } finally {
+          pullButton.disabled = false;
+          pushButton.disabled = false;
+        }
+      })();
+    });
+
+    pushButton.addEventListener("click", () => {
+      void (async () => {
+        pullButton.disabled = true;
+        pushButton.disabled = true;
+        try {
+          const current = this.teamPlugin.teamCoreSettings;
+          const url = urlInput.value.trim();
+          const meta = await pushRemoteTeamConfig(
+            url,
+            current.gitUsername,
+            current.gitPassword,
+            passInput.value,
+            current
+          );
+          if (current.remoteConfigUrl !== url) {
+            current.remoteConfigUrl = url;
+            await this.teamPlugin.saveSettings();
+          }
+          passInput.value = "";
+          new Notice(`已在本机加密并推送团队配置到服务器${meta.etag ? `（版本 ${meta.etag}）` : ""}`);
+        } catch (error) {
+          new Notice(error instanceof Error ? error.message : "推送服务器配置失败", 8000);
+        } finally {
+          pullButton.disabled = false;
+          pushButton.disabled = false;
+        }
+      })();
+    });
   }
 
   private addTransferControl(transfer: Setting): void {
@@ -1837,6 +1969,68 @@ class AuthorDisplayMappingsModal extends Modal {
         this.close();
       } catch (cause) {
         error.setText(`保存失败：${cause instanceof Error ? cause.message : String(cause)}`);
+        cancel.setDisabled(false);
+        save.setDisabled(false);
+      }
+    });
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
+  }
+}
+
+class AgentsRulesModal extends Modal {
+  constructor(
+    app: App,
+    private readonly initialContent: string,
+    private readonly defaultContent: string,
+    private readonly onSave: (content: string) => Promise<void>
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    this.modalEl.addClass("team-core-diagnostics-modal");
+    this.titleEl.setText("Agent 公共规范");
+    this.contentEl.empty();
+    this.contentEl.createEl("p", {
+      text: `此规范保存在 ${AGENTS_RULES_PATH} 中，会随 Git 同步给全体团队成员。`,
+      cls: "team-core-author-display-intro"
+    });
+    this.contentEl.createEl("p", {
+      text: `插件会自动将此处内容写入本机 ${AGENTS_GUIDE_PATH} 的托管区块并防止被篡改；${AGENTS_GUIDE_PATH} 不进入 Git，成员可在托管区块下方自由维护个人规范。`,
+      cls: "team-core-author-display-note"
+    });
+    const editor = this.contentEl.createEl("textarea", { cls: "team-core-diagnostics-text" });
+    editor.value = this.initialContent;
+    editor.setAttr("aria-label", "Agent 公共规范内容");
+    editor.setAttr("spellcheck", "false");
+    const error = this.contentEl.createEl("p", { cls: "team-core-author-display-error" });
+    const actions = this.contentEl.createDiv("team-core-diagnostics-actions");
+    const reset = new ButtonComponent(actions).setButtonText("恢复默认模板").onClick(() => {
+      editor.value = this.defaultContent;
+      error.empty();
+      editor.focus();
+    });
+    const cancel = new ButtonComponent(actions).setButtonText("取消").onClick(() => this.close());
+    const save = new ButtonComponent(actions).setButtonText("保存并更新 AGENTS.md").setCta().onClick(async () => {
+      const next = editor.value.trim();
+      if (!next) {
+        error.setText("公共规范不能为空，如需重置请点击「恢复默认模板」。");
+        editor.focus();
+        return;
+      }
+      error.empty();
+      reset.setDisabled(true);
+      cancel.setDisabled(true);
+      save.setDisabled(true);
+      try {
+        await this.onSave(editor.value);
+        this.close();
+      } catch (cause) {
+        error.setText(`保存失败：${cause instanceof Error ? cause.message : String(cause)}`);
+        reset.setDisabled(false);
         cancel.setDisabled(false);
         save.setDisabled(false);
       }

@@ -1,5 +1,5 @@
 import { FileSystemAdapter, Platform, type DataAdapter, type TFile, type Vault } from "obsidian";
-import { ASSETS_PREFIX, PRIVATE_FOLDER, PRIVATE_PREFIX, TRASH_FOLDER, TRASH_PREFIX } from "./constants";
+import { AGENTS_GUIDE_PATH, ASSETS_PREFIX, PRIVATE_FOLDER, PRIVATE_PREFIX, TRASH_FOLDER, TRASH_PREFIX } from "./constants";
 import type { ReferenceInfo } from "./types";
 
 export interface BinaryVault {
@@ -110,7 +110,7 @@ export function normalizeVaultPath(path: string): string {
 
 export function isManagedPath(path: string, configDir: string, sharedPluginIds: readonly string[] = []): boolean {
   const normalized = normalizeVaultPath(path);
-  if (!normalized.length || normalized.startsWith(ASSETS_PREFIX) || isPrivatePath(normalized) || isTrashPath(normalized)) return false;
+  if (!normalized.length || normalized === AGENTS_GUIDE_PATH || normalized.startsWith(ASSETS_PREFIX) || isPrivatePath(normalized) || isTrashPath(normalized)) return false;
   if (!isConfigPath(normalized, configDir)) return true;
   const config = normalizeVaultPath(configDir);
   if (!config) return false;

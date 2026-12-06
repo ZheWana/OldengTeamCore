@@ -1,5 +1,6 @@
 import { FileSystemAdapter, Platform, TFile, TFolder, type App, type Editor } from "obsidian";
-import { MANIFEST_PATH, DEFAULT_BRANCH, PRIVATE_FOLDER } from "./constants";
+import { AGENTS_RULES_PATH, MANIFEST_PATH, DEFAULT_BRANCH, PRIVATE_FOLDER } from "./constants";
+import { ensureAgentsGuide, readTeamAgentsRules, writeTeamAgentsRules } from "./agents-guide";
 import { sha256Hex } from "./crypto";
 import { GitRepository, type ConflictEditorSession, type ConflictResolution, type PublicWorktreeChange } from "./git";
 import { PluginLogger } from "./logger";
@@ -622,6 +623,23 @@ export class SyncCoordinator {
     const existing = await vault.stat(PRIVATE_FOLDER);
     if (existing && existing.type !== "folder") throw new Error(`无法创建私人笔记文件夹：${PRIVATE_FOLDER} 已被文件占用`);
     await vault.mkdir(PRIVATE_FOLDER);
+    try {
+      await ensureAgentsGuide(vault, this.app.vault.configDir);
+    } catch (error) {
+      this.logger.warn("无法更新本机 AGENTS.md 托管规范区块", error);
+    }
+  }
+
+  async readTeamAgentsRules(): Promise<{ content: string; exists: boolean }> {
+    return readTeamAgentsRules(this.createVault(), this.app.vault.configDir);
+  }
+
+  async saveTeamAgentsRules(content: string): Promise<void> {
+    const vault = this.createVault();
+    const changed = await writeTeamAgentsRules(vault, content, this.app.vault.configDir);
+    await ensureAgentsGuide(vault, this.app.vault.configDir);
+    await this.refreshState();
+    if (changed && this.state !== "uninitialized") this.stagePublicEvent(AGENTS_RULES_PATH);
   }
 
   async setSharedPluginIds(ids: readonly string[]): Promise<void> {
@@ -1128,6 +1146,7 @@ export class SyncCoordinator {
       this.advanceProgress();
       await git.ensureRemote();
       await git.ensureGitignore();
+      await git.ensureAgentsGuide();
       await this.syncSharedPluginStateBeforeCommit(vault);
       await this.prepareAttachments(new Set(), new Set(), true);
       if (!(await vault.exists(MANIFEST_PATH))) await writeManifest(vault, createEmptyManifest());
@@ -1543,6 +1562,7 @@ export class SyncCoordinator {
       await git.ensureRemote();
       const gitignoreChanged = await git.ensureGitignore();
       if (gitignoreChanged) await git.stageManagedEventPath(".gitignore");
+      await git.ensureAgentsGuide();
       // A shared community plugin can update its own config directly and
       // bypass Obsidian's Vault events. Reconcile only its whitelisted folder
       // at the normal sync boundary; this is intentionally not a vault scan.
@@ -1564,6 +1584,7 @@ export class SyncCoordinator {
       // plugin list into a false outgoing team configuration change.
       const sharedPluginStateChanged = await this.syncSharedPluginStateBeforeCommit(vault);
       if (sharedPluginStateChanged) await git.stageManagedEventPath(SHARED_PLUGIN_STATE_PATH);
+      await git.ensureAgentsGuide();
       this.hasPublicStagedChanges = await git.hasStagedPublicChanges();
       if (this.pendingDraftPublications.size || this.pendingNotePrivatizations.size) {
         for (const path of pendingNotes) this.pendingFiles.add(path);

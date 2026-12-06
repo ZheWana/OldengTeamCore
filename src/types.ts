@@ -87,6 +87,8 @@ export interface TeamCoreSettings {
   aiBridgeAllowWrite: boolean;
   /** Allow external AI agents to access and manage notes under the private folder. */
   aiBridgeAllowPrivateNotes: boolean;
+  /** Optional HTTPS endpoint hosting an end-to-end encrypted team configuration envelope. */
+  remoteConfigUrl: string;
 }
 
 export const DEFAULT_SETTINGS: TeamCoreSettings = {
@@ -127,7 +129,8 @@ export const DEFAULT_SETTINGS: TeamCoreSettings = {
   lazyAttachments: false,
   aiBridgeEnabled: false,
   aiBridgeAllowWrite: true,
-  aiBridgeAllowPrivateNotes: false
+  aiBridgeAllowPrivateNotes: false,
+  remoteConfigUrl: ""
 };
 
 export interface PendingPublicMove {
