@@ -56,6 +56,7 @@ describe("Pre-Sync hard guardrails", () => {
       "技术笔记/泄露密码.md": "密码是 SuperSecretPass123\n",
       "debug.log": "some log\n",
       "node_modules/pkg/index.js": "module.exports = 1;\n",
+      "技术笔记/diagram.png": new Uint8Array([137, 80, 78, 71]),
       "archive/big.bin": new Uint8Array(MAX_PUBLIC_GIT_BINARY_BYTES + 16),
       "技术笔记/正常笔记.md": `# 正常笔记\n请勿把 \`${PRIVATE_FOLDER}/\` 提交到公共仓库。\n`
     });
@@ -68,6 +69,7 @@ describe("Pre-Sync hard guardrails", () => {
         "技术笔记/泄露密码.md",
         "debug.log",
         "node_modules/pkg/index.js",
+        "技术笔记/diagram.png",
         "archive/big.bin",
         "技术笔记/正常笔记.md"
       ],
@@ -81,6 +83,7 @@ describe("Pre-Sync hard guardrails", () => {
       ["技术笔记/泄露密码.md", "leaked-secret"],
       ["debug.log", "junk-file"],
       ["node_modules/pkg/index.js", "junk-file"],
+      ["技术笔记/diagram.png", "raw-image"],
       ["archive/big.bin", "oversized-binary"]
     ]);
   });

@@ -48,6 +48,7 @@ function createMockAiContext(overrides: Partial<TeamCoreSettings> = {}) {
     ["技术笔记/DDR.md", { file: makeTFile("技术笔记/DDR.md", 150, 2000), content: "# DDR\n" }],
     [`${PRIVATE_FOLDER}/草稿.md`, { file: makeTFile(`${PRIVATE_FOLDER}/草稿.md`, 80, 3000), content: "# 草稿\n私人想法\n" }]
   ]);
+  const binaryFiles = new Map<string, Uint8Array>();
 
   const manualAuthors = new Map<string, string[]>();
   const setAuthors = vi.fn(async (paths: readonly string[], authors: readonly string[]) => {
@@ -93,8 +94,11 @@ function createMockAiContext(overrides: Partial<TeamCoreSettings> = {}) {
       },
       createFolder: async () => {},
       adapter: {
-        exists: async () => true,
-        mkdir: async () => {}
+        exists: async (p: string) => files.has(p) || binaryFiles.has(p) || !p.includes("."),
+        mkdir: async () => {},
+        writeBinary: async (p: string, data: ArrayBuffer) => {
+          binaryFiles.set(p, new Uint8Array(data.slice(0)));
+        }
       }
     },
     fileManager: {
@@ -411,5 +415,59 @@ describe("AI workspace config & local MCP bridge", () => {
     });
     expect((tripped?.result as { isError?: boolean }).isError).toBe(true);
     expect((tripped?.result as { content: Array<{ text: string }> }).content[0].text).toContain("防暴走熔断");
+  });
+
+  it("imports attachments into content-addressed assets/ and blocks non-canonical image links in write_note", async () => {
+    const { ctx } = createMockAiContext({ aiBridgeAllowWrite: true, aiBridgeAllowPrivateNotes: false });
+
+    // 1. Absolute local path image -> BLOCKED
+    const absBlocked = await handleAiMcpRequest(ctx, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "write_note", arguments: { path: "技术笔记/带图.md", content: "# 图\n![](C:/tmp/a.png)\n" } }
+    });
+    expect((absBlocked?.result as { isError?: boolean }).isError).toBe(true);
+    expect((absBlocked?.result as { content: Array<{ text: string }> }).content[0].text).toContain("import_attachment");
+
+    // 2. Plain local image not in assets/tc-sha256-* -> BLOCKED
+    const rawBlocked = await handleAiMcpRequest(ctx, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "write_note", arguments: { path: "技术笔记/带图.md", content: "# 图\n![[diagram.png]]\n" } }
+    });
+    expect((rawBlocked?.result as { isError?: boolean }).isError).toBe(true);
+    expect((rawBlocked?.result as { content: Array<{ text: string }> }).content[0].text).toContain("import_attachment");
+
+    // 3. Import image via import_attachment -> returns canonical ![[assets/tc-sha256-...]]
+    const pngBase64 = Buffer.from("fake-png-bytes-for-test").toString("base64");
+    const importRes = await handleAiMcpRequest(ctx, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "import_attachment", arguments: { base64_data: pngBase64, filename: "diagram.png" } }
+    });
+    expect((importRes?.result as { isError?: boolean }).isError).toBeUndefined();
+    const imported = JSON.parse((importRes?.result as { content: Array<{ text: string }> }).content[0].text) as {
+      path: string;
+      wikilink: string;
+    };
+    expect(imported.path).toMatch(/^assets\/tc-sha256-[0-9a-f]{64}\.png$/);
+
+    // 4. Writing with the canonical imported link + https image + fenced code example -> ALLOWED
+    const okWrite = await handleAiMcpRequest(ctx, {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "write_note",
+        arguments: {
+          path: "技术笔记/带图.md",
+          content: `# 图\n${imported.wikilink}\n![](https://example.com/ok.png)\n\`\`\`md\n![[example-in-code.png]]\n\`\`\`\n`
+        }
+      }
+    });
+    expect((okWrite?.result as { isError?: boolean }).isError).toBeUndefined();
   });
 });

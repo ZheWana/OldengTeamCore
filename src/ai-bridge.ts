@@ -1,15 +1,17 @@
 import { Platform, TFile, type App, type CachedMetadata } from "obsidian";
 import type { AuthorDisplayService } from "./author-display";
 import { PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
+import { copyToArrayBuffer, sha256Hex } from "./crypto";
 import type { FileAuthorService } from "./file-authors";
 import type { PluginLogger } from "./logger";
 import type { LocalChangeSnapshot, SyncSnapshot, TeamCoreSettings } from "./types";
-import { isAssetPath, isConfigPath, isManagedPath, isPrivatePath, normalizeVaultPath } from "./vault";
+import { assetPathForHash, isAssetPath, isConfigPath, isImageAttachmentPath, isManagedPath, isPrivatePath, normalizeVaultPath } from "./vault";
 import { aiBridgeStatePath, ensureAiBridgeShim, ensureProjectMcpConfig } from "./ai-workspace";
 
 const SUPPORTED_PROTOCOLS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
 const SERVER_INFO = { name: "oldeng-team-core", version: "1.0.0" };
 const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_IMPORT_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 export const MCP_SHRINK_GUARD_MIN_CHARS = 500;
 export const MCP_SHRINK_GUARD_MIN_RATIO = 0.3;
 export const MCP_MUTATION_BURST_LIMIT = 15;
@@ -58,6 +60,7 @@ export interface AiBridgeContext {
   triggerPublicSync: () => Promise<void>;
   triggerPrivateSync: () => Promise<void>;
   refreshAuthorDisplays: () => void;
+  onAttachmentImported?: (path: string) => void;
   logger?: PluginLogger;
 }
 
@@ -283,6 +286,20 @@ export const AI_BRIDGE_TOOLS: readonly McpToolDefinition[] = [
     }
   },
   {
+    name: "import_attachment",
+    description: "Import a local image or binary attachment (via source_file_path or base64_data + filename) into Team Core's content-addressed assets/ storage and return the canonical ![[assets/tc-sha256-...]] embed link.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        source_file_path: { type: "string", description: "Absolute local file path on desktop to import (e.g. a generated PNG/SVG/PDF)." },
+        base64_data: { type: "string", description: "Base64-encoded file bytes (alternative to source_file_path)." },
+        filename: { type: "string", description: "Original filename with extension (required when using base64_data, e.g. diagram.png)." },
+        scope: { type: "string", enum: ["public", "private"], description: "Attachment scope (default: 'public'). Private requires private-notes permission." }
+      },
+      additionalProperties: false
+    }
+  },
+  {
     name: "publish_private_note",
     description: `Move a private Markdown draft from '${PRIVATE_FOLDER}/' into the public team knowledge base and optionally set authors (requires write and private-notes permissions).`,
     inputSchema: {
@@ -369,6 +386,85 @@ function requirePrivatePermission(settings: TeamCoreSettings): void {
   if (!settings.aiBridgeAllowPrivateNotes) {
     throw new Error(`当前未授权 AI 访问“${PRIVATE_FOLDER}/”。请在 Obsidian 的 Oldeng Team Core 设置中开启「允许 AI 管理私人笔记」。`);
   }
+}
+
+async function validatePublicNoteImageLinks(app: App, markdown: string): Promise<void> {
+  // Ignore fenced code blocks so code examples never trigger false positives.
+  const withoutCodeFences = markdown.replace(/```[\s\S]*?```/g, "").replace(/~~~[\s\S]*?~~~/g, "");
+  const targets: string[] = [];
+
+  for (const match of withoutCodeFences.matchAll(/!\[\[([^\]]+)\]\]/g)) {
+    const raw = (match[1] ?? "").split("|")[0].split("#")[0].trim();
+    if (raw) targets.push(raw);
+  }
+  for (const match of withoutCodeFences.matchAll(/!\[[^\]]*\]\(([^)]+)\)/g)) {
+    let raw = (match[1] ?? "").trim();
+    if (raw.startsWith("<") && raw.includes(">")) {
+      raw = raw.slice(1, raw.indexOf(">")).trim();
+    } else {
+      raw = raw.replace(/\s+(?:"[^"]*"|'[^']*')\s*$/, "").trim();
+    }
+    if (raw) targets.push(raw);
+  }
+
+  for (const target of targets) {
+    if (/^(https?:|data:)/i.test(target)) continue;
+    const isAbsoluteOrFileUri = /^file:/i.test(target) || /^[A-Za-z]:[/\\]/.test(target) || target.startsWith("/");
+    if (isAbsoluteOrFileUri) {
+      throw new Error(
+        `禁止在公共笔记中引用本机绝对路径图片（${target}）。请先调用 MCP 工具 import_attachment 导入图片，再把返回的 ![[assets/tc-sha256-...]] 链接写入文章。`
+      );
+    }
+    if (!isImageAttachmentPath(target)) continue;
+    const normalized = normalizeVaultPath(target.replace(/^\.\//, ""));
+    if (!normalized.startsWith("assets/tc-sha256-")) {
+      throw new Error(
+        `公共笔记中的本地图片必须走内容寻址附件通道（不允许直接引用 ${target}）。请先调用 MCP 工具 import_attachment 导入该图片，再使用返回的 ![[assets/tc-sha256-...]] 链接。`
+      );
+    }
+    if (!(await app.vault.adapter.exists(normalized))) {
+      throw new Error(
+        `引用的附件不存在于本地 ${normalized}。请先调用 MCP 工具 import_attachment 导入该图片后再写入笔记。`
+      );
+    }
+  }
+}
+
+function decodeBase64ToBytes(raw: string): Uint8Array {
+  const cleaned = raw.replace(/^data:[^;]+;base64,/i, "").replace(/\s+/g, "");
+  const binary = atob(cleaned);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+async function readDesktopLocalFile(absolutePath: string): Promise<Uint8Array> {
+  const runtime = window as Window & { require?: (name: string) => unknown };
+  if (!Platform.isDesktop || typeof runtime.require !== "function") {
+    throw new Error("当前环境不支持读取本机绝对路径文件，请改传 base64_data + filename。");
+  }
+  const fsModule = runtime.require("fs") as {
+    promises?: {
+      stat(p: string): Promise<{ isFile(): boolean; size: number }>;
+      readFile(p: string): Promise<Uint8Array>;
+    };
+  };
+  if (!fsModule?.promises) throw new Error("无法访问本机文件系统模块");
+  const info = await fsModule.promises.stat(absolutePath);
+  if (!info.isFile()) throw new Error(`源路径不是文件：${absolutePath}`);
+  if (info.size > MAX_IMPORT_ATTACHMENT_BYTES) {
+    throw new Error(`附件过大（${(info.size / (1024 * 1024)).toFixed(1)} MB > 20 MB）`);
+  }
+  const data = await fsModule.promises.readFile(absolutePath);
+  return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+}
+
+function extractExtension(filename: string): string {
+  const base = filename.replace(/\\/g, "/").split("/").pop() ?? "";
+  const dot = base.lastIndexOf(".");
+  const ext = dot > 0 ? base.slice(dot + 1).toLowerCase().replace(/[^a-z0-9]/g, "") : "";
+  if (!ext || ext.length > 12) throw new Error(`无法识别有效的附件扩展名：${filename}`);
+  return ext;
 }
 
 async function ensureParentFolder(app: App, filePath: string): Promise<void> {
@@ -517,6 +613,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
       if (content === undefined) throw new Error("缺少必需参数：content");
       const mode = args.mode === "append" || args.mode === "create_only" ? args.mode : "overwrite";
       const targetPath = resolvePublicMarkdownPath(rawPath, ctx.app.vault.configDir);
+      await validatePublicNoteImageLinks(ctx.app, content);
       const existing = ctx.app.vault.getAbstractFileByPath(targetPath);
       let action: "created" | "updated" | "appended";
 
@@ -872,6 +969,58 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
       await ensureParentFolder(ctx.app, targetPath);
       await ctx.app.vault.create(targetPath, content);
       return { path: targetPath, action: "created" };
+    }
+
+    case "import_attachment": {
+      requireWritePermission(settings);
+      const scope = args.scope === "private" ? "private" : "public";
+      if (scope === "private") requirePrivatePermission(settings);
+      assertWithinMutationBurstBudget(ctx);
+
+      const sourceFilePath = typeof args.source_file_path === "string" ? args.source_file_path.trim() : "";
+      const base64Data = typeof args.base64_data === "string" ? args.base64_data.trim() : "";
+      const rawFilename = typeof args.filename === "string" ? args.filename.trim() : "";
+      if (!sourceFilePath && !base64Data) {
+        throw new Error("必须提供 source_file_path 或 base64_data 其中之一");
+      }
+
+      let bytes: Uint8Array;
+      let extSource: string;
+      if (sourceFilePath) {
+        bytes = await readDesktopLocalFile(sourceFilePath);
+        extSource = rawFilename || sourceFilePath;
+      } else {
+        if (!rawFilename) throw new Error("使用 base64_data 时必须提供包含扩展名的 filename");
+        bytes = decodeBase64ToBytes(base64Data);
+        if (bytes.byteLength > MAX_IMPORT_ATTACHMENT_BYTES) {
+          throw new Error(`附件过大（${(bytes.byteLength / (1024 * 1024)).toFixed(1)} MB > 20 MB）`);
+        }
+        extSource = rawFilename;
+      }
+      if (bytes.byteLength === 0) throw new Error("附件内容为空");
+
+      const ext = extractExtension(extSource);
+      const hash = await sha256Hex(bytes);
+      const sharedPath = assetPathForHash(hash, ext);
+      const targetPath = scope === "private" ? `${PRIVATE_FOLDER}/${sharedPath}` : sharedPath;
+      const folder = targetPath.slice(0, targetPath.lastIndexOf("/"));
+      if (folder && !(await ctx.app.vault.adapter.exists(folder))) {
+        await ctx.app.vault.adapter.mkdir(folder);
+      }
+      const alreadyExists = await ctx.app.vault.adapter.exists(targetPath);
+      if (!alreadyExists) {
+        await ctx.app.vault.adapter.writeBinary(targetPath, copyToArrayBuffer(bytes));
+      }
+      ctx.onAttachmentImported?.(targetPath);
+      return {
+        path: targetPath,
+        scope,
+        sha256: hash,
+        size: bytes.byteLength,
+        deduplicated: alreadyExists,
+        wikilink: `![[${targetPath}]]`,
+        markdown_link: `![](${targetPath})`
+      };
     }
 
     case "publish_private_note": {

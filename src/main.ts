@@ -8,7 +8,7 @@ import type { PublicWorktreeChange } from "./git";
 import { COMMIT_HISTORY_VIEW_TYPE, DASHBOARD_VIEW_TYPE, LOCAL_CHANGES_VIEW_TYPE, TeamCoreCommitHistoryView, TeamCoreDashboardView, TeamCoreLocalChangesView, TeamCoreSettingTab } from "./ui";
 import { ConflictEditorModal } from "./conflict-ui";
 import { requestConfirmation, requestDeletionConfirmation, type DeletionRestoreItem } from "./confirm";
-import { createVaultAdapter, isHiddenAssetsFolderPath } from "./vault";
+import { createVaultAdapter, isHiddenAssetsFolderPath, isPrivatePath } from "./vault";
 import { GitRepository } from "./git";
 import { createEmptyFileAuthorRegistry, FileAuthorService } from "./file-authors";
 import { AuthorDisplayService } from "./author-display";
@@ -114,6 +114,9 @@ export default class TeamCorePlugin extends Plugin {
       triggerPublicSync: async () => { await this.coordinator.runManual(); },
       triggerPrivateSync: async () => { await this.coordinator.syncPrivateNotes(); },
       refreshAuthorDisplays: () => this.refreshAuthorDisplays(),
+      onAttachmentImported: (path) => {
+        if (!isPrivatePath(path)) this.coordinator.markManagedPathChanged(path);
+      },
       logger: this.logger
     });
     this.addSettingTab(new TeamCoreSettingTab(this.app, this));

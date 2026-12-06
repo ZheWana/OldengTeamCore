@@ -3,7 +3,7 @@ import { parseFileAuthorRegistry } from "./file-authors";
 import { validateManifest } from "./manifest";
 import { parseSharedPluginState, SHARED_PLUGIN_STATE_PATH } from "./shared-plugins";
 import type { TeamCoreSettings } from "./types";
-import { collectPrivateAttachmentReferences, isConfigPath, normalizeVaultPath, type BinaryVault } from "./vault";
+import { collectPrivateAttachmentReferences, isAssetPath, isConfigPath, isImageAttachmentPath, normalizeVaultPath, type BinaryVault } from "./vault";
 
 export const MAX_PUBLIC_GIT_BINARY_BYTES = 2 * 1024 * 1024;
 const MAX_TEXT_SCAN_BYTES = 512 * 1024;
@@ -20,7 +20,8 @@ export type SyncGuardViolationKind =
   | "private-link"
   | "leaked-secret"
   | "oversized-binary"
-  | "junk-file";
+  | "junk-file"
+  | "raw-image";
 
 export interface SyncGuardViolation {
   kind: SyncGuardViolationKind;
@@ -94,6 +95,15 @@ export async function validatePublicChangesBeforeCommit(
           kind: "junk-file",
           path: rawPath,
           message: `检测到临时或构建产物文件（${rawPath}），已拦截推送。请将其移出公共知识库或删除。`
+        });
+        continue;
+      }
+
+      if (!isAssetPath(rawPath) && isImageAttachmentPath(rawPath)) {
+        violations.push({
+          kind: "raw-image",
+          path: rawPath,
+          message: `检测到直接放入普通目录的图片文件（${rawPath}），禁止直接提交进 Git。请通过 MCP import_attachment 或 Obsidian 粘贴导入到 assets/。`
         });
         continue;
       }
