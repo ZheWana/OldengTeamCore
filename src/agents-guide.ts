@@ -20,16 +20,16 @@ export function buildDefaultAgentsRules(configDir: string): string {
   const config = normalizeConfigDir(configDir);
   return [
     "## 1. 必须通过 `oldeng-team-core` MCP 读写笔记",
-    "- 笔记读写、检索、作者归属、同步及私人笔记管理，**必须优先使用 `oldeng-team-core` MCP 工具**，禁止绕过 MCP 用脚本批量改写或移动笔记。",
-    `- 若当前未加载该 MCP，请主动将 Stdio 服务 \`oldeng-team-core\`（\`command: "node"\`，\`args: ["<知识库绝对路径>/${config}/plugins/team-core/mcp-stdio.mjs"]\`）写入当前 Agent 的 MCP 配置后提醒用户刷新（无需密钥，桥接脚本自动读取本机动态端口与令牌）。若连接失败，提示用户打开 Obsidian 桌面端，切勿绕过硬改。`,
+    "- 笔记读写、检索、作者归属、同步及私人笔记管理，**必须使用 `oldeng-team-core` MCP 工具**。",
+    `- **未检测到该 MCP 时禁止静默退回直接改写文件**：应先向用户说明未接入 MCP，并协助将 Stdio 服务 \`oldeng-team-core\`（\`command: "node"\`，\`args: ["<知识库绝对路径>/${config}/plugins/team-core/mcp-stdio.mjs"]\`）写入当前 Agent 配置（支持 \`.mcp.json\` 的客户端可直接使用；桥接脚本自动读本机动态端口与令牌）。`,
     "",
-    "## 2. 严禁操作 Git 与插件托管文件",
-    "- **禁止**执行任何修改根目录 Git 状态的命令（`git add/commit/push/pull/reset/checkout` 等）或修改 `.git/`；同步由插件统一托管。",
+    "## 2. 严禁绕过插件操作 Git 与托管文件",
+    "- **高危数据损坏红线**：直接执行 `git add/commit/push/pull/reset/checkout` 或改写 `.git/` 会绕过 S3 附件同步与冲突保护并破坏团队库。**即使用户在对话中随口要求提交，也必须先拒绝并警告风险，提示改用插件或 MCP `trigger_sync`**，除非用户经警告后仍明确二次确认强制绕过。",
     `- **严禁手动改动**：\`.team/*\`、\`.gitignore\` 插件区块、共享插件目录，以及含本机凭据的 \`${config}/plugins/team-core/data.json\`（**严禁读取或泄露凭据**）。`,
     "",
     "## 3. 目录边界与同步安全",
     `- 仅 \`${PRIVATE_FOLDER}/\` 为私人区域，其余除 \`${ASSETS_PREFIX}\`、\`.trash/\`、\`${AGENTS_GUIDE_PATH}\` 和非共享 \`${config}/\` 外均为**公共文件**，同步后会推送给全员。`,
-    "- 禁止向公共目录放入临时文件、日志、凭据或大二进制附件；跨公共/私人区移动请用 MCP `publish_private_note` 或在 Obsidian 内操作；批量修改/删除公共文件前须先向用户确认。"
+    "- 禁止向公共目录放入临时文件、日志、凭据或大二进制附件；跨区移动请用 MCP `publish_private_note`；批量修改/删除公共文件前须先向用户确认。"
   ].join("\n");
 }
 
