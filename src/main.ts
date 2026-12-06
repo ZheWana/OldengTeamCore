@@ -17,6 +17,7 @@ import { SerializedPluginData } from "./persistence";
 import { QuickAuthorModal } from "./quick-author-modal";
 import { LocalAiBridgeServer, type AiBridgeRuntimeInfo } from "./ai-bridge";
 import { AGENTS_MD_PATH, CLAUDE_MD_PATH, PROJECT_MCP_CONFIG_PATH, syncAiWorkspaceFiles } from "./ai-workspace";
+import { pullRemoteInboxToPrivateNote } from "./inbox-pull";
 
 function createInstallationId(): string {
   const bytes = new Uint8Array(24);
@@ -122,6 +123,7 @@ export default class TeamCorePlugin extends Plugin {
       () => this.coordinator.markManagedPathChanged(MANIFEST_PATH)
     ));
     this.addCommand({ id: "sync-now", name: "立即同步", callback: () => void this.handleSyncAction() });
+    this.addCommand({ id: "pull-qq-inbox", name: "拉取灵感收件箱", callback: () => void this.pullQqInbox(true) });
     this.addCommand({ id: "sync-private-notes", name: "仅同步私人笔记", callback: () => void this.syncPrivateNotes() });
     this.addCommand({ id: "pull-private-notes", name: "从远端导入私人笔记", callback: () => void this.pullPrivateNotes() });
     this.addCommand({ id: "overwrite-private-notes", name: "重置私人笔记并重新同步", callback: () => void this.confirmPrivateRemoteOverwrite() });
@@ -200,6 +202,7 @@ export default class TeamCorePlugin extends Plugin {
         .finally(() => this.coordinator.start());
       void this.refreshNoteAuthors();
       void this.syncAiBridgeState();
+      void this.pullQqInbox(false);
     });
     this.register(() => this.removeNoteAuthorDecorations());
     this.hideAssetsInFileExplorer();
@@ -542,7 +545,29 @@ export default class TeamCorePlugin extends Plugin {
       await this.openConflictEditor();
       return;
     }
+    void this.pullQqInbox(false);
     await this.coordinator.runManual();
+  }
+
+  async pullQqInbox(interactive: boolean): Promise<void> {
+    if (!this.teamCoreSettings.gitUrl || !this.teamCoreSettings.gitUsername || !this.teamCoreSettings.gitPassword) {
+      if (interactive) new Notice("请先配置 Git 远端 URL、个人 username 和团队密码");
+      return;
+    }
+    try {
+      const result = await pullRemoteInboxToPrivateNote(this.app, this.teamCoreSettings);
+      if (result.pulled > 0) {
+        new Notice(`已拉取 ${result.pulled} 条灵感到 ${result.notePath}`);
+      } else if (interactive) {
+        new Notice("当前没有新的灵感");
+      }
+    } catch (error) {
+      if (interactive) {
+        new Notice(error instanceof Error ? error.message : "拉取灵感失败", 8000);
+      } else {
+        this.logger.debug("静默拉取灵感跳过", { error: error instanceof Error ? error.message : String(error) });
+      }
+    }
   }
 
   async syncPrivateNotes(): Promise<void> {
