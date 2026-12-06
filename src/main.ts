@@ -43,6 +43,8 @@ export default class TeamCorePlugin extends Plugin {
   private persistentData!: SerializedPluginData;
   private restartRequiredModalOpen = false;
   private aiBridge!: LocalAiBridgeServer;
+  private pullingQqInbox = false;
+  private lastQqInboxPullAt = 0;
 
   async onload(): Promise<void> {
     const storedData: unknown = await this.loadData() as unknown;
@@ -204,6 +206,10 @@ export default class TeamCorePlugin extends Plugin {
       void this.syncAiBridgeState();
       void this.pullQqInbox(false);
     });
+    this.registerInterval(window.setInterval(() => {
+      if (document.visibilityState !== "hidden") void this.pullQqInbox(false);
+    }, 5 * 60_000));
+    this.registerDomEvent(window, "focus", () => void this.pullQqInbox(false));
     this.register(() => this.removeNoteAuthorDecorations());
     this.hideAssetsInFileExplorer();
     this.updateSnapshot(this.latestSnapshot);
@@ -554,6 +560,10 @@ export default class TeamCorePlugin extends Plugin {
       if (interactive) new Notice("请先配置 Git 远端 URL、个人 username 和团队密码");
       return;
     }
+    if (this.pullingQqInbox) return;
+    if (!interactive && Date.now() - this.lastQqInboxPullAt < 15_000) return;
+    this.pullingQqInbox = true;
+    this.lastQqInboxPullAt = Date.now();
     try {
       const result = await pullRemoteInboxToPrivateNote(this.app, this.teamCoreSettings);
       if (result.pulled > 0) {
@@ -567,6 +577,8 @@ export default class TeamCorePlugin extends Plugin {
       } else {
         this.logger.debug("静默拉取灵感跳过", { error: error instanceof Error ? error.message : String(error) });
       }
+    } finally {
+      this.pullingQqInbox = false;
     }
   }
 
