@@ -296,7 +296,7 @@ function normalizeSettings(input: TeamCoreSettings): TeamCoreSettings {
     pendingPublicMoves: normalizePendingPublicMoves(input.pendingPublicMoves),
     publicSyncTransaction: normalizePublicSyncTransaction(input.publicSyncTransaction),
     lazyAttachments: typeof input.lazyAttachments === "boolean" ? input.lazyAttachments : false,
-    aiBridgeEnabled: typeof input.aiBridgeEnabled === "boolean" ? input.aiBridgeEnabled : false,
+    aiBridgeEnabled: typeof input.aiBridgeEnabled === "boolean" ? input.aiBridgeEnabled : true,
     aiBridgeAllowWrite: typeof input.aiBridgeAllowWrite === "boolean" ? input.aiBridgeAllowWrite : true,
     aiBridgeAllowPrivateNotes: typeof input.aiBridgeAllowPrivateNotes === "boolean" ? input.aiBridgeAllowPrivateNotes : false,
     remoteConfigUrl: typeof input.remoteConfigUrl === "string" ? input.remoteConfigUrl.trim() : ""

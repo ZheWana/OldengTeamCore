@@ -161,13 +161,14 @@ describe("AI workspace config & local MCP bridge", () => {
   });
 
   it("keeps AI Bridge toggles local-only and excludes them from shared team config bundles", () => {
-    const merged = mergeSettings({ aiBridgeEnabled: true, aiBridgeAllowWrite: false, aiBridgeAllowPrivateNotes: true });
-    expect(merged.aiBridgeEnabled).toBe(true);
+    expect(mergeSettings({}).aiBridgeEnabled).toBe(true);
+    const merged = mergeSettings({ aiBridgeEnabled: false, aiBridgeAllowWrite: false, aiBridgeAllowPrivateNotes: true });
+    expect(merged.aiBridgeEnabled).toBe(false);
     expect(merged.aiBridgeAllowWrite).toBe(false);
     expect(merged.aiBridgeAllowPrivateNotes).toBe(true);
 
     const exported = exportSettings(merged);
-    const imported = importSettings(exported, { ...DEFAULT_SETTINGS });
+    const imported = importSettings(exported, { ...DEFAULT_SETTINGS, aiBridgeEnabled: false });
     expect(imported.aiBridgeEnabled).toBe(false);
     expect(imported.aiBridgeAllowPrivateNotes).toBe(false);
   });
@@ -226,7 +227,7 @@ describe("AI workspace config & local MCP bridge", () => {
     });
     expect((deniedPrivate?.result as { isError?: boolean }).isError).toBe(true);
 
-    // Enable write and verify set_note_authors succeeds
+    // Enable write and verify set_note_authors, read_note, and write_note succeed
     settings.aiBridgeAllowWrite = true;
     const allowedWrite = await handleAiMcpRequest(ctx, {
       jsonrpc: "2.0",
@@ -236,6 +237,24 @@ describe("AI workspace config & local MCP bridge", () => {
     });
     expect((allowedWrite?.result as { isError?: boolean }).isError).toBeUndefined();
     expect(setAuthors).toHaveBeenCalledWith(["技术笔记/DDR.md"], ["fjc"]);
+
+    const readPublic = await handleAiMcpRequest(ctx, {
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: { name: "read_note", arguments: { path: "技术笔记/FPGA.md" } }
+    });
+    const readPublicData = JSON.parse((readPublic?.result as { content: Array<{ text: string }> }).content[0].text) as { content: string };
+    expect(readPublicData.content).toContain("# FPGA");
+
+    const writePublic = await handleAiMcpRequest(ctx, {
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: { name: "write_note", arguments: { path: "技术笔记/新笔记", content: "# 新笔记\n", mode: "create_only", authors: ["wangzhe"] } }
+    });
+    expect((writePublic?.result as { isError?: boolean }).isError).toBeUndefined();
+    expect(setAuthors).toHaveBeenCalledWith(["技术笔记/新笔记.md"], ["wangzhe"]);
   });
 
   it("supports private note listing, reading, writing, and publishing when explicitly authorized", async () => {

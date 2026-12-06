@@ -35,6 +35,7 @@ describe("End-to-end encrypted remote team config", () => {
       gitUsername: "alice",
       autoSync: false,
       lazyAttachments: true,
+      aiBridgeEnabled: false,
       remoteConfigUrl: "https://zhewana.cn/team-core-inbox/api/team-config"
     };
 

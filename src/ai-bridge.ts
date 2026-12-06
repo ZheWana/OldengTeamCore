@@ -75,6 +75,33 @@ export const AI_BRIDGE_TOOLS: readonly McpToolDefinition[] = [
     }
   },
   {
+    name: "read_note",
+    description: "Read the full Markdown content and metadata (authors, tags, frontmatter, headings, links) of a public team note.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Public Markdown note path (outside private/assets/config folders)." }
+      },
+      required: ["path"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "write_note",
+    description: "Create, overwrite, or append to a public team Markdown note through Team Core's path guardrails, optionally setting authors.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Target public Markdown path (outside private/assets/config folders)." },
+        content: { type: "string", description: "Markdown content to write or append." },
+        mode: { type: "string", enum: ["overwrite", "append", "create_only"], description: "Write mode (default: 'overwrite')." },
+        authors: { type: "array", items: { type: "string" }, description: "Optional explicit authors to assign." }
+      },
+      required: ["path", "content"],
+      additionalProperties: false
+    }
+  },
+  {
     name: "search_notes",
     description: "Search notes by title/path query, tag, author name, or broken unresolved links using Obsidian metadataCache.",
     inputSchema: {
@@ -374,6 +401,74 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
         outgoing_links: resolvedTargets,
         unresolved_links: unresolvedTargets,
         backlinks
+      };
+    }
+
+    case "read_note": {
+      const rawPath = typeof args.path === "string" ? args.path.trim() : "";
+      if (!rawPath) throw new Error("缺少必需参数：path");
+      assertNoTraversal(rawPath);
+      const normalized = normalizeVaultPath(rawPath);
+      if (isPrivatePath(normalized)) {
+        throw new Error(`该路径属于“${PRIVATE_FOLDER}/”，请使用 read_private_note 读取私人笔记。`);
+      }
+      const targetPath = resolvePublicMarkdownPath(normalized, ctx.app.vault.configDir);
+      const file = ctx.app.vault.getAbstractFileByPath(targetPath);
+      if (!isVaultFile(file)) throw new Error(`未找到公共笔记：${targetPath}`);
+      const content = await ctx.app.vault.read(file);
+      const cache = ctx.app.metadataCache.getFileCache(file);
+      const authors = await ctx.getAuthorService().getAuthors(targetPath).catch(() => []);
+      return {
+        path: file.path,
+        basename: file.basename,
+        size: file.stat.size,
+        mtime: file.stat.mtime,
+        authors,
+        tags: extractTags(cache),
+        frontmatter: cache?.frontmatter ?? null,
+        headings: (cache?.headings ?? []).map((h) => ({ level: h.level, heading: h.heading })),
+        content
+      };
+    }
+
+    case "write_note": {
+      requireWritePermission(settings);
+      const rawPath = typeof args.path === "string" ? args.path : "";
+      const content = typeof args.content === "string" ? args.content : undefined;
+      if (content === undefined) throw new Error("缺少必需参数：content");
+      const mode = args.mode === "append" || args.mode === "create_only" ? args.mode : "overwrite";
+      const targetPath = resolvePublicMarkdownPath(rawPath, ctx.app.vault.configDir);
+      const existing = ctx.app.vault.getAbstractFileByPath(targetPath);
+      let action: "created" | "updated" | "appended";
+
+      if (isVaultFile(existing)) {
+        if (mode === "create_only") {
+          throw new Error(`公共笔记已存在（mode=create_only）：${targetPath}`);
+        }
+        if (mode === "append") {
+          await ctx.app.vault.append(existing, content);
+          action = "appended";
+        } else {
+          await ctx.app.vault.modify(existing, content);
+          action = "updated";
+        }
+      } else {
+        await ensureParentFolder(ctx.app, targetPath);
+        await ctx.app.vault.create(targetPath, content);
+        action = "created";
+      }
+
+      const explicitAuthors = Array.isArray(args.authors)
+        ? args.authors.filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+        : [];
+      if (explicitAuthors.length) {
+        await ctx.getAuthorService().setAuthors([targetPath], explicitAuthors);
+        ctx.refreshAuthorDisplays();
+      }
+      return {
+        path: targetPath,
+        action,
+        ...(explicitAuthors.length ? { authors: explicitAuthors.map((a) => display.display(a)) } : {})
       };
     }
 

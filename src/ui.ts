@@ -1349,7 +1349,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     if (info.running && info.port) {
       return `运行中：127.0.0.1:${info.port}（仅本机回环访问，鉴权令牌保存在本机配置目录中）。`;
     }
-    return "默认关闭，仅桌面端可用。开启后在本机 127.0.0.1 启动本地协议服务，供外部 AI 工具安全管理公共与私人笔记。";
+    return "默认开启，仅桌面端可用。开启后在本机 127.0.0.1 自动运行本地协议服务，供外部 AI 工具安全读写公共与私人笔记。";
   }
 
   private aiBridgeDefinitions(): SettingDefinition[] {

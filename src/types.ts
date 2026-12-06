@@ -127,7 +127,7 @@ export const DEFAULT_SETTINGS: TeamCoreSettings = {
   pendingPublicMoves: [],
   publicSyncTransaction: undefined,
   lazyAttachments: false,
-  aiBridgeEnabled: false,
+  aiBridgeEnabled: true,
   aiBridgeAllowWrite: true,
   aiBridgeAllowPrivateNotes: false,
   remoteConfigUrl: ""
