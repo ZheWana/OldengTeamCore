@@ -1,6 +1,7 @@
 import { FileSystemAdapter, Platform, TFile, TFolder, type App, type Editor } from "obsidian";
 import { AGENTS_RULES_PATH, MANIFEST_PATH, DEFAULT_BRANCH, PRIVATE_FOLDER } from "./constants";
 import { ensureAgentsGuide, readTeamAgentsRules, writeTeamAgentsRules } from "./agents-guide";
+import { createDesktopHookChmod, ensureGitCliGuardHooks } from "./git-guard";
 import { sha256Hex } from "./crypto";
 import { GitRepository, type ConflictEditorSession, type ConflictResolution, type PublicWorktreeChange } from "./git";
 import { PluginLogger } from "./logger";
@@ -627,6 +628,11 @@ export class SyncCoordinator {
       await ensureAgentsGuide(vault, this.app.vault.configDir);
     } catch (error) {
       this.logger.warn("无法更新本机 AGENTS.md 托管规范区块", error);
+    }
+    try {
+      await ensureGitCliGuardHooks(vault, this.app.vault.configDir, createDesktopHookChmod(this.app));
+    } catch (error) {
+      this.logger.warn("无法写入外部 Git CLI 保护钩子", error);
     }
   }
 

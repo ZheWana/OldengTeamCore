@@ -5,6 +5,7 @@ import type { AssetManifest, CommitChangeDetails, CommitDocumentChange, CommitPl
 import { collectMarkdownReferences, isAssetPath, isManagedPath, isPrivatePath, normalizeVaultPath, type BinaryVault } from "./vault";
 import { DEFAULT_BRANCH, FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
 import { ensureAgentsGuide } from "./agents-guide";
+import { ensureGitCliGuardHooks } from "./git-guard";
 import { mergeAssetManifests, serializeManifest, validateManifest } from "./manifest";
 import { isPotentialPluginPath, isSharedPluginPath, mergeSharedPluginIds, mergeSharedPluginState, parseSharedPluginState, pluginIdFromPath, readSharedPluginIds, readSharedPluginIdsFromGitignore, readSharedPluginState, SHARED_PLUGIN_STATE_PATH, serializeSharedPluginState, stripSharedPluginsFromGitignore, updateSharedPluginsInGitignore, writeSharedPluginIds } from "./shared-plugins";
 import { mergeFileAuthorRegistries, parseFileAuthorRegistry, serializeFileAuthorRegistry } from "./file-authors";
@@ -436,6 +437,7 @@ export class GitRepository {
   async configureWorktreeMode(): Promise<void> {
     await git.setConfig({ fs: this.fs, dir: "", path: "core.filemode", value: "false" });
     await this.clearIgnoredModeOnlyIndexChanges();
+    await ensureGitCliGuardHooks(this.vault, this.configDir);
   }
 
   async ensureRemote(): Promise<void> {
