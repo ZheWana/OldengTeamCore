@@ -103,17 +103,56 @@ export const AI_BRIDGE_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: "search_notes",
-    description: "Search notes by title/path query, tag, author name, or broken unresolved links using Obsidian metadataCache.",
+    description: "Search notes by title/path query, full-text content_query, tag, author name, or broken unresolved links using Obsidian metadataCache.",
     inputSchema: {
       type: "object",
       properties: {
         query: { type: "string", description: "Optional case-insensitive substring match against path or basename." },
+        content_query: { type: "string", description: "Optional case-insensitive full-text search against Markdown body; returns matching line snippets." },
         tag: { type: "string", description: "Optional tag filter (with or without leading '#')." },
         author: { type: "string", description: "Optional author display name or raw Git username filter (public notes)." },
         only_unresolved_links: { type: "boolean", description: "When true, return only notes containing unresolved/broken links." },
         scope: { type: "string", enum: ["public", "private", "all"], description: "Note scope (default: 'public'). Private requires permission." },
         limit: { type: "integer", minimum: 1, maximum: 200 }
       },
+      additionalProperties: false
+    }
+  },
+  {
+    name: "list_folders",
+    description: "List existing vault folders and note counts so AI can organize notes without creating duplicate folders.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: { type: "string", enum: ["public", "private", "all"], description: "Folder scope (default: 'public'). Private requires permission." },
+        prefix: { type: "string", description: "Optional folder prefix filter." },
+        max_depth: { type: "integer", minimum: 1, maximum: 10, description: "Optional max folder depth." }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: "move_note",
+    description: "Safely move or rename a Markdown note via Obsidian fileManager.renameFile so all wikilinks stay intact.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        source_path: { type: "string", description: "Existing Markdown note path." },
+        target_path: { type: "string", description: "Destination Markdown note path." }
+      },
+      required: ["source_path", "target_path"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "trash_note",
+    description: "Safely move a Markdown note to Obsidian's local trash (.trash/) instead of permanently deleting it.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Markdown note path to move to trash." }
+      },
+      required: ["path"],
       additionalProperties: false
     }
   },
@@ -476,6 +515,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
       const scope = args.scope === "private" || args.scope === "all" ? args.scope : "public";
       if (scope !== "public") requirePrivatePermission(settings);
       const query = typeof args.query === "string" ? args.query.trim().toLowerCase() : "";
+      const contentQuery = typeof args.content_query === "string" ? args.content_query.trim().toLowerCase() : "";
       const tagFilter = typeof args.tag === "string" && args.tag.trim()
         ? (args.tag.trim().startsWith("#") ? args.tag.trim().toLowerCase() : `#${args.tag.trim().toLowerCase()}`)
         : "";
@@ -504,6 +544,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
         tags: string[];
         unresolved_links?: string[];
         authors?: string[];
+        matches?: Array<{ line: number; snippet: string }>;
       }> = [];
 
       for (const file of candidates) {
@@ -521,6 +562,22 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
           const matched = resolved.some((a) => a.toLowerCase().includes(authorFilter));
           if (!matched) continue;
         }
+        let matches: Array<{ line: number; snippet: string }> | undefined;
+        if (contentQuery) {
+          const text = typeof ctx.app.vault.cachedRead === "function"
+            ? await ctx.app.vault.cachedRead(file)
+            : await ctx.app.vault.read(file);
+          const lines = text.split(/\r?\n/);
+          const found: Array<{ line: number; snippet: string }> = [];
+          for (let i = 0; i < lines.length; i++) {
+            if (lines[i].toLowerCase().includes(contentQuery)) {
+              found.push({ line: i + 1, snippet: lines[i].trim().slice(0, 160) });
+              if (found.length >= 3) break;
+            }
+          }
+          if (!found.length) continue;
+          matches = found;
+        }
         results.push({
           path: file.path,
           basename: file.basename,
@@ -528,12 +585,94 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
           mtime: file.stat.mtime,
           tags,
           ...(unresolved.length ? { unresolved_links: unresolved } : {}),
-          ...(displayAuthors ? { authors: displayAuthors } : {})
+          ...(displayAuthors ? { authors: displayAuthors } : {}),
+          ...(matches ? { matches } : {})
         });
         if (results.length >= limit) break;
       }
 
       return { total_returned: results.length, notes: results };
+    }
+
+    case "list_folders": {
+      const scope = args.scope === "private" || args.scope === "all" ? args.scope : "public";
+      if (scope !== "public") requirePrivatePermission(settings);
+      const rawPrefix = typeof args.prefix === "string" ? args.prefix.trim() : "";
+      if (rawPrefix) assertNoTraversal(rawPrefix);
+      const prefix = rawPrefix ? normalizeVaultPath(rawPrefix) : "";
+      const maxDepth = typeof args.max_depth === "number" && Number.isFinite(args.max_depth)
+        ? Math.max(1, Math.min(10, Math.floor(args.max_depth)))
+        : undefined;
+
+      const counts = new Map<string, number>();
+      for (const file of ctx.app.vault.getMarkdownFiles()) {
+        const priv = isPrivatePath(file.path);
+        if (scope === "public" && priv) continue;
+        if (scope === "private" && !priv) continue;
+        const slash = file.path.lastIndexOf("/");
+        if (slash <= 0) continue;
+        const parts = file.path.slice(0, slash).split("/");
+        let current = "";
+        for (let depth = 1; depth <= parts.length; depth++) {
+          current = current ? `${current}/${parts[depth - 1]}` : parts[depth - 1];
+          if (maxDepth && depth > maxDepth) break;
+          if (prefix && current !== prefix && !current.startsWith(`${prefix}/`)) continue;
+          counts.set(current, (counts.get(current) ?? 0) + (depth === parts.length ? 1 : 0));
+        }
+      }
+      const folders = [...counts.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([path, direct_notes]) => ({ path, direct_notes }));
+      return { total_folders: folders.length, folders };
+    }
+
+    case "move_note": {
+      requireWritePermission(settings);
+      const rawSource = typeof args.source_path === "string" ? args.source_path.trim() : "";
+      const rawTarget = typeof args.target_path === "string" ? args.target_path.trim() : "";
+      if (!rawSource || !rawTarget) throw new Error("source_path 和 target_path 均为必填参数");
+      assertNoTraversal(rawSource);
+      assertNoTraversal(rawTarget);
+      const sourceNorm = normalizeVaultPath(rawSource);
+      const targetNorm = normalizeVaultPath(rawTarget);
+      const sourceIsPrivate = isPrivatePath(sourceNorm);
+      const targetIsPrivate = isPrivatePath(targetNorm);
+      if (sourceIsPrivate || targetIsPrivate) requirePrivatePermission(settings);
+      if (sourceIsPrivate && !targetIsPrivate) {
+        throw new Error("将私人草稿发布到公共知识库请使用 publish_private_note 工具。");
+      }
+      const sourcePath = sourceIsPrivate
+        ? resolvePrivateMarkdownPath(sourceNorm)
+        : resolvePublicMarkdownPath(sourceNorm, ctx.app.vault.configDir);
+      const targetPath = targetIsPrivate
+        ? resolvePrivateMarkdownPath(targetNorm)
+        : resolvePublicMarkdownPath(targetNorm, ctx.app.vault.configDir);
+      if (sourcePath === targetPath) throw new Error("源路径与目标路径相同");
+      const sourceFile = ctx.app.vault.getAbstractFileByPath(sourcePath);
+      if (!isVaultFile(sourceFile)) throw new Error(`未找到待移动的笔记：${sourcePath}`);
+      if (ctx.app.vault.getAbstractFileByPath(targetPath)) {
+        throw new Error(`目标路径已存在文件：${targetPath}`);
+      }
+      await ensureParentFolder(ctx.app, targetPath);
+      await ctx.app.fileManager.renameFile(sourceFile, targetPath);
+      return { moved_from: sourcePath, moved_to: targetPath };
+    }
+
+    case "trash_note": {
+      requireWritePermission(settings);
+      const rawPath = typeof args.path === "string" ? args.path.trim() : "";
+      if (!rawPath) throw new Error("缺少必需参数：path");
+      assertNoTraversal(rawPath);
+      const normalized = normalizeVaultPath(rawPath);
+      const isPriv = isPrivatePath(normalized);
+      if (isPriv) requirePrivatePermission(settings);
+      const targetPath = isPriv
+        ? resolvePrivateMarkdownPath(normalized)
+        : resolvePublicMarkdownPath(normalized, ctx.app.vault.configDir);
+      const file = ctx.app.vault.getAbstractFileByPath(targetPath);
+      if (!isVaultFile(file)) throw new Error(`未找到笔记：${targetPath}`);
+      await ctx.app.fileManager.trashFile(file);
+      return { trashed_path: targetPath };
     }
 
     case "list_unclaimed_notes": {

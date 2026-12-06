@@ -104,6 +104,9 @@ function createMockAiContext(overrides: Partial<TeamCoreSettings> = {}) {
         files.delete(file.path);
         const moved = makeTFile(newPath, entry.content.length, Date.now());
         files.set(newPath, { file: moved, content: entry.content });
+      },
+      trashFile: async (file: TFile) => {
+        files.delete(file.path);
       }
     },
     metadataCache: {
@@ -311,5 +314,51 @@ describe("AI workspace config & local MCP bridge", () => {
     expect(files.has(`${PRIVATE_FOLDER}/周报/2026-W49.md`)).toBe(false);
     expect(files.has("团队周报/2026-W49.md")).toBe(true);
     expect(setAuthors).toHaveBeenCalledWith(["团队周报/2026-W49.md"], ["wangzhe"]);
+  });
+
+  it("supports full-text content_query, list_folders, move_note, and trash_note", async () => {
+    const { ctx, files } = createMockAiContext({ aiBridgeAllowWrite: true, aiBridgeAllowPrivateNotes: false });
+
+    const searchRes = await handleAiMcpRequest(ctx, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "search_notes", arguments: { content_query: "DDR" } }
+    });
+    const searchData = JSON.parse((searchRes?.result as { content: Array<{ text: string }> }).content[0].text) as {
+      notes: Array<{ path: string; matches?: Array<{ line: number; snippet: string }> }>;
+    };
+    expect(searchData.notes.map((n) => n.path)).toContain("技术笔记/FPGA.md");
+    expect(searchData.notes[0].matches?.[0].snippet).toContain("DDR");
+
+    const foldersRes = await handleAiMcpRequest(ctx, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "list_folders", arguments: {} }
+    });
+    const foldersData = JSON.parse((foldersRes?.result as { content: Array<{ text: string }> }).content[0].text) as {
+      folders: Array<{ path: string; direct_notes: number }>;
+    };
+    expect(foldersData.folders).toEqual([{ path: "技术笔记", direct_notes: 2 }]);
+
+    const moveRes = await handleAiMcpRequest(ctx, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "move_note", arguments: { source_path: "技术笔记/DDR.md", target_path: "硬件/DDR4.md" } }
+    });
+    expect((moveRes?.result as { isError?: boolean }).isError).toBeUndefined();
+    expect(files.has("技术笔记/DDR.md")).toBe(false);
+    expect(files.has("硬件/DDR4.md")).toBe(true);
+
+    const trashRes = await handleAiMcpRequest(ctx, {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "trash_note", arguments: { path: "硬件/DDR4.md" } }
+    });
+    expect((trashRes?.result as { isError?: boolean }).isError).toBeUndefined();
+    expect(files.has("硬件/DDR4.md")).toBe(false);
   });
 });
