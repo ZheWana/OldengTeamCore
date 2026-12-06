@@ -396,3 +396,16 @@ button.team-core-destructive-button { background-color: var(--color-red); color:
   .team-core-conflict-decisions button { width: 100%; }
   .team-core-conflict-footer button { flex: 1; }
 }
+.team-core-inline-title-unclaimed::after { color: var(--text-warning); }
+.team-core-inline-author-hover { cursor: pointer; }
+.team-core-inline-author-hover::after { opacity: 1; text-decoration: underline; }
+.team-core-quick-author-modal { width: min(92vw, 30rem); }
+.team-core-quick-author-modal h3 { margin-top: 0; }
+.team-core-quick-author-path { margin: -.25rem 0 .85rem; color: var(--text-muted); font-size: var(--font-ui-smaller); overflow-wrap: anywhere; }
+.team-core-quick-author-input-wrap { margin-bottom: .75rem; }
+.team-core-quick-author-input { box-sizing: border-box; width: 100%; }
+.team-core-quick-author-label { margin-bottom: .45rem; color: var(--text-muted); font-size: var(--font-ui-smaller); }
+.team-core-quick-author-chips { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: 1rem; }
+.team-core-quick-author-chip { height: auto; padding: .22rem .65rem; border-radius: 999px; font-size: var(--font-ui-smaller); cursor: pointer; }
+.team-core-quick-author-chip.is-active { background: var(--interactive-accent); color: var(--text-on-accent); }
+.team-core-quick-author-actions { display: flex; justify-content: flex-end; gap: .5rem; margin-top: 1rem; }

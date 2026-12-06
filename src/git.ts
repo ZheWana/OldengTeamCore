@@ -3,7 +3,7 @@ import diff3Merge from "diff3";
 import { requestUrl, type RequestUrlParam } from "obsidian";
 import type { AssetManifest, CommitChangeDetails, CommitDocumentChange, CommitPluginChange, Logger, CommitSummary, PendingPublicMove, TeamCoreSettings } from "./types";
 import { collectMarkdownReferences, isAssetPath, isManagedPath, isPrivatePath, normalizeVaultPath, type BinaryVault } from "./vault";
-import { DEFAULT_BRANCH, FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER } from "./constants";
+import { DEFAULT_BRANCH, FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
 import { mergeAssetManifests, serializeManifest, validateManifest } from "./manifest";
 import { isPotentialPluginPath, isSharedPluginPath, mergeSharedPluginIds, mergeSharedPluginState, parseSharedPluginState, pluginIdFromPath, readSharedPluginIds, readSharedPluginIdsFromGitignore, readSharedPluginState, SHARED_PLUGIN_STATE_PATH, serializeSharedPluginState, stripSharedPluginsFromGitignore, updateSharedPluginsInGitignore, writeSharedPluginIds } from "./shared-plugins";
 import { mergeFileAuthorRegistries, parseFileAuthorRegistry, serializeFileAuthorRegistry } from "./file-authors";
@@ -1655,6 +1655,12 @@ export class GitRepository {
     };
   }
 
+  private isBulkInitialImportCommit(parentCount: number, message: string, changedMarkdownCount?: number): boolean {
+    if (parentCount !== 0) return false;
+    if (/^Initialize vault\b/i.test(message.trim())) return true;
+    return typeof changedMarkdownCount === "number" && changedMarkdownCount >= 10;
+  }
+
   async fileAuthors(filepath: string): Promise<string[]> {
     if (isPrivatePath(filepath)) return [];
     const entries = await git.log({ fs: this.fs, dir: "", filepath }).catch((error: unknown) => {
@@ -1662,6 +1668,7 @@ export class GitRepository {
       throw error;
     });
     const authors = new Set<string>();
+    let seenInBulkInit = false;
     for (const entry of entries.reverse()) {
       // A merge records who integrated histories, not necessarily who wrote
       // each path inherited from a parent. Retain it only if the resulting
@@ -1669,9 +1676,14 @@ export class GitRepository {
       // or manual merge edit by the merger.
       if (entry.commit.parent.length > 1
         && !await this.mergeIntroducesPathContent(entry.oid, entry.commit.parent, filepath)) continue;
+      if (this.isBulkInitialImportCommit(entry.commit.parent.length, entry.commit.message)) {
+        seenInBulkInit = true;
+        continue;
+      }
       const author = entry.commit.author.name.trim();
       if (author) authors.add(author);
     }
+    if (!authors.size && seenInBulkInit) return [UNCLAIMED_AUTHOR];
     return [...authors];
   }
 
@@ -1696,6 +1708,7 @@ export class GitRepository {
   async fileAuthorsIndex(onProgress?: (current: number, total: number) => void): Promise<Map<string, string[]>> {
     const commits = await git.log({ fs: this.fs, dir: "" });
     const authorsByPath = new Map<string, Set<string>>();
+    const bulkInitPaths = new Set<string>();
     const cache = {};
     const configDirectory = normalizeVaultPath(this.configDir);
     for (const [index, entry] of commits.entries()) {
@@ -1724,15 +1737,26 @@ export class GitRepository {
             return currentOid === parentOids[0] ? undefined : filepath;
           }
         }) as string[];
-        for (const path of changed) {
-          const authors = authorsByPath.get(path) ?? new Set<string>();
-          authors.add(author);
-          authorsByPath.set(path, authors);
+        if (this.isBulkInitialImportCommit(entry.commit.parent.length, entry.commit.message, changed.length)) {
+          for (const path of changed) bulkInitPaths.add(path);
+        } else {
+          for (const path of changed) {
+            const authors = authorsByPath.get(path) ?? new Set<string>();
+            authors.add(author);
+            authorsByPath.set(path, authors);
+          }
         }
       }
       onProgress?.(index + 1, commits.length);
     }
-    return new Map([...authorsByPath.entries()].map(([path, authors]) => [path, [...authors]]));
+    const result = new Map<string, string[]>();
+    for (const [path, authors] of authorsByPath.entries()) {
+      result.set(path, [...authors]);
+    }
+    for (const path of bulkInitPaths) {
+      if (!result.has(path)) result.set(path, [UNCLAIMED_AUTHOR]);
+    }
+    return result;
   }
 
   private async mergeIntroducesPathContent(oid: string, parents: readonly string[], filepath: string): Promise<boolean> {

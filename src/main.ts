@@ -10,10 +10,11 @@ import { ConflictEditorModal } from "./conflict-ui";
 import { requestConfirmation, requestDeletionConfirmation, type DeletionRestoreItem } from "./confirm";
 import { createVaultAdapter, isHiddenAssetsFolderPath } from "./vault";
 import { GitRepository } from "./git";
-import { FileAuthorService } from "./file-authors";
+import { createEmptyFileAuthorRegistry, FileAuthorService } from "./file-authors";
 import { AuthorDisplayService } from "./author-display";
-import { FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER } from "./constants";
+import { FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
 import { SerializedPluginData } from "./persistence";
+import { QuickAuthorModal } from "./quick-author-modal";
 
 function createInstallationId(): string {
   const bytes = new Uint8Array(24);
@@ -328,6 +329,16 @@ export default class TeamCorePlugin extends Plugin {
     return new AuthorDisplayService(this.teamCoreSettings.authorDisplayMappings);
   }
 
+  private isPointerOverInlineAuthor(title: HTMLElement, clientX: number, clientY: number): boolean {
+    if (!title.hasClass("team-core-inline-title-decorated")) return false;
+    const range = document.createRange();
+    range.selectNodeContents(title);
+    const rects = range.getClientRects();
+    if (!rects.length) return false;
+    const lastRect = rects[rects.length - 1];
+    return clientX >= lastRect.right - 2 && clientY >= lastRect.top - 4 && clientY <= lastRect.bottom + 8;
+  }
+
   private async decorateNoteAuthors(view: MarkdownView): Promise<void> {
     const file = view.file;
     const title = view.containerEl.querySelector<HTMLElement>(".inline-title");
@@ -337,22 +348,82 @@ export default class TeamCorePlugin extends Plugin {
       return [];
     });
     if (view.file?.path !== file.path || !title.isConnected) return;
+    title.parentElement?.querySelector(".team-core-inline-author-badge")?.remove();
     if (!authors.length) {
       title.removeClass("team-core-inline-title-decorated");
+      title.removeClass("team-core-inline-title-unclaimed");
+      title.removeClass("team-core-inline-author-hover");
       title.removeAttribute("data-team-core-authors");
+      title.removeAttribute("aria-description");
+      title.onmousemove = null;
+      title.onmouseleave = null;
+      title.onmousedown = null;
       return;
     }
+
+    const isUnclaimed = authors.length === 1 && authors[0] === UNCLAIMED_AUTHOR;
     title.addClass("team-core-inline-title-decorated");
-    title.setAttr("data-team-core-authors", ` - ${authors.join(", ")}`);
-    title.setAttr("aria-description", `作者：${authors.join("、")}`);
+    title.toggleClass("team-core-inline-title-unclaimed", isUnclaimed);
+    title.setAttr("data-team-core-authors", isUnclaimed ? " - 待认领" : ` - ${authors.join("、")}`);
+    title.setAttr("aria-description", isUnclaimed ? "待认领（点击修改作者）" : `作者：${authors.join("、")}（点击修改）`);
+
+    title.onmousemove = (event) => {
+      title.toggleClass("team-core-inline-author-hover", this.isPointerOverInlineAuthor(title, event.clientX, event.clientY));
+    };
+    title.onmouseleave = () => {
+      title.removeClass("team-core-inline-author-hover");
+    };
+    title.onmousedown = (event) => {
+      if (event.button !== 0 || !this.isPointerOverInlineAuthor(title, event.clientX, event.clientY)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      title.blur();
+      void this.openQuickAuthorModal(file.path, authors);
+    };
+  }
+
+  private async openQuickAuthorModal(filepath: string, currentAuthors: string[]): Promise<void> {
+    const registry = await this.authorService.getRegistry().catch(() => createEmptyFileAuthorRegistry());
+    const hasManualAssignment = Boolean(registry.files[filepath]?.length);
+    const display = this.authorDisplayService();
+    const known = new Set<string>();
+    const currentUser = this.teamCoreSettings.gitUsername.trim();
+    if (currentUser) known.add(display.display(currentUser));
+    for (const mapped of Object.values(this.teamCoreSettings.authorDisplayMappings)) {
+      if (mapped.trim()) known.add(mapped.trim());
+    }
+    for (const list of Object.values(registry.files)) {
+      for (const name of list) known.add(display.display(name));
+    }
+
+    new QuickAuthorModal(this.app, {
+      filepath,
+      currentAuthors,
+      hasManualAssignment,
+      knownAuthors: [...known],
+      onSave: async (authors) => {
+        await this.authorService.setAuthors([filepath], authors);
+        this.refreshAuthorDisplays();
+      },
+      onClear: async () => {
+        await this.authorService.clearAuthors([filepath]);
+        this.refreshAuthorDisplays();
+      }
+    }).open();
   }
 
   private removeNoteAuthorDecorations(): void {
     document.querySelectorAll<HTMLElement>(".team-core-inline-title-decorated").forEach((title) => {
       title.removeClass("team-core-inline-title-decorated");
+      title.removeClass("team-core-inline-title-unclaimed");
+      title.removeClass("team-core-inline-author-hover");
       title.removeAttribute("data-team-core-authors");
       title.removeAttribute("aria-description");
+      title.onmousemove = null;
+      title.onmouseleave = null;
+      title.onmousedown = null;
     });
+    document.querySelectorAll<HTMLElement>(".team-core-inline-author-badge").forEach((badge) => badge.remove());
   }
 
   private updateSnapshot(snapshot: SyncSnapshot): void {

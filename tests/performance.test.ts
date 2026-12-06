@@ -123,4 +123,28 @@ describe("Performance pruning and lazyAttachments settings", () => {
     expect(changes).toEqual([]);
     expect(vault.listCalls.some((dir) => dir === "assets" || dir.startsWith("assets/"))).toBe(false);
   });
+
+  it("marks untouched Initialize vault files as 待认领 until edited or manually claimed", async () => {
+    const vault = createTrackedVault();
+    const repo = new GitRepository(vault, { ...DEFAULT_SETTINGS, gitUsername: "wangzhe" }, silentLogger, ".obsidian");
+    await repo.init();
+    await vault.writeText("notes/old-1.md", "# Old 1\n");
+    await vault.writeText("notes/old-2.md", "# Old 2\n");
+    await repo.commit("Initialize vault");
+
+    expect(await repo.fileAuthors("notes/old-1.md")).toEqual(["待认领"]);
+    const indexBefore = await repo.fileAuthorsIndex();
+    expect(indexBefore.get("notes/old-1.md")).toEqual(["待认领"]);
+    expect(indexBefore.get("notes/old-2.md")).toEqual(["待认领"]);
+
+    const repoBob = new GitRepository(vault, { ...DEFAULT_SETTINGS, gitUsername: "bob" }, silentLogger, ".obsidian");
+    await vault.writeText("notes/old-2.md", "# Old 2\nUpdated by bob\n");
+    await repoBob.commit("Update old-2");
+
+    expect(await repo.fileAuthors("notes/old-1.md")).toEqual(["待认领"]);
+    expect(await repo.fileAuthors("notes/old-2.md")).toEqual(["bob"]);
+    const indexAfter = await repo.fileAuthorsIndex();
+    expect(indexAfter.get("notes/old-1.md")).toEqual(["待认领"]);
+    expect(indexAfter.get("notes/old-2.md")).toEqual(["bob"]);
+  });
 });
