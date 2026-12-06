@@ -1231,39 +1231,63 @@ export class TeamCoreSettingTab extends PluginSettingTab {
 
   private compactSettingDescriptions(container: HTMLElement): void {
     const items = container.querySelectorAll<HTMLElement>(".setting-item:not(.setting-item-heading)");
-    items.forEach((item) => {
-      const nameEl = item.querySelector<HTMLElement>(".setting-item-name");
-      const descEl = item.querySelector<HTMLElement>(".setting-item-description");
-      if (!nameEl || !descEl) return;
-      if (nameEl.querySelector(".team-core-setting-info-icon")) return;
-      const text = descEl.textContent?.trim() ?? "";
-      if (!text) return;
+    items.forEach((item) => this.compactSingleSetting(item));
+  }
 
-      const iconEl = nameEl.createSpan({ cls: "team-core-setting-info-icon" });
-      iconEl.setAttr("tabindex", "0");
-      iconEl.setAttr("role", "button");
-      iconEl.setAttr("aria-label", text);
-      setIcon(iconEl, "info");
-      setTooltip(iconEl, text, { placement: "top" });
-      iconEl.addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        new Notice(text, 6000);
-      });
+  private compactSingleSetting(item: HTMLElement, fallbackDesc = ""): void {
+    const nameEl = item.querySelector<HTMLElement>(".setting-item-name");
+    const descEl = item.querySelector<HTMLElement>(".setting-item-description");
+    if (!nameEl || !descEl) return;
+    if (nameEl.querySelector(".team-core-setting-info-icon")) return;
+    const text = (descEl.textContent?.trim() || fallbackDesc.trim());
+    if (!text) return;
 
-      const liveMatch = /^运行中：127\.0\.0\.1:\d+/.exec(text);
-      if (liveMatch) {
-        descEl.setText(liveMatch[0]);
-        descEl.addClass("team-core-setting-live-status");
-      } else {
-        descEl.setText("");
-        descEl.addClass("team-core-desc-hidden");
-      }
+    const iconEl = nameEl.createSpan({ cls: "team-core-setting-info-icon" });
+    iconEl.setAttr("tabindex", "0");
+    iconEl.setAttr("role", "button");
+    iconEl.setAttr("aria-label", text);
+    setIcon(iconEl, "info");
+    setTooltip(iconEl, text, { placement: "top" });
+    iconEl.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      new Notice(text, 6000);
     });
+
+    const liveMatch = /^运行中：127\.0\.0\.1:\d+/.exec(text);
+    if (liveMatch) {
+      descEl.setText(liveMatch[0]);
+      descEl.addClass("team-core-setting-live-status");
+      descEl.removeClass("team-core-desc-hidden");
+    } else {
+      descEl.setText("");
+      descEl.addClass("team-core-desc-hidden");
+    }
+  }
+
+  private wrapCompactDefinition(item: SettingDefinition): SettingDefinition {
+    if (!("render" in item) || typeof item.render !== "function") return item;
+    const originalDesc = typeof item.desc === "string" ? item.desc.trim() : "";
+    const originalRender = item.render;
+    const aliases = originalDesc ? [...(item.aliases ?? []), originalDesc] : item.aliases;
+    return {
+      ...item,
+      desc: undefined,
+      aliases,
+      render: (setting, index) => {
+        originalRender(setting, index);
+        this.compactSingleSetting(setting.settingEl, originalDesc);
+      }
+    };
   }
 
   private group(heading: string, items: SettingDefinition[]): SettingDefinitionItem {
-    return { type: "group", heading, cls: "team-core-settings", items };
+    return {
+      type: "group",
+      heading,
+      cls: "team-core-settings",
+      items: items.map((item) => this.wrapCompactDefinition(item))
+    };
   }
 
   private textDefinition(name: string, key: TextSettingKey, secret: boolean): SettingDefinition {
