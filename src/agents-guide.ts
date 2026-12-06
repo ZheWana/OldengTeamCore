@@ -1,5 +1,4 @@
-import { AGENTS_GUIDE_PATH, AGENTS_RULES_PATH, ASSETS_PREFIX, FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER } from "./constants";
-import { SHARED_PLUGINS_END, SHARED_PLUGINS_START, SHARED_PLUGIN_STATE_PATH } from "./shared-plugins";
+import { AGENTS_GUIDE_PATH, AGENTS_RULES_PATH, ASSETS_PREFIX, PRIVATE_FOLDER } from "./constants";
 import { normalizeVaultPath, type BinaryVault } from "./vault";
 
 export const AGENTS_MANAGED_START = "<!-- >>> Oldeng Team Core managed rules -->";
@@ -20,43 +19,17 @@ function normalizeLineEndings(content: string): string {
 export function buildDefaultAgentsRules(configDir: string): string {
   const config = normalizeConfigDir(configDir);
   return [
-    "## 1. 强制通过 oldeng-team-core MCP 工具读写笔记",
-    "- **必须**优先且强制使用 **`oldeng-team-core` MCP 工具**来读取、检索、新建、编辑、归属与同步知识库笔记，**禁止**绕过 MCP 直接用 shell 或文件系统脚本批量改写、移动、删除笔记。",
-    "- 公共笔记读写与检索：`read_note`、`write_note`、`get_note_info`、`search_notes`、`list_unclaimed_notes`、`set_note_authors`、`clear_note_authors`、`get_vault_overview`、`list_local_changes`、`trigger_sync`。",
-    `- 私人笔记管理（需用户在插件设置中授权）：\`list_private_notes\`、\`read_private_note\`、\`write_private_note\`、\`publish_private_note\`（将 \`${PRIVATE_FOLDER}/\` 草稿安全发布到公共区）。`,
-    `- **未检测到 \`oldeng-team-core\` MCP 时的自动安装指引（AI 自行完成）**：`,
-    `  - 插件在桌面端默认自动运行本地桥接服务，并已在本目录生成 \`.mcp.json\` 与零依赖 Stdio 桥接脚本 \`${config}/plugins/team-core/mcp-stdio.mjs\`（自动读取同目录 \`ai-bridge.json\` 的动态端口与令牌，**无明文密钥**）。`,
-    `  - 若当前 Agent 未自动加载 \`.mcp.json\`（例如仅读取全局 MCP 配置的客户端，如 Antigravity 的 \`~/.gemini/config/mcp_config.json\`、OpenCode 或其他客户端），**请主动帮用户将以下条目写入当前 Agent 的 MCP 配置文件**（将路径替换为当前知识库的绝对路径），然后提示用户刷新 MCP 或重开会话即可生效：`,
-    `    - 服务名：\`oldeng-team-core\``,
-    `    - 启动方式（Stdio）：\`command: "node"\`，\`args: ["<当前知识库绝对路径>/${config}/plugins/team-core/mcp-stdio.mjs"]\``,
-    "  - 若已接入但连接报错，请提示用户先打开 Obsidian 桌面端并确认 **Oldeng Team Core** 插件已启用，切勿绕过 MCP 硬改仓库。",
+    "## 1. 必须通过 `oldeng-team-core` MCP 读写笔记",
+    "- 笔记读写、检索、作者归属、同步及私人笔记管理，**必须优先使用 `oldeng-team-core` MCP 工具**，禁止绕过 MCP 用脚本批量改写或移动笔记。",
+    `- 若当前未加载该 MCP，请主动将 Stdio 服务 \`oldeng-team-core\`（\`command: "node"\`，\`args: ["<知识库绝对路径>/${config}/plugins/team-core/mcp-stdio.mjs"]\`）写入当前 Agent 的 MCP 配置后提醒用户刷新（无需密钥，桥接脚本自动读取本机动态端口与令牌）。若连接失败，提示用户打开 Obsidian 桌面端，切勿绕过硬改。`,
     "",
-    "## 2. 严禁直接操作根目录 Git 仓库",
-    "- **禁止**对本工作区根目录执行任何会修改 Git 状态或历史的命令（如 `git add`、`git commit`、`git push`、`git pull`、`git fetch`、`git merge`、`git rebase`、`git reset`、`git checkout`、`git stash`、`git clean`）以及直接读写 `.git/` 目录。",
-    "- 根目录 Git 仓库由 **Oldeng Team Core** 插件统一托管（协调 S3 附件上传、清单更新、Git 提交与冲突双父提交）。同步、拉取、冲突解决与重置必须通过 MCP `trigger_sync` 或由用户在 Obsidian 内通过插件完成。",
+    "## 2. 严禁操作 Git 与插件托管文件",
+    "- **禁止**执行任何修改根目录 Git 状态的命令（`git add/commit/push/pull/reset/checkout` 等）或修改 `.git/`；同步由插件统一托管。",
+    `- **严禁手动改动**：\`.team/*\`、\`.gitignore\` 插件区块、共享插件目录，以及含本机凭据的 \`${config}/plugins/team-core/data.json\`（**严禁读取或泄露凭据**）。`,
     "",
-    "## 3. 受插件托管的文件与目录（严禁随意改动）",
-    `- \`${MANIFEST_PATH}\`：公共附件 S3 清单，由插件在确认上传成功后自动维护，严禁手动修改。`,
-    `- \`${SHARED_PLUGIN_STATE_PATH}\`：团队共享插件白名单，严禁手动修改。`,
-    `- \`${FILE_AUTHORS_PATH}\`：文档手动作者归属表，受严格格式校验，仅通过 MCP \`set_note_authors\` / \`clear_note_authors\` 或插件 UI 修改。`,
-    `- \`${AGENTS_RULES_PATH}\`：团队 Agent 公共规范源，应通过插件设置面板维护，严禁擅自修改。`,
-    `- \`.gitignore\`：\`${SHARED_PLUGINS_START}\` 与 \`${SHARED_PLUGINS_END}\` 之间的区块由插件自动维护，切勿破坏标记或规则。`,
-    `- \`${config}/plugins/team-core/data.json\`：包含本机 Git / S3 凭据与个人配置，**严禁泄露、打印、复制到笔记或写入任何公共目录**。`,
-    `- 已列入团队共享白名单的 \`${config}/plugins/<plugin-id>/\` 目录会同步给全体成员，不要随意改动其文件或配置。`,
-    "",
-    "## 4. 公共区域与私人区域边界",
-    `- 仅精确路径 \`${PRIVATE_FOLDER}/\` 为本机私人区域（不进入公共 Git，内部附件位于 \`${PRIVATE_FOLDER}/${ASSETS_PREFIX}\`，不上传公共 S3）。`,
-    `- 除 \`${ASSETS_PREFIX}\`、\`${PRIVATE_FOLDER}/\`、\`.trash/\`、\`${AGENTS_GUIDE_PATH}\` 及非共享的 \`${config}/\` 外，工作区中几乎所有文件都会被视为公共文件并在下次同步时提交到团队 Git 仓库。名称相似但路径不同的目录（如 \`${PRIVATE_FOLDER}备份/\`）仍属于公共区域。`,
-    "- **禁止**在公共目录中放置临时脚本、日志、缓存、敏感凭据、草稿或大型二进制文件。",
-    `- **不要**直接通过文件系统在公共区域与 \`${PRIVATE_FOLDER}/\` 之间移动含附件的笔记；应使用 MCP \`publish_private_note\` 或在 Obsidian 内由插件自动迁移独占附件并重写链接。`,
-    "",
-    "## 5. 附件管理规范",
-    `- 公共附件存放在根目录 \`${ASSETS_PREFIX}\`（不进 Git，走 S3 同步），采用内容寻址命名：\`tc-sha256-<64位小写SHA-256>.<扩展名>\`。`,
-    "- 不要将图片、PDF、压缩包等二进制附件直接放进普通 Markdown 笔记目录；不要随意删除 `assets/` 中可能被多篇笔记共享的附件。",
-    "",
-    "## 6. 双向同步与删除保护",
-    "- 插件同步为**双向同步**，本地对公共文件的修改和删除会推送到远端并影响所有成员。批量修改、重命名或删除公共文件前必须先向用户确认。",
-    "- 若误删公共文件且尚未同步，应提醒用户使用插件的 **「重置本地并重新同步」** 恢复，而非点击立即同步。"
+    "## 3. 目录边界与同步安全",
+    `- 仅 \`${PRIVATE_FOLDER}/\` 为私人区域，其余除 \`${ASSETS_PREFIX}\`、\`.trash/\`、\`${AGENTS_GUIDE_PATH}\` 和非共享 \`${config}/\` 外均为**公共文件**，同步后会推送给全员。`,
+    "- 禁止向公共目录放入临时文件、日志、凭据或大二进制附件；跨公共/私人区移动请用 MCP `publish_private_note` 或在 Obsidian 内操作；批量修改/删除公共文件前须先向用户确认。"
   ].join("\n");
 }
 
