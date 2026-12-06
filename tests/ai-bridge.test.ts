@@ -361,4 +361,55 @@ describe("AI workspace config & local MCP bridge", () => {
     expect((trashRes?.result as { isError?: boolean }).isError).toBeUndefined();
     expect(files.has("硬件/DDR4.md")).toBe(false);
   });
+
+  it("blocks unintended large truncation unless allow_large_shrink is explicitly set and trips burst breaker", async () => {
+    const { ctx, files } = createMockAiContext({ aiBridgeAllowWrite: true, aiBridgeAllowPrivateNotes: false });
+    const longBody = `# 长文档\n${"这是一个包含大量技术细节的段落。".repeat(45)}\n`;
+    await handleAiMcpRequest(ctx, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "write_note", arguments: { path: "技术笔记/长文.md", content: longBody, mode: "create_only" } }
+    });
+
+    const truncatedRes = await handleAiMcpRequest(ctx, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "write_note", arguments: { path: "技术笔记/长文.md", content: "# 长文档\n// 其余省略\n", mode: "overwrite" } }
+    });
+    expect((truncatedRes?.result as { isError?: boolean }).isError).toBe(true);
+    expect((truncatedRes?.result as { content: Array<{ text: string }> }).content[0].text).toContain("防截断护栏");
+    expect(files.get("技术笔记/长文.md")?.content).toBe(longBody);
+
+    const allowedShrink = await handleAiMcpRequest(ctx, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "write_note",
+        arguments: { path: "技术笔记/长文.md", content: "# 精简版\n", mode: "overwrite", allow_large_shrink: true }
+      }
+    });
+    expect((allowedShrink?.result as { isError?: boolean }).isError).toBeUndefined();
+
+    // Already performed 3 mutations on this context; 12 more reach the 15-call 60s limit, 16th trips breaker
+    for (let i = 0; i < 12; i++) {
+      const res = await handleAiMcpRequest(ctx, {
+        jsonrpc: "2.0",
+        id: 10 + i,
+        method: "tools/call",
+        params: { name: "write_note", arguments: { path: `技术笔记/batch-${i}.md`, content: `# ${i}\n` } }
+      });
+      expect((res?.result as { isError?: boolean }).isError).toBeUndefined();
+    }
+    const tripped = await handleAiMcpRequest(ctx, {
+      jsonrpc: "2.0",
+      id: 99,
+      method: "tools/call",
+      params: { name: "write_note", arguments: { path: "技术笔记/batch-overflow.md", content: "# overflow\n" } }
+    });
+    expect((tripped?.result as { isError?: boolean }).isError).toBe(true);
+    expect((tripped?.result as { content: Array<{ text: string }> }).content[0].text).toContain("防暴走熔断");
+  });
 });

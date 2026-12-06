@@ -2,6 +2,7 @@ import { FileSystemAdapter, Platform, TFile, TFolder, type App, type Editor } fr
 import { AGENTS_RULES_PATH, MANIFEST_PATH, DEFAULT_BRANCH, PRIVATE_FOLDER } from "./constants";
 import { ensureAgentsGuide, readTeamAgentsRules, writeTeamAgentsRules } from "./agents-guide";
 import { createDesktopHookChmod, ensureGitCliGuardHooks } from "./git-guard";
+import { formatSyncGuardError, validatePublicChangesBeforeCommit } from "./sync-guard";
 import { sha256Hex } from "./crypto";
 import { GitRepository, type ConflictEditorSession, type ConflictResolution, type PublicWorktreeChange } from "./git";
 import { PluginLogger } from "./logger";
@@ -1703,7 +1704,17 @@ export class SyncCoordinator {
         this.settings().pendingPublicMoves = [];
         await this.callbacks.onPendingPublicMoves?.([]);
       }
-      if (await git.hasStagedPublicChanges()) {
+      const stagedForCommit = await git.listPublicStagedChanges();
+      if (stagedForCommit.length) {
+        const guardViolations = await validatePublicChangesBeforeCommit(
+          vault,
+          stagedForCommit.filter((item) => item.status !== "deleted").map((item) => item.path),
+          this.settings(),
+          this.app.vault.configDir
+        );
+        if (guardViolations.length) {
+          throw new Error(formatSyncGuardError(guardViolations));
+        }
         this.startProgress("提交本地更改", 1);
         await git.commitStaged((changes) => `Update vault: ${changes.length} files`);
         this.hasPublicStagedChanges = false;

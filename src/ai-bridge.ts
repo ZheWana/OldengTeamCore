@@ -10,6 +10,43 @@ import { aiBridgeStatePath, ensureAiBridgeShim, ensureProjectMcpConfig } from ".
 const SUPPORTED_PROTOCOLS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
 const SERVER_INFO = { name: "oldeng-team-core", version: "1.0.0" };
 const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024;
+export const MCP_SHRINK_GUARD_MIN_CHARS = 500;
+export const MCP_SHRINK_GUARD_MIN_RATIO = 0.3;
+export const MCP_MUTATION_BURST_LIMIT = 15;
+export const MCP_MUTATION_BURST_WINDOW_MS = 60_000;
+
+const mutationTimestampsByContext = new WeakMap<AiBridgeContext, number[]>();
+
+function assertWithinMutationBurstBudget(ctx: AiBridgeContext): void {
+  const now = Date.now();
+  const prev = mutationTimestampsByContext.get(ctx) ?? [];
+  const recent = prev.filter((ts) => now - ts < MCP_MUTATION_BURST_WINDOW_MS);
+  if (recent.length >= MCP_MUTATION_BURST_LIMIT) {
+    mutationTimestampsByContext.set(ctx, recent);
+    throw new Error(
+      `触发 AI 写入防暴走熔断：60 秒内写/删/改操作已达上限（${MCP_MUTATION_BURST_LIMIT} 次）。请暂停并向用户确认后再继续。`
+    );
+  }
+  recent.push(now);
+  mutationTimestampsByContext.set(ctx, recent);
+}
+
+async function assertNoUnintendedTruncation(
+  app: App,
+  file: TFile,
+  nextContent: string,
+  allowLargeShrink: boolean
+): Promise<void> {
+  if (allowLargeShrink) return;
+  const previous = await app.vault.read(file);
+  if (previous.length < MCP_SHRINK_GUARD_MIN_CHARS) return;
+  if (nextContent.length < previous.length * MCP_SHRINK_GUARD_MIN_RATIO) {
+    const pct = Math.round((1 - nextContent.length / previous.length) * 100);
+    throw new Error(
+      `防截断护栏已拦截覆写（${file.path}）：原文档 ${previous.length} 字符，新内容仅 ${nextContent.length} 字符（骤减 ${pct}%）。请确认未省略原文；如确需大幅删减，请显式传入 allow_large_shrink: true。`
+    );
+  }
+}
 
 export interface AiBridgeContext {
   app: App;
@@ -95,7 +132,8 @@ export const AI_BRIDGE_TOOLS: readonly McpToolDefinition[] = [
         path: { type: "string", description: "Target public Markdown path (outside private/assets/config folders)." },
         content: { type: "string", description: "Markdown content to write or append." },
         mode: { type: "string", enum: ["overwrite", "append", "create_only"], description: "Write mode (default: 'overwrite')." },
-        authors: { type: "array", items: { type: "string" }, description: "Optional explicit authors to assign." }
+        authors: { type: "array", items: { type: "string" }, description: "Optional explicit authors to assign." },
+        allow_large_shrink: { type: "boolean", description: "Required when intentionally shrinking an existing note (>=500 chars) by more than 70%." }
       },
       required: ["path", "content"],
       additionalProperties: false
@@ -237,7 +275,8 @@ export const AI_BRIDGE_TOOLS: readonly McpToolDefinition[] = [
       properties: {
         path: { type: "string", description: `Target Markdown path inside '${PRIVATE_FOLDER}/' (prefix optional).` },
         content: { type: "string", description: "Markdown content to write or append." },
-        mode: { type: "string", enum: ["overwrite", "append", "create_only"], description: "Write mode (default: 'overwrite')." }
+        mode: { type: "string", enum: ["overwrite", "append", "create_only"], description: "Write mode (default: 'overwrite')." },
+        allow_large_shrink: { type: "boolean", description: "Required when intentionally shrinking an existing note (>=500 chars) by more than 70%." }
       },
       required: ["path", "content"],
       additionalProperties: false
@@ -472,6 +511,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
 
     case "write_note": {
       requireWritePermission(settings);
+      assertWithinMutationBurstBudget(ctx);
       const rawPath = typeof args.path === "string" ? args.path : "";
       const content = typeof args.content === "string" ? args.content : undefined;
       if (content === undefined) throw new Error("缺少必需参数：content");
@@ -488,6 +528,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
           await ctx.app.vault.append(existing, content);
           action = "appended";
         } else {
+          await assertNoUnintendedTruncation(ctx.app, existing, content, args.allow_large_shrink === true);
           await ctx.app.vault.modify(existing, content);
           action = "updated";
         }
@@ -628,6 +669,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
 
     case "move_note": {
       requireWritePermission(settings);
+      assertWithinMutationBurstBudget(ctx);
       const rawSource = typeof args.source_path === "string" ? args.source_path.trim() : "";
       const rawTarget = typeof args.target_path === "string" ? args.target_path.trim() : "";
       if (!rawSource || !rawTarget) throw new Error("source_path 和 target_path 均为必填参数");
@@ -660,6 +702,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
 
     case "trash_note": {
       requireWritePermission(settings);
+      assertWithinMutationBurstBudget(ctx);
       const rawPath = typeof args.path === "string" ? args.path.trim() : "";
       if (!rawPath) throw new Error("缺少必需参数：path");
       assertNoTraversal(rawPath);
@@ -704,6 +747,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
 
     case "set_note_authors": {
       requireWritePermission(settings);
+      assertWithinMutationBurstBudget(ctx);
       const rawPaths = Array.isArray(args.paths) ? args.paths.filter((p): p is string => typeof p === "string") : [];
       const rawAuthors = Array.isArray(args.authors) ? args.authors.filter((a): a is string => typeof a === "string" && a.trim().length > 0) : [];
       if (!rawPaths.length || !rawAuthors.length) throw new Error("paths 和 authors 均为必填非空数组");
@@ -718,6 +762,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
 
     case "clear_note_authors": {
       requireWritePermission(settings);
+      assertWithinMutationBurstBudget(ctx);
       const rawPaths = Array.isArray(args.paths) ? args.paths.filter((p): p is string => typeof p === "string") : [];
       if (!rawPaths.length) throw new Error("paths 必须为非空数组");
       const normalizedPaths = rawPaths.map((p) => resolvePublicMarkdownPath(p, ctx.app.vault.configDir));
@@ -803,6 +848,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
     case "write_private_note": {
       requireWritePermission(settings);
       requirePrivatePermission(settings);
+      assertWithinMutationBurstBudget(ctx);
       const rawPath = typeof args.path === "string" ? args.path : "";
       const content = typeof args.content === "string" ? args.content : undefined;
       if (content === undefined) throw new Error("缺少必需参数：content");
@@ -817,6 +863,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
         if (mode === "append") {
           await ctx.app.vault.append(existing, content);
         } else {
+          await assertNoUnintendedTruncation(ctx.app, existing, content, args.allow_large_shrink === true);
           await ctx.app.vault.modify(existing, content);
         }
         return { path: targetPath, action: mode === "append" ? "appended" : "updated" };
@@ -830,6 +877,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
     case "publish_private_note": {
       requireWritePermission(settings);
       requirePrivatePermission(settings);
+      assertWithinMutationBurstBudget(ctx);
       const sourcePath = resolvePrivateMarkdownPath(typeof args.source_path === "string" ? args.source_path : "");
       const targetPath = resolvePublicMarkdownPath(typeof args.target_path === "string" ? args.target_path : "", ctx.app.vault.configDir);
       const sourceFile = ctx.app.vault.getAbstractFileByPath(sourcePath);
