@@ -2343,36 +2343,41 @@ export class SyncCoordinator {
     return candidates;
   }
 
+  async savePastedImages(images: readonly File[], sourceFile: TFile): Promise<string[]> {
+    const vault = this.createVault();
+    const paths: string[] = [];
+    for (const image of images) {
+      const data = await image.arrayBuffer();
+      const hash = await sha256Hex(data);
+      const extension = pastedImageExtension(image.name, image.type);
+      const targetPath = pastedImageTargetPath(hash, extension, sourceFile.path);
+      const destination = this.app.vault.getAbstractFileByPath(targetPath);
+      this.internalAssetWrites.add(targetPath);
+      try {
+        if (destination instanceof TFile) {
+          const destinationHash = await sha256Hex(await vault.read(targetPath));
+          if (destinationHash !== hash) throw new Error(`哈希附件路径已被不同内容占用：${targetPath}`);
+        } else if (destination) {
+          throw new Error(`哈希附件路径无法使用：${targetPath}`);
+        } else {
+          const parent = targetPath.split("/").slice(0, -1).join("/");
+          await vault.mkdir(parent);
+          await this.app.vault.createBinary(targetPath, data);
+        }
+      } finally {
+        this.internalAssetWrites.delete(targetPath);
+      }
+      paths.push(targetPath);
+      if (isAssetPath(targetPath)) this.pendingAssets.add(targetPath);
+    }
+    if (paths.some((p) => p.startsWith("assets/"))) this.scheduleSync();
+    return paths;
+  }
+
   private async insertPastedImages(images: readonly File[], editor: Editor, sourceFile: TFile): Promise<void> {
     try {
-      const vault = this.createVault();
-      const links: string[] = [];
-      for (const image of images) {
-        const data = await image.arrayBuffer();
-        const hash = await sha256Hex(data);
-        const extension = pastedImageExtension(image.name, image.type);
-        const targetPath = pastedImageTargetPath(hash, extension, sourceFile.path);
-        const destination = this.app.vault.getAbstractFileByPath(targetPath);
-        this.internalAssetWrites.add(targetPath);
-        try {
-          if (destination instanceof TFile) {
-            const destinationHash = await sha256Hex(await vault.read(targetPath));
-            if (destinationHash !== hash) throw new Error(`哈希附件路径已被不同内容占用：${targetPath}`);
-          } else if (destination) {
-            throw new Error(`哈希附件路径无法使用：${targetPath}`);
-          } else {
-            const parent = targetPath.split("/").slice(0, -1).join("/");
-            await vault.mkdir(parent);
-            await this.app.vault.createBinary(targetPath, data);
-          }
-        } finally {
-          this.internalAssetWrites.delete(targetPath);
-        }
-        links.push(`![[${targetPath}]]`);
-        if (isAssetPath(targetPath)) this.pendingAssets.add(targetPath);
-      }
-      editor.replaceSelection(links.join("\n"));
-      if (links.some((link) => link.startsWith("![[assets/"))) this.scheduleSync();
+      const paths = await this.savePastedImages(images, sourceFile);
+      editor.replaceSelection(paths.map((p) => `![[${p}]]`).join("\n"));
     } catch (error) {
       this.callbacks.onNotice(`图片整理失败：${error instanceof Error ? error.message : String(error)}`);
       this.logger.warn("Pasted image organization failed", { source: sourceFile.path, error: String(error) });

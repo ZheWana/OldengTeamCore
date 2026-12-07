@@ -5,7 +5,7 @@ import { DiagnosticsModal } from "./diagnostics-ui";
 import { parseLogEntries, PluginLogger, type LogEntry } from "./logger";
 import { SyncCoordinator, type RemoteDeletionDecision, type RemoteDeletionGroups } from "./sync";
 import type { PublicWorktreeChange } from "./git";
-import { COMMIT_HISTORY_VIEW_TYPE, DASHBOARD_VIEW_TYPE, KANBAN_VIEW_TYPE, LOCAL_CHANGES_VIEW_TYPE, MINDMAP_VIEW_TYPE, TeamCoreCommitHistoryView, TeamCoreDashboardView, TeamCoreKanbanView, TeamCoreLocalChangesView, TeamCoreMindmapView, TeamCoreSettingTab, TeamCoreToolsModal, type TeamCoreToolItem } from "./ui";
+import { COMMIT_HISTORY_VIEW_TYPE, DASHBOARD_VIEW_TYPE, KANBAN_VIEW_TYPE, LOCAL_CHANGES_VIEW_TYPE, MINDMAP_VIEW_TYPE, OUTLINE_MINDMAP_VIEW_TYPE, OutlineMindmapView, TeamCoreCommitHistoryView, TeamCoreDashboardView, TeamCoreKanbanView, TeamCoreLocalChangesView, TeamCoreMindmapView, TeamCoreSettingTab, TeamCoreToolsModal, type TeamCoreToolItem } from "./ui";
 import { ConflictEditorModal } from "./conflict-ui";
 import { requestConfirmation, requestDeletionConfirmation, type DeletionRestoreItem } from "./confirm";
 import { createVaultAdapter, isHiddenAssetsFolderPath, isPrivatePath } from "./vault";
@@ -145,6 +145,10 @@ export default class TeamCorePlugin extends Plugin {
       onOpenAsMarkdown: async (targetLeaf) => this.openKanbanLeafAsMarkdown(targetLeaf),
       onPullInbox: async () => this.pullQqInbox(true)
     }));
+    this.registerView(OUTLINE_MINDMAP_VIEW_TYPE, (leaf) => new OutlineMindmapView(leaf, {
+      savePastedImages: (images, sourceFile) => this.coordinator.savePastedImages(images, sourceFile),
+      onSwitchToMarkdown: (targetLeaf, file) => this.openOutlineLeafAsMarkdown(targetLeaf, file)
+    }));
     const createSuggest = new WikiLinkCreateSuggest(this.app);
     this.registerEditorSuggest(createSuggest);
     // Prioritize ahead of Obsidian's built-in [[ suggestor ONLY when no existing note matches
@@ -174,6 +178,7 @@ export default class TeamCorePlugin extends Plugin {
     this.addCommand({ id: "clone-remote", name: "从远端知识库导入", callback: () => void this.confirmClone() });
     this.addCommand({ id: "pull-qq-inbox", name: "拉取灵感收件箱", callback: () => void this.pullQqInbox(true) });
     this.addCommand({ id: "open-kanban", name: "打开看板", callback: () => void this.openKanban() });
+    this.addCommand({ id: "toggle-outline-mindmap", name: "切换大纲导图撰文视图", callback: () => void this.toggleOutlineMindmapView() });
     this.addCommand({ id: "open-mindmap", name: "打开知识库导图", callback: () => void this.openMindmap() });
     this.addCommand({ id: "open-dashboard", name: "打开团队看板", callback: () => void this.openDashboard() });
     this.addCommand({ id: "open-local-changes", name: "打开本地修改", callback: () => void this.openLocalChanges() });
@@ -208,6 +213,10 @@ export default class TeamCorePlugin extends Plugin {
         .setTitle(isBoard ? "用看板视图打开" : "转为看板视图打开")
         .setIcon("kanban")
         .onClick(() => void this.openFileInKanban(file)));
+      menu.addItem((item) => item
+        .setTitle("以大纲导图撰文打开")
+        .setIcon("network")
+        .onClick(() => void this.openFileInOutlineMindmap(file)));
     }));
     this.registerEvent(this.app.vault.on("modify", (file) => {
       if (!(file instanceof TFile)) return;
@@ -615,7 +624,13 @@ export default class TeamCorePlugin extends Plugin {
     try {
       const result = await pullRemoteInboxToPrivateNote(this.app, this.teamCoreSettings);
       if (result.pulled > 0) {
-        new Notice(`已拉取 ${result.pulled} 条灵感到 ${result.notePath}`);
+        if (result.feedbackPulled > 0 && result.feedbackPulled === result.pulled) {
+          new Notice(`已拉取 ${result.feedbackPulled} 条用户反馈到 ${result.notePath}`);
+        } else if (result.feedbackPulled > 0) {
+          new Notice(`已拉取 ${result.pulled} 条消息（含 ${result.feedbackPulled} 条用户反馈）到 ${result.notePath}`);
+        } else {
+          new Notice(`已拉取 ${result.pulled} 条灵感到 ${result.notePath}`);
+        }
       } else if (interactive) {
         new Notice("当前没有新的灵感");
       }
@@ -828,8 +843,29 @@ export default class TeamCorePlugin extends Plugin {
       if (!(leaf.view instanceof MarkdownView)) continue;
       const actionsEl = leaf.view.containerEl.querySelector<HTMLElement>(".view-actions");
       if (!actionsEl) continue;
-      const existing = actionsEl.querySelector<HTMLElement>(".team-core-switch-kanban-action");
       const file = leaf.view.file;
+
+      const existingOutline = actionsEl.querySelector<HTMLElement>(".team-core-switch-outline-mindmap-action");
+      if (!file) {
+        existingOutline?.remove();
+      } else if (!existingOutline) {
+        const outlineBtn = createEl("button", {
+          type: "button",
+          cls: "clickable-icon view-action team-core-switch-outline-mindmap-action",
+          attr: { "aria-label": "切换为大纲导图撰文" }
+        });
+        setIcon(outlineBtn, "network");
+        setTooltip(outlineBtn, "切换为大纲导图撰文", { placement: "bottom" });
+        outlineBtn.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          const currentFile = leaf.view instanceof MarkdownView ? leaf.view.file : null;
+          if (currentFile) void this.openFileInOutlineMindmap(currentFile, leaf);
+        });
+        actionsEl.prepend(outlineBtn);
+      }
+
+      const existing = actionsEl.querySelector<HTMLElement>(".team-core-switch-kanban-action");
       if (!file || !this.isKanbanFileByCache(file)) {
         existing?.remove();
         continue;
@@ -850,6 +886,41 @@ export default class TeamCorePlugin extends Plugin {
       });
       actionsEl.prepend(btn);
     }
+  }
+
+  private async openFileInOutlineMindmap(file: TFile, targetLeaf?: WorkspaceLeaf): Promise<void> {
+    if (this.teamCoreSettings.lazyAttachments) {
+      void this.coordinator.ensureAttachmentsForFile(file);
+    }
+    const existingLeaf = targetLeaf ?? this.app.workspace.getLeavesOfType(OUTLINE_MINDMAP_VIEW_TYPE)
+      .find((leaf) => leaf.view instanceof OutlineMindmapView && leaf.view.file?.path === file.path);
+    const leaf = existingLeaf ?? this.app.workspace.getLeaf(false);
+    await leaf.setViewState({ type: OUTLINE_MINDMAP_VIEW_TYPE, active: true, state: { file: file.path } });
+    await this.app.workspace.revealLeaf(leaf);
+  }
+
+  private async openOutlineLeafAsMarkdown(leaf: WorkspaceLeaf, file: TFile): Promise<void> {
+    await leaf.setViewState({ type: "markdown", active: true, state: { file: file.path } });
+    this.refreshKanbanHeaderButtons();
+  }
+
+  private async toggleOutlineMindmapView(): Promise<void> {
+    const activeOutline = this.app.workspace.getActiveViewOfType(OutlineMindmapView);
+    if (activeOutline?.file) {
+      await this.openOutlineLeafAsMarkdown(activeOutline.leaf, activeOutline.file);
+      return;
+    }
+    const activeMd = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (activeMd?.file) {
+      await this.openFileInOutlineMindmap(activeMd.file, activeMd.leaf);
+      return;
+    }
+    const activeFile = this.app.workspace.getActiveFile();
+    if (activeFile && activeFile.extension === "md") {
+      await this.openFileInOutlineMindmap(activeFile);
+      return;
+    }
+    new Notice("请先打开一篇 Markdown 笔记");
   }
 
   private async setKanbanPreferredMode(path: string, mode: "kanban" | "markdown"): Promise<void> {

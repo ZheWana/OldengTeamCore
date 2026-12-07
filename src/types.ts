@@ -93,6 +93,8 @@ export interface TeamCoreSettings {
   inboxTargetNotePath: string;
   /** Local-only target heading or Kanban column name inside inboxTargetNotePath (empty = append to end). */
   inboxTargetSection: string;
+  /** Local-only target heading or Kanban column name for `/反馈` items (empty = follow inboxTargetSection). */
+  inboxFeedbackSection: string;
   /** Local-only remembered view mode ("kanban" | "markdown") per Kanban-formatted file path. */
   kanbanPreferredModes: Record<string, "kanban" | "markdown">;
 }
@@ -139,6 +141,7 @@ export const DEFAULT_SETTINGS: TeamCoreSettings = {
   remoteConfigUrl: "",
   inboxTargetNotePath: "私人笔记/灵感收件箱.md",
   inboxTargetSection: "",
+  inboxFeedbackSection: "",
   kanbanPreferredModes: {}
 };
 

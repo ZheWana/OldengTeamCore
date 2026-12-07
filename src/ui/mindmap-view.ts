@@ -1,4 +1,4 @@
-import { ItemView, Menu, TFile, WorkspaceLeaf, setIcon, setTooltip } from "obsidian";
+import { ItemView, Menu, Scope, TFile, WorkspaceLeaf, setIcon, setTooltip } from "obsidian";
 import { AGENTS_GUIDE_PATH, PRIVATE_FOLDER } from "../constants";
 import { isAssetPath, isPrivatePath } from "../vault";
 import { MINDMAP_VIEW_TYPE } from "./shared";
@@ -87,6 +87,7 @@ export class TeamCoreMindmapView extends ItemView {
 
   private lastBounds = { minX: 0, minY: 0, maxX: 800, maxY: 600 };
   private layoutNodes: LayoutNode[] = [];
+  private selectedNodePath: string | null = null;
   private refreshTimer: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
 
@@ -99,10 +100,100 @@ export class TeamCoreMindmapView extends ItemView {
   getIcon(): string { return "git-fork"; }
 
   onOpen(): Promise<void> {
+    this.setupScope();
     this.buildShell();
     this.registerVaultListeners();
     this.rebuildTree(true);
     return Promise.resolve();
+  }
+
+  private setupScope(): void {
+    this.scope = new Scope(this.app.scope);
+    const isInputFocused = () => {
+      const el = document.activeElement;
+      return Boolean(el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA"));
+    };
+    this.scope.register([], "ArrowUp", (evt) => {
+      if (isInputFocused()) return;
+      evt.preventDefault();
+      this.moveSelection("up");
+      return false;
+    });
+    this.scope.register([], "ArrowDown", (evt) => {
+      if (isInputFocused()) return;
+      evt.preventDefault();
+      this.moveSelection("down");
+      return false;
+    });
+    this.scope.register([], "ArrowLeft", (evt) => {
+      if (isInputFocused()) return;
+      evt.preventDefault();
+      this.moveSelection("left");
+      return false;
+    });
+    this.scope.register([], "ArrowRight", (evt) => {
+      if (isInputFocused()) return;
+      evt.preventDefault();
+      this.moveSelection("right");
+      return false;
+    });
+    this.scope.register([], "Enter", (evt) => {
+      if (isInputFocused()) return;
+      evt.preventDefault();
+      this.activateSelected(false);
+      return false;
+    });
+    this.scope.register([], " ", (evt) => {
+      if (isInputFocused()) return;
+      evt.preventDefault();
+      this.activateSelected(true);
+      return false;
+    });
+    this.scope.register([], "0", (evt) => {
+      if (isInputFocused()) return;
+      evt.preventDefault();
+      this.fitToView();
+      return false;
+    });
+  }
+
+  private moveSelection(dir: "up" | "down" | "left" | "right"): void {
+    if (!this.layoutNodes.length) return;
+    let current = this.layoutNodes.find((n) => n.node.id === this.selectedNodePath) ?? this.layoutNodes[0];
+    if (!this.selectedNodePath) {
+      this.selectedNodePath = current.node.id;
+      this.draw();
+      return;
+    }
+    if (dir === "left" && current.parent) {
+      current = current.parent;
+    } else if (dir === "right") {
+      if (!current.node.file && !this.isNodeOpen(current.node, current.depth)) {
+        this.openState.set(current.node.id, true);
+        this.draw();
+      }
+      const firstChild = this.layoutNodes.find((n) => n.parent?.node.id === current.node.id);
+      if (firstChild) current = firstChild;
+    } else if (dir === "up" || dir === "down") {
+      const siblings = this.layoutNodes.filter((n) => (n.parent?.node.id ?? null) === (current.parent?.node.id ?? null));
+      const idx = siblings.findIndex((n) => n.node.id === current.node.id);
+      const nextIdx = dir === "up" ? idx - 1 : idx + 1;
+      if (nextIdx >= 0 && nextIdx < siblings.length) current = siblings[nextIdx];
+    }
+    this.selectedNodePath = current.node.id;
+    this.draw();
+  }
+
+  private activateSelected(toggleOnly: boolean): void {
+    const current = this.layoutNodes.find((n) => n.node.id === this.selectedNodePath);
+    if (!current) return;
+    if (current.node.file) {
+      if (!toggleOnly) void this.app.workspace.getLeaf(false).openFile(current.node.file);
+      return;
+    }
+    if (current.depth === 0) return;
+    this.openState.set(current.node.id, !this.isNodeOpen(current.node, current.depth));
+    this.draw();
   }
 
   onClose(): Promise<void> {
@@ -179,12 +270,6 @@ export class TeamCoreMindmapView extends ItemView {
       this.applyTransform();
     });
     this.resizeObserver.observe(canvasWrap);
-
-    const hint = canvasWrap.createDiv({
-      cls: "team-core-mindmap-hint",
-      text: "滚轮缩放 · 拖动平移 · 点击目录展开 · 右键目录单独聚焦 · 点击笔记打开"
-    });
-    hint.setAttr("aria-hidden", "true");
   }
 
   private addToolbarButton(parent: HTMLElement, icon: string, tooltip: string, onClick: () => void): HTMLButtonElement {
@@ -522,6 +607,7 @@ export class TeamCoreMindmapView extends ItemView {
       if (item.depth === 0) g.classList.add("is-root");
       else if (item.node.file) g.classList.add("is-file");
       else g.classList.add("is-folder");
+      if (item.node.id === this.selectedNodePath) g.classList.add("is-selected");
       if (item.matched) g.classList.add("is-matched");
       else if (query && !item.onMatchPath) g.classList.add("is-dimmed");
 

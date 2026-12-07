@@ -92,7 +92,7 @@ describe("Minimal QQ inbox pull (no Kanban UI)", () => {
       { requestImpl: requestImpl as unknown as typeof import("obsidian").requestUrl }
     );
 
-    expect(res).toEqual({ pulled: 2, notePath: DEFAULT_INBOX_NOTE_PATH });
+    expect(res).toEqual({ pulled: 2, feedbackPulled: 0, notePath: DEFAULT_INBOX_NOTE_PATH });
     const content = files.get(DEFAULT_INBOX_NOTE_PATH) ?? "";
     expect(content).toContain("# 灵感收件箱");
     expect(content).toContain("记录一个时序想法");
@@ -204,5 +204,49 @@ describe("Minimal QQ inbox pull (no Kanban UI)", () => {
     ], "灵感");
     expect(updated.indexOf("已有内容")).toBeLessThan(updated.indexOf("测试标题插入"));
     expect(updated.indexOf("测试标题插入")).toBeLessThan(updated.indexOf("## 待办"));
+  });
+
+  it("formats feedback items distinctly and routes them to the configured feedback Kanban column", () => {
+    const kanban = [
+      "---",
+      "kanban-plugin: board",
+      "---",
+      "",
+      "## 灵感",
+      "",
+      "- [ ] 个人想法",
+      "",
+      "## AI可做",
+      "",
+      "- [ ] 已有任务",
+      "",
+      "%% kanban:settings",
+      "```",
+      "{\"kanban-plugin\":\"board\"}",
+      "```",
+      "%%"
+    ].join("\n");
+
+    const updated = insertInboxItemsIntoMarkdown(
+      kanban,
+      [
+        { id: "1", text: "普通灵感", source: "qq-bot" },
+        { id: "2", text: "大纲导图想支持导出 PNG", tags: ["导图"], source: "qq-feedback", kind: "feedback", sender: "alice" }
+      ],
+      "灵感",
+      "AI可做"
+    );
+
+    expect(updated.indexOf("普通灵感")).toBeGreaterThan(updated.indexOf("## 灵感"));
+    expect(updated.indexOf("普通灵感")).toBeLessThan(updated.indexOf("## AI可做"));
+    expect(updated).toContain("- [ ] 【反馈 · alice】大纲导图想支持导出 PNG #导图 · qq-feedback");
+    expect(updated.indexOf("【反馈 · alice】")).toBeGreaterThan(updated.indexOf("## AI可做"));
+    expect(updated.indexOf("【反馈 · alice】")).toBeLessThan(updated.indexOf("%% kanban:settings"));
+
+    const callout = formatInboxItemsMarkdown([
+      { id: "2", text: "希望增加快捷反馈", source: "qq-feedback", kind: "feedback", sender: "bob", createdAt: "2026-12-08T00:10:00Z" }
+    ]);
+    expect(callout).toContain("> [!tip] 反馈 · bob");
+    expect(callout).toContain("> 希望增加快捷反馈");
   });
 });

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.30 - 2026-12-08
+
+- **Outline Mindmap Writing View**: Add a lossless, bidirectional Markdown Outline Mindmap view for writing structured notes and illustrated tutorials, mounted via the top-right view action button, file menu, and Command Palette (`Ctrl+E` quick switch back to Markdown).
+  - **Single-Source Inline Native Editor**: Embed Obsidian's native CM6 Live Preview editor (`Line 1 = Title`, `Lines 2+ = Body`) with `Ctrl+V` cursor-position image paste (auto-deriving visual image child cards) and unified typography tokens across all embedded editors (`src/ui/native-editor.ts`).
+  - **XMind-Style Keyboard Flow & Direct IME Typing**: Full mouse-free navigation (`Enter` sibling, `Tab` child, `Shift+Enter` body, `Space` edit/lightbox, `/` visual-anchor-locked collapse, `Alt+Arrows` reorder/indent/outdent), hidden IME sink so typing any letter (including CJK IME first keystroke) enters edit mode immediately, context-aware frosted glass HUD ("move list"), and high-DPI standalone SVG export.
+- **QQ Bot Feature Feedback & Admin Kanban Routing**: Recognize `kind: "feedback"` / `qq-feedback` items from the `/反馈` bot command, format them with clear sender badges (`【反馈 · sender】` in Kanban, `> [!tip] 反馈` in normal notes), and add an optional `反馈插入位置（管理员）` (`inboxFeedbackSection`) setting to route member feedback into a dedicated Kanban column.
+- **Knowledge Base Mindmap & Kanban Polish**: Add keyboard navigation (`Arrows`, `Space`, `Enter`, `0`) to Knowledge Base Mindmap; protect open Kanban card editor modals against external sync overwrites (`activeCardModals` + `pendingExternalData`); fix Kanban checkbox centering under large `baseFontSize`.
+- **Settings, Team Dashboard & Author Attribution**: Split encrypted remote config into top-level pull-only quick setup and collapsible admin push (`高级设置 -> 团队公共管理`); upgrade `灵感目标笔记` to a fuzzy-searchable private-note suggest input; make the Team Dashboard contribution heatmap fluid to eliminate horizontal scrolling; exclude `assets/`, `AGENTS.md`, and `CLAUDE.md` from Team Dashboard recent updates and author counts; tighten `SharedPluginsModal` spacing and scrolling.
+
 ## 0.1.29 - 2026-12-07
 
 - **P0 Fix (`lazyAttachments` cache safety & startup reconciliation)**: Deleting or clearing local cached `assets/` files in on-demand attachment mode no longer records remote deletions, triggers false bulk-deletion confirmation dialogs, or modifies `.team/assets-manifest.json`; startup reconciliation now skips absent remote attachments when `lazyAttachments` is enabled.

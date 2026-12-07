@@ -1,6 +1,6 @@
-import { FILE_AUTHORS_PATH } from "./constants";
+import { AGENTS_GUIDE_PATH, FILE_AUTHORS_PATH } from "./constants";
 import type { TFile, Vault } from "obsidian";
-import { isPrivatePath, normalizeVaultPath, type BinaryVault } from "./vault";
+import { isAssetPath, isPrivatePath, normalizeVaultPath, type BinaryVault } from "./vault";
 import { AuthorDisplayService } from "./author-display";
 
 const FILE_AUTHORS_VERSION = 1 as const;
@@ -28,7 +28,12 @@ export function createEmptyFileAuthorRegistry(): FileAuthorRegistry {
 
 export function isAuthorableFilePath(rawPath: string): boolean {
   const path = normalizeVaultPath(rawPath);
-  return path.endsWith(".md") && !isPrivatePath(path) && !path.startsWith(".team/");
+  return path.endsWith(".md")
+    && !isPrivatePath(path)
+    && !isAssetPath(path)
+    && !path.startsWith(".team/")
+    && path !== AGENTS_GUIDE_PATH
+    && path !== "CLAUDE.md";
 }
 
 export function listAuthorableMarkdownFiles(vault: Vault): TFile[] {

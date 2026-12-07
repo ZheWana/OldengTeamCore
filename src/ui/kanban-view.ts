@@ -1,5 +1,6 @@
-import { Component, FuzzySuggestModal, MarkdownRenderer, Menu, Modal, Notice, Scope, TFile, TextFileView, WorkspaceLeaf, setIcon, setTooltip, type App, type Editor, type FuzzyMatch } from "obsidian";
+import { FuzzySuggestModal, MarkdownRenderer, Menu, Modal, Notice, Scope, TFile, TextFileView, WorkspaceLeaf, setIcon, setTooltip, type App, type FuzzyMatch } from "obsidian";
 import { PRIVATE_FOLDER } from "../constants";
+import { isNativeSuggestOpen, mountNativeMarkdownEditor, type MountedNativeEditor } from "./native-editor";
 import {
   archiveCompletedCards,
   createKanbanCard,
@@ -62,57 +63,6 @@ class NoteSuggestModal extends FuzzySuggestModal<TFile> {
   }
 }
 
-interface NativeMarkdownEditorInstance extends Component {
-  editor?: Editor;
-  set(value: string): void;
-  get(): string;
-  cm?: { focus(): void };
-}
-
-type NativeMarkdownEditorCtor = new (
-  app: App,
-  containerEl: HTMLElement,
-  owner: Record<string, unknown>
-) => NativeMarkdownEditorInstance;
-
-function resolveNativeMarkdownEditorCtor(app: App): NativeMarkdownEditorCtor | null {
-  try {
-    const registry = (app as unknown as {
-      embedRegistry?: {
-        embedByExtension?: {
-          md?: (ctx: { app: App; containerEl: HTMLElement; state: Record<string, unknown> }, file: TFile | null, subpath: string) => {
-            load(): void;
-            unload(): void;
-            editable?: boolean;
-            showEditor?(): void;
-            editMode?: object;
-          };
-        };
-      };
-    }).embedRegistry;
-    const factory = registry?.embedByExtension?.md;
-    if (typeof factory !== "function") return null;
-    const md = factory({ app, containerEl: createDiv(), state: {} }, null, "");
-    md.load();
-    md.editable = true;
-    md.showEditor?.();
-    const editMode = md.editMode;
-    const proto1 = editMode ? (Object.getPrototypeOf(editMode) as object | null) : null;
-    const proto2 = proto1 ? (Object.getPrototypeOf(proto1) as { constructor?: unknown } | null) : null;
-    const ctor = typeof proto2?.constructor === "function" ? (proto2.constructor as NativeMarkdownEditorCtor) : null;
-    md.unload();
-    return ctor;
-  } catch {
-    return null;
-  }
-}
-
-function isNativeSuggestOpen(): boolean {
-  const el = document.querySelector<HTMLElement>(".suggestion-container");
-  if (!el) return false;
-  return el.offsetParent !== null && el.getBoundingClientRect().height > 0;
-}
-
 function extractMarkdownWikiLinks(app: App, text: string, sourcePath: string): TFile[] {
   const re = /(!)?\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/g;
   const results: TFile[] = [];
@@ -160,9 +110,8 @@ class KanbanCardEditorModal extends Modal {
   private readonly initialText: string;
   private done: boolean;
   private selectedLaneIdx: number;
-  private nativeEditor: NativeMarkdownEditorInstance | null = null;
+  private nativeEditor: MountedNativeEditor | null = null;
   private fallbackTextarea: HTMLTextAreaElement | null = null;
-  private prevActiveEditor: unknown = null;
 
   constructor(
     app: App,
@@ -174,6 +123,7 @@ class KanbanCardEditorModal extends Modal {
       rawText: string;
       done: boolean;
       onSave: (nextText: string, nextDone: boolean, nextLaneIdx: number) => void;
+      onClose?: () => void;
     }
   ) {
     super(app);
@@ -184,7 +134,7 @@ class KanbanCardEditorModal extends Modal {
 
   private getCurrentValue(): string {
     if (this.nativeEditor) {
-      return (this.nativeEditor.editor?.getValue() ?? this.nativeEditor.get() ?? "").trim();
+      return this.nativeEditor.getValue().trim();
     }
     return (this.fallbackTextarea?.value ?? "").trim();
   }
@@ -242,32 +192,13 @@ class KanbanCardEditorModal extends Modal {
     };
 
     const editorHost = contentEl.createDiv({ cls: "team-core-kanban-native-editor markdown-source-view mod-cm6 is-live-preview" });
-    const NativeEditorCtor = resolveNativeMarkdownEditorCtor(this.app);
+    const mounted = mountNativeMarkdownEditor(this.app, editorHost, {
+      initialValue: this.initialText,
+      sourceFile: this.options.sourceFile
+    });
 
-    if (NativeEditorCtor) {
-      let instance: NativeMarkdownEditorInstance | null = null;
-      const controller: Record<string, unknown> = {
-        app: this.app,
-        showSearch: () => {},
-        toggleMode: () => {},
-        onMarkdownScroll: () => {},
-        getMode: () => "source",
-        scroll: 0,
-        editMode: null,
-        get editor() { return instance?.editor; },
-        get file() { return sourceFile; },
-        get path() { return sourceFile?.path ?? ""; }
-      };
-      const sourceFile = this.options.sourceFile;
-      instance = new NativeEditorCtor(this.app, editorHost, controller);
-      controller.editMode = instance;
-      instance.load();
-      instance.set(this.initialText);
-      this.nativeEditor = instance;
-
-      const workspaceWithActive = this.app.workspace as unknown as { activeEditor?: unknown };
-      this.prevActiveEditor = workspaceWithActive.activeEditor;
-      workspaceWithActive.activeEditor = controller;
+    if (mounted) {
+      this.nativeEditor = mounted;
 
       editorHost.addEventListener("keydown", (event) => {
         if (isNativeSuggestOpen()) return;
@@ -278,16 +209,14 @@ class KanbanCardEditorModal extends Modal {
         }
       }, true);
 
-      window.setTimeout(() => {
-        const ed = instance?.editor;
+      window.requestAnimationFrame(() => {
+        const ed = mounted.editor;
         if (ed) {
-          ed.focus();
           const lastLine = Math.max(0, ed.lineCount() - 1);
           ed.setCursor({ line: lastLine, ch: ed.getLine(lastLine).length });
-        } else {
-          instance?.cm?.focus();
         }
-      }, 20);
+        mounted.focus();
+      });
     } else {
       const textarea = editorHost.createEl("textarea", {
         cls: "team-core-kanban-modal-textarea",
@@ -327,13 +256,12 @@ class KanbanCardEditorModal extends Modal {
   }
 
   onClose(): void {
-    const workspaceWithActive = this.app.workspace as unknown as { activeEditor?: unknown };
     if (this.nativeEditor) {
-      workspaceWithActive.activeEditor = this.prevActiveEditor;
-      this.nativeEditor.unload();
+      this.nativeEditor.destroy();
       this.nativeEditor = null;
     }
     this.fallbackTextarea = null;
+    this.options.onClose?.();
   }
 }
 
@@ -457,6 +385,9 @@ export class TeamCoreKanbanView extends TextFileView {
     this.buildShell();
   }
 
+  private activeCardModals = 0;
+  private pendingExternalData: string | null = null;
+
   getViewData(): string {
     return serializeKanbanMarkdown(this.board);
   }
@@ -464,6 +395,10 @@ export class TeamCoreKanbanView extends TextFileView {
   setViewData(data: string, clear: boolean): void {
     if (clear) {
       this.activeTag = "";
+      this.pendingExternalData = null;
+    } else if (this.activeCardModals > 0) {
+      this.pendingExternalData = data;
+      return;
     }
     this.board = parseKanbanMarkdown(data);
     this.updateModeActionIcon();
@@ -715,6 +650,8 @@ export class TeamCoreKanbanView extends TextFileView {
   }
 
   private openCreateCardModal(laneIdx: number): void {
+    this.activeCardModals += 1;
+    let saved = false;
     new KanbanCardEditorModal(this.app, {
       mode: "create",
       sourceFile: this.file,
@@ -723,10 +660,23 @@ export class TeamCoreKanbanView extends TextFileView {
       rawText: "",
       done: false,
       onSave: (nextText, nextDone, targetLaneIdx) => {
+        saved = true;
+        if (this.pendingExternalData !== null) {
+          this.board = parseKanbanMarkdown(this.pendingExternalData);
+          this.pendingExternalData = null;
+        }
         const target = this.board.lanes[targetLaneIdx] ?? this.board.lanes[laneIdx];
         if (!target) return;
         target.cards.push(createKanbanCard(nextText, nextDone));
         this.commitBoardChange();
+      },
+      onClose: () => {
+        this.activeCardModals = Math.max(0, this.activeCardModals - 1);
+        if (!saved && this.activeCardModals === 0 && this.pendingExternalData !== null) {
+          const deferred = this.pendingExternalData;
+          this.pendingExternalData = null;
+          this.setViewData(deferred, false);
+        }
       }
     }).open();
   }
@@ -734,6 +684,9 @@ export class TeamCoreKanbanView extends TextFileView {
   private openEditCardModal(laneIdx: number, cardIdx: number): void {
     const card = this.board.lanes[laneIdx]?.cards[cardIdx];
     if (!card) return;
+    const originalRaw = card.rawText;
+    this.activeCardModals += 1;
+    let saved = false;
     new KanbanCardEditorModal(this.app, {
       mode: "edit",
       sourceFile: this.file,
@@ -742,14 +695,36 @@ export class TeamCoreKanbanView extends TextFileView {
       rawText: card.rawText,
       done: card.done,
       onSave: (nextText, nextDone, targetLaneIdx) => {
+        saved = true;
+        if (this.pendingExternalData !== null) {
+          this.board = parseKanbanMarkdown(this.pendingExternalData);
+          this.pendingExternalData = null;
+        }
         const updated = createKanbanCard(nextText, nextDone);
-        if (targetLaneIdx === laneIdx || !this.board.lanes[targetLaneIdx]) {
-          this.board.lanes[laneIdx].cards[cardIdx] = updated;
+        const lane = this.board.lanes[laneIdx];
+        const actualIdx = lane?.cards[cardIdx]?.rawText === originalRaw
+          ? cardIdx
+          : (lane?.cards.findIndex((c) => c.rawText === originalRaw) ?? -1);
+        if (lane && actualIdx >= 0) {
+          if (targetLaneIdx === laneIdx || !this.board.lanes[targetLaneIdx]) {
+            lane.cards[actualIdx] = updated;
+          } else {
+            lane.cards.splice(actualIdx, 1);
+            this.board.lanes[targetLaneIdx].cards.push(updated);
+          }
         } else {
-          this.board.lanes[laneIdx].cards.splice(cardIdx, 1);
-          this.board.lanes[targetLaneIdx].cards.push(updated);
+          const fallbackLane = this.board.lanes[targetLaneIdx] ?? this.board.lanes[0];
+          fallbackLane?.cards.push(updated);
         }
         this.commitBoardChange();
+      },
+      onClose: () => {
+        this.activeCardModals = Math.max(0, this.activeCardModals - 1);
+        if (!saved && this.activeCardModals === 0 && this.pendingExternalData !== null) {
+          const deferred = this.pendingExternalData;
+          this.pendingExternalData = null;
+          this.setViewData(deferred, false);
+        }
       }
     }).open();
   }

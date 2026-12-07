@@ -11,12 +11,19 @@ export interface RemoteInboxItem {
   text: string;
   tags?: string[];
   source?: string;
+  kind?: "inbox" | "feedback";
+  sender?: string;
   createdAt?: string;
 }
 
 export interface InboxPullResult {
   pulled: number;
+  feedbackPulled: number;
   notePath: string;
+}
+
+export function isFeedbackInboxItem(item: Pick<RemoteInboxItem, "kind" | "source">): boolean {
+  return item.kind === "feedback" || item.source === "qq-feedback" || item.source === "api-feedback";
 }
 
 export interface InboxNoteScanResult {
@@ -116,8 +123,12 @@ function normalizeTags(tags?: string[]): string[] {
 export function formatInboxItemsMarkdown(items: readonly RemoteInboxItem[]): string {
   return items.map((item) => {
     const time = formatTimestamp(item.createdAt);
+    const feedback = isFeedbackInboxItem(item);
+    const sender = item.sender?.trim();
     const source = item.source?.trim() ? ` · ${item.source.trim()}` : "";
-    const header = `> [!note] ${time || "灵感"}${source}`;
+    const header = feedback
+      ? `> [!tip] 反馈${sender ? ` · ${sender}` : ""}${time ? ` · ${time}` : ""}`
+      : `> [!note] ${time || "灵感"}${source}`;
     const bodyLines = item.text
       .replace(/\r\n?/g, "\n")
       .trim()
@@ -140,12 +151,15 @@ export function formatKanbanItemsMarkdown(items: readonly RemoteInboxItem[]): st
       .map((line) => line.trim())
       .filter((line) => line.length > 0);
     const content = lines.join("<br>");
+    const feedback = isFeedbackInboxItem(item);
+    const sender = item.sender?.trim();
+    const prefix = feedback ? (sender ? `【反馈 · ${sender}】` : "【反馈】") : "";
     const cleanTags = normalizeTags(item.tags);
     const metaParts: string[] = [];
     const time = formatShortTimestamp(item.createdAt);
     if (time) metaParts.push(time);
     if (item.source?.trim()) metaParts.push(item.source.trim());
-    const parts = [content];
+    const parts = [`${prefix}${content}`];
     if (cleanTags.length) parts.push(cleanTags.join(" "));
     if (metaParts.length) parts.push(`· ${metaParts.join(" · ")}`);
     return `- [ ] ${parts.join(" ")}`;
@@ -280,13 +294,24 @@ function insertIntoNormalNote(existing: string, items: readonly RemoteInboxItem[
 export function insertInboxItemsIntoMarkdown(
   existing: string,
   items: readonly RemoteInboxItem[],
-  targetSection = ""
+  targetSection = "",
+  feedbackSection = ""
 ): string {
   if (!items.length) return existing;
-  if (isKanbanMarkdown(existing)) {
-    return insertIntoKanban(existing, items, targetSection);
+  const resolvedFeedbackSection = feedbackSection.trim();
+  const resolvedTargetSection = targetSection.trim();
+  const apply = (content: string, batch: readonly RemoteInboxItem[], section: string) =>
+    isKanbanMarkdown(content) ? insertIntoKanban(content, batch, section) : insertIntoNormalNote(content, batch, section);
+
+  if (!resolvedFeedbackSection || resolvedFeedbackSection === resolvedTargetSection) {
+    return apply(existing, items, resolvedTargetSection);
   }
-  return insertIntoNormalNote(existing, items, targetSection);
+  const normalItems = items.filter((item) => !isFeedbackInboxItem(item));
+  const feedbackItems = items.filter((item) => isFeedbackInboxItem(item));
+  let updated = existing;
+  if (normalItems.length) updated = apply(updated, normalItems, resolvedTargetSection);
+  if (feedbackItems.length) updated = apply(updated, feedbackItems, resolvedFeedbackSection);
+  return updated;
 }
 
 function isVaultFile(value: unknown): value is TFile {
@@ -298,11 +323,12 @@ function isVaultFile(value: unknown): value is TFile {
 
 export async function pullRemoteInboxToPrivateNote(
   app: App,
-  settings: Pick<TeamCoreSettings, "gitUrl" | "gitUsername" | "gitPassword"> & Partial<Pick<TeamCoreSettings, "inboxTargetNotePath" | "inboxTargetSection">>,
-  options: { notePath?: string; targetSection?: string; requestImpl?: typeof requestUrl } = {}
+  settings: Pick<TeamCoreSettings, "gitUrl" | "gitUsername" | "gitPassword"> & Partial<Pick<TeamCoreSettings, "inboxTargetNotePath" | "inboxTargetSection" | "inboxFeedbackSection">>,
+  options: { notePath?: string; targetSection?: string; feedbackSection?: string; requestImpl?: typeof requestUrl } = {}
 ): Promise<InboxPullResult> {
   const notePath = resolveInboxTargetPath(options.notePath ?? settings.inboxTargetNotePath);
   const targetSection = (options.targetSection ?? settings.inboxTargetSection ?? "").trim();
+  const feedbackSection = (options.feedbackSection ?? settings.inboxFeedbackSection ?? "").trim();
   const baseUrl = deriveInboxApiBaseUrl(settings.gitUrl);
   const username = settings.gitUsername.trim();
   const password = settings.gitPassword;
@@ -338,9 +364,10 @@ export async function pullRemoteInboxToPrivateNote(
     : [];
 
   if (!items.length) {
-    return { pulled: 0, notePath };
+    return { pulled: 0, feedbackPulled: 0, notePath };
   }
 
+  const feedbackPulled = items.filter((item) => isFeedbackInboxItem(item)).length;
   const folder = notePath.includes("/") ? notePath.slice(0, notePath.lastIndexOf("/")) : "";
   if (folder && !(await app.vault.adapter.exists(folder))) {
     await app.vault.createFolder(folder).catch(async () => {
@@ -351,12 +378,12 @@ export async function pullRemoteInboxToPrivateNote(
   const existing = app.vault.getAbstractFileByPath(notePath);
   if (isVaultFile(existing)) {
     const current = await app.vault.read(existing);
-    const updated = insertInboxItemsIntoMarkdown(current, items, targetSection);
+    const updated = insertInboxItemsIntoMarkdown(current, items, targetSection, feedbackSection);
     await app.vault.modify(existing, updated);
   } else {
-    const block = formatInboxItemsMarkdown(items);
-    const heading = targetSection ? `\n\n## ${targetSection}\n\n` : "\n\n";
-    await app.vault.create(notePath, `# 灵感收件箱${heading}${block}\n`);
+    const base = targetSection ? `# 灵感收件箱\n\n## ${targetSection}\n` : "# 灵感收件箱\n";
+    const created = insertInboxItemsIntoMarkdown(base, items, targetSection, feedbackSection);
+    await app.vault.create(notePath, created);
   }
 
   await doRequest({
@@ -371,5 +398,5 @@ export async function pullRemoteInboxToPrivateNote(
     throw: false
   });
 
-  return { pulled: items.length, notePath };
+  return { pulled: items.length, feedbackPulled, notePath };
 }

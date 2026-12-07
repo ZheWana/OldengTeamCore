@@ -1,4 +1,4 @@
-import { Notice, PluginSettingTab, Setting, TFile, setIcon, setTooltip, type App, type Plugin, type SettingDefinition, type SettingDefinitionItem } from "obsidian";
+import { AbstractInputSuggest, Notice, PluginSettingTab, Setting, TFile, setIcon, setTooltip, type App, type Plugin, type SettingDefinition, type SettingDefinitionItem } from "obsidian";
 import { exportPrivateSettings, exportSettings, importPrivateSettings, importSettings } from "../config";
 import type { TeamCoreSettings } from "../types";
 import { createVaultAdapter, isPrivatePath } from "../vault";
@@ -44,6 +44,41 @@ type TeamCorePluginHost = Plugin & {
 type TextSettingKey = "gitUrl" | "gitUsername" | "gitPassword" | "s3Endpoint" | "s3Region" | "s3Bucket" | "s3Prefix" | "s3AccessKey" | "s3SecretKey" | "attachmentWebdavUrl" | "attachmentWebdavUsername" | "attachmentWebdavPassword";
 type PrivateTextSettingKey = "privateWebdavUrl" | "privateWebdavUsername" | "privateWebdavPassword" | "privateS3Endpoint" | "privateS3Region" | "privateS3Bucket" | "privateS3Prefix" | "privateS3AccessKey" | "privateS3SecretKey";
 
+class PrivateNotePathSuggest extends AbstractInputSuggest<string> {
+  constructor(
+    app: App,
+    private readonly inputEl: HTMLInputElement,
+    private readonly getCandidates: () => string[],
+    private readonly onPick: (fullPath: string) => void
+  ) {
+    super(app, inputEl);
+  }
+
+  getSuggestions(query: string): string[] {
+    const q = query.trim().toLowerCase();
+    const all = this.getCandidates();
+    if (!q) return all.slice(0, 30);
+    return all
+      .filter((path) => {
+        const display = path.startsWith(`${PRIVATE_FOLDER}/`) ? path.slice(PRIVATE_FOLDER.length + 1).replace(/\.md$/i, "") : path;
+        return display.toLowerCase().includes(q) || path.toLowerCase().includes(q);
+      })
+      .slice(0, 30);
+  }
+
+  renderSuggestion(path: string, el: HTMLElement): void {
+    const display = path.startsWith(`${PRIVATE_FOLDER}/`) ? path.slice(PRIVATE_FOLDER.length + 1).replace(/\.md$/i, "") : path;
+    el.setText(display);
+  }
+
+  selectSuggestion(path: string): void {
+    const display = path.startsWith(`${PRIVATE_FOLDER}/`) ? path.slice(PRIVATE_FOLDER.length + 1).replace(/\.md$/i, "") : path;
+    this.inputEl.value = display;
+    this.close();
+    this.onPick(path);
+  }
+}
+
 export class TeamCoreSettingTab extends PluginSettingTab {
   private readonly teamCorePlugin: TeamCorePluginHost;
   private advancedExpanded = false;
@@ -87,7 +122,8 @@ export class TeamCoreSettingTab extends PluginSettingTab {
         this.group("团队公共管理（影响全员）", [
           this.sharedPluginsDefinition(),
           this.authorDisplayMappingsDefinition(),
-          this.agentsRulesDefinition()
+          this.agentsRulesDefinition(),
+          this.remoteConfigPushDefinition()
         ]),
         this.group("危险操作与仓库重置", [
           this.remoteOverwriteDefinition(),
@@ -146,6 +182,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       this.addSharedPluginsEntry(new Setting(containerEl).setName("公共插件管理"));
       this.addAuthorDisplayMappingsEntry(new Setting(containerEl).setName("Git 作者显示名称"));
       this.addAgentsRulesEntry(new Setting(containerEl).setName("Agent 公共规范").setDesc(`编辑团队共用的 AI 写作与协作要求（保存在 ${AGENTS_RULES_PATH}），会自动同步给所有成员。`));
+      this.addRemoteConfigPushControl(new Setting(containerEl).setName("推送团队加密配置到服务器"));
       const dangerHeading = new Setting(containerEl).setName("危险操作与仓库重置").setHeading();
       dangerHeading.settingEl.addClass("team-core-danger-heading");
       this.addRemoteOverwriteEntry(new Setting(containerEl).setName("重置本地并重新同步"));
@@ -510,6 +547,12 @@ export class TeamCoreSettingTab extends PluginSettingTab {
         desc: "选完目标笔记后会自动扫描里面的看板列或标题；看板会自动按卡片格式插入对应列，普通笔记可插到指定标题下或文末。",
         aliases: ["看板列", "目标标题", "inboxTargetSection"],
         render: (setting) => this.addInboxTargetSectionControl(setting)
+      },
+      {
+        name: "反馈插入位置（管理员）",
+        desc: "成员通过机器人发送「/反馈 内容」时，自动插入到管理员目标笔记的指定看板列或标题（留空则与上方灵感插入位置相同）。",
+        aliases: ["功能反馈", "用户反馈", "反馈列", "inboxFeedbackSection"],
+        render: (setting) => this.addInboxFeedbackSectionControl(setting)
       }
     ];
   }
@@ -526,6 +569,11 @@ export class TeamCoreSettingTab extends PluginSettingTab {
         .setName("插入位置（看板列 / 标题）")
         .setDesc("选完目标笔记后会自动扫描里面的看板列或标题；看板会自动按卡片格式插入对应列，普通笔记可插到指定标题下或文末。")
     );
+    this.addInboxFeedbackSectionControl(
+      new Setting(container)
+        .setName("反馈插入位置（管理员）")
+        .setDesc("成员通过机器人发送「/反馈 内容」时，自动插入到管理员目标笔记的指定看板列或标题（留空则与上方灵感插入位置相同）。")
+    );
   }
 
   private listPrivateMarkdownCandidates(currentPath: string): string[] {
@@ -538,34 +586,45 @@ export class TeamCoreSettingTab extends PluginSettingTab {
 
   private addInboxTargetNoteControl(setting: Setting): void {
     const currentPath = resolveInboxTargetPath(this.teamPlugin.teamCoreSettings.inboxTargetNotePath);
-    const candidates = this.listPrivateMarkdownCandidates(currentPath);
-    setting.addDropdown((dropdown) => {
-      for (const path of candidates) {
-        const label = path.startsWith(`${PRIVATE_FOLDER}/`) ? path.slice(PRIVATE_FOLDER.length + 1).replace(/\.md$/i, "") : path;
-        dropdown.addOption(path, label);
-      }
-      dropdown.setValue(currentPath);
-      dropdown.onChange((value) => {
-        void (async () => {
-          const nextPath = resolveInboxTargetPath(value);
-          this.teamPlugin.teamCoreSettings.inboxTargetNotePath = nextPath;
-          const file = this.app.vault.getAbstractFileByPath(nextPath);
-          if (file instanceof TFile) {
-            const content = await this.app.vault.cachedRead(file);
-            const scan = extractNoteSections(content);
-            if (scan.isKanban) {
-              const preferred = scan.sections.includes("灵感") ? "灵感" : (scan.sections[0] ?? "");
-              this.teamPlugin.teamCoreSettings.inboxTargetSection = preferred;
-            } else if (!scan.sections.includes(this.teamPlugin.teamCoreSettings.inboxTargetSection)) {
-              this.teamPlugin.teamCoreSettings.inboxTargetSection = "";
-            }
-          } else {
+    const toDisplay = (path: string) => (path.startsWith(`${PRIVATE_FOLDER}/`) ? path.slice(PRIVATE_FOLDER.length + 1).replace(/\.md$/i, "") : path);
+
+    const applyTargetPath = (rawValue: string) => {
+      void (async () => {
+        const trimmed = rawValue.trim();
+        const withFolder = trimmed && !trimmed.startsWith(`${PRIVATE_FOLDER}/`)
+          ? `${PRIVATE_FOLDER}/${trimmed}`
+          : trimmed;
+        const nextPath = resolveInboxTargetPath(withFolder);
+        if (nextPath === this.teamPlugin.teamCoreSettings.inboxTargetNotePath) return;
+        this.teamPlugin.teamCoreSettings.inboxTargetNotePath = nextPath;
+        const file = this.app.vault.getAbstractFileByPath(nextPath);
+        if (file instanceof TFile) {
+          const content = await this.app.vault.cachedRead(file);
+          const scan = extractNoteSections(content);
+          if (scan.isKanban) {
+            const preferred = scan.sections.includes("灵感") ? "灵感" : (scan.sections[0] ?? "");
+            this.teamPlugin.teamCoreSettings.inboxTargetSection = preferred;
+          } else if (!scan.sections.includes(this.teamPlugin.teamCoreSettings.inboxTargetSection)) {
             this.teamPlugin.teamCoreSettings.inboxTargetSection = "";
           }
-          await this.teamPlugin.saveSettings();
-          this.refreshSettings();
-        })();
-      });
+        } else {
+          this.teamPlugin.teamCoreSettings.inboxTargetSection = "";
+        }
+        await this.teamPlugin.saveSettings();
+        this.refreshSettings();
+      })();
+    };
+
+    setting.addText((text) => {
+      text.setPlaceholder("输入关键词筛选私人笔记…");
+      text.setValue(toDisplay(currentPath));
+      new PrivateNotePathSuggest(
+        this.app,
+        text.inputEl,
+        () => this.listPrivateMarkdownCandidates(this.teamPlugin.teamCoreSettings.inboxTargetNotePath),
+        (pickedPath) => applyTargetPath(pickedPath)
+      );
+      text.inputEl.addEventListener("change", () => applyTargetPath(text.inputEl.value));
     });
   }
 
@@ -618,6 +677,40 @@ export class TeamCoreSettingTab extends PluginSettingTab {
 
     selectEl.addEventListener("change", () => {
       this.teamPlugin.teamCoreSettings.inboxTargetSection = selectEl.value;
+      void this.teamPlugin.saveSettings();
+    });
+  }
+
+  private addInboxFeedbackSectionControl(setting: Setting): void {
+    const targetPath = resolveInboxTargetPath(this.teamPlugin.teamCoreSettings.inboxTargetNotePath);
+    const savedSection = (this.teamPlugin.teamCoreSettings.inboxFeedbackSection ?? "").trim();
+    const selectEl = setting.controlEl.createEl("select", { cls: "dropdown" });
+    const populate = (isKanban: boolean, sections: string[]) => {
+      selectEl.empty();
+      selectEl.createEl("option", { value: "", text: "跟随灵感插入位置（默认）" });
+      for (const sec of sections) {
+        selectEl.createEl("option", { value: sec, text: isKanban ? `看板列：${sec}` : `标题：${sec}` });
+      }
+      if (savedSection && !sections.includes(savedSection)) {
+        selectEl.createEl("option", {
+          value: savedSection,
+          text: isKanban ? `看板列：${savedSection}（将自动创建）` : `标题：${savedSection}`
+        });
+      }
+      selectEl.value = savedSection;
+    };
+
+    populate(false, []);
+    const file = this.app.vault.getAbstractFileByPath(targetPath);
+    if (file instanceof TFile) {
+      void this.app.vault.cachedRead(file).then((content) => {
+        const scan = extractNoteSections(content);
+        populate(scan.isKanban, scan.sections);
+      });
+    }
+
+    selectEl.addEventListener("change", () => {
+      this.teamPlugin.teamCoreSettings.inboxFeedbackSection = selectEl.value;
       void this.teamPlugin.saveSettings();
     });
   }
@@ -858,18 +951,28 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     return {
       name: "服务器加密配置",
       desc: "填好地址和团队口令即可一键拉取团队配置；口令只在本机加解密，安全不泄露。",
-      aliases: ["服务器配置", "remoteConfigUrl", "加密配置"],
+      aliases: ["服务器配置", "remoteConfigUrl", "加密配置", "从服务器拉取"],
       render: (setting) => this.addRemoteConfigControl(setting)
+    };
+  }
+
+  private remoteConfigPushDefinition(): SettingDefinition {
+    return {
+      name: "推送团队加密配置到服务器",
+      desc: "仅管理员修改团队配置后使用：使用上方已填好的服务器配置地址，将本机当前团队配置端到端加密并覆盖上传到服务器。",
+      aliases: ["加密推送到服务器", "推送配置", "remoteConfigPush"],
+      render: (setting) => this.addRemoteConfigPushControl(setting)
     };
   }
 
   private addRemoteConfigControl(setting: Setting): void {
     setting.setDesc("填好地址和团队口令即可一键拉取团队配置；口令只在本机加解密，安全不泄露。");
     setting.setClass("team-core-config-transfer");
+    setting.setClass("team-core-remote-config");
     const urlInput = setting.controlEl.createEl("input", {
       type: "text",
       placeholder: "服务器配置地址（如 https://example.com/team-core-inbox/api/team-config）",
-      cls: "team-core-config-input"
+      cls: "team-core-remote-url-input"
     });
     urlInput.value = this.teamPlugin.teamCoreSettings.remoteConfigUrl;
     urlInput.setAttr("aria-label", "服务器配置地址");
@@ -881,19 +984,16 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     const passInput = setting.controlEl.createEl("input", {
       type: "password",
       placeholder: "团队口令（至少 4 位）",
-      cls: "team-core-config-input"
+      cls: "team-core-remote-pass-input"
     });
     passInput.setAttr("aria-label", "团队口令");
 
-    const pullButton = setting.controlEl.createEl("button", { text: "从服务器拉取", cls: "team-core-config-action" });
+    const pullButton = setting.controlEl.createEl("button", { text: "从服务器拉取", cls: "team-core-config-action mod-cta" });
     pullButton.type = "button";
-    const pushButton = setting.controlEl.createEl("button", { text: "加密推送到服务器", cls: "team-core-config-action" });
-    pushButton.type = "button";
 
     pullButton.addEventListener("click", () => {
       void (async () => {
         pullButton.disabled = true;
-        pushButton.disabled = true;
         try {
           const current = this.teamPlugin.teamCoreSettings;
           const result = await fetchRemoteTeamConfig(
@@ -914,18 +1014,38 @@ export class TeamCoreSettingTab extends PluginSettingTab {
           new Notice(error instanceof Error ? error.message : "从服务器拉取配置失败", 8000);
         } finally {
           pullButton.disabled = false;
-          pushButton.disabled = false;
         }
       })();
     });
+  }
+
+  private addRemoteConfigPushControl(setting: Setting): void {
+    setting.setDesc("仅管理员修改团队配置后使用：使用上方已填好的服务器配置地址，将本机当前团队配置端到端加密并覆盖上传到服务器。");
+    setting.setClass("team-core-config-transfer");
+    setting.setClass("team-core-remote-config");
+    const passInput = setting.controlEl.createEl("input", {
+      type: "password",
+      placeholder: "输入团队口令（至少 4 位）",
+      cls: "team-core-remote-pass-input"
+    });
+    passInput.setAttr("aria-label", "推送用团队口令");
+
+    const pushButton = setting.controlEl.createEl("button", {
+      text: "加密推送到服务器",
+      cls: "team-core-config-action team-core-warning-button"
+    });
+    pushButton.type = "button";
 
     pushButton.addEventListener("click", () => {
       void (async () => {
-        pullButton.disabled = true;
         pushButton.disabled = true;
         try {
           const current = this.teamPlugin.teamCoreSettings;
-          const url = urlInput.value.trim();
+          const url = current.remoteConfigUrl.trim();
+          if (!url) {
+            new Notice("请先在顶部「服务器加密配置」中填写服务器配置地址", 6000);
+            return;
+          }
           const meta = await pushRemoteTeamConfig(
             url,
             current.gitUsername,
@@ -933,16 +1053,11 @@ export class TeamCoreSettingTab extends PluginSettingTab {
             passInput.value,
             current
           );
-          if (current.remoteConfigUrl !== url) {
-            current.remoteConfigUrl = url;
-            await this.teamPlugin.saveSettings();
-          }
           passInput.value = "";
           new Notice(`已在本机加密并推送团队配置到服务器${meta.etag ? `（版本 ${meta.etag}）` : ""}`);
         } catch (error) {
           new Notice(error instanceof Error ? error.message : "推送服务器配置失败", 8000);
         } finally {
-          pullButton.disabled = false;
           pushButton.disabled = false;
         }
       })();

@@ -26,10 +26,10 @@ Oldeng Team Core synchronizes Markdown notes and shared plugin configuration thr
 
 1. Open Obsidian **Settings → Community plugins → Browse**.
 2. Search for **Oldeng Team Core**, then install and enable it.
-3. Open **Settings → Oldeng Team Core → Quick Import / Export**:
-   - **Recommended (Encrypted Remote Config)**: enter your `username`, team password, remote config URL, and team passphrase, then select **Pull from server**;
-   - **Or offline import**: paste the `tc1.` configuration string supplied by an administrator and fill in your Git `username` (lowercase full-name pinyin, e.g. `wangxiaoming`).
-4. For an existing remote vault, run **Oldeng Team Core: Import from remote knowledge base** from the command palette.
+3. Open **Settings → Oldeng Team Core** and use the top **Personal Identity & Quick Config** section:
+   - **Recommended (Encrypted Remote Config)**: enter your `username` (lowercase full-name pinyin, e.g. `wangxiaoming`), remote config URL, and team passphrase, then select **Pull from server**;
+   - **Or offline import**: paste the `tc1.` configuration string supplied by an administrator, click **Import**, and verify your `username`.
+4. Select **Import from remote** (or run **Oldeng Team Core: Import from remote knowledge base** from the command palette).
 
 Normal use does not require the command palette. Select the Team Core status item in Obsidian's bottom-right status bar to start a bidirectional sync. Automatic synchronization is disabled by default and can be enabled in settings.
 
@@ -79,10 +79,12 @@ If the Community Plugins directory is unavailable, download the matching `main.j
 - **End-to-end encrypted remote config**: encrypts and decrypts team settings client-side using `PBKDF2-SHA256 + AES-256-GCM` so servers never see plaintext credentials while preserving each member's local username, auto-sync, and AI toggles.
 - **Configurable remote inbox pull**: pulls captured ideas from an optional companion API on startup, every 5 minutes, on window focus (15s debounce), on sync, and via command palette. Members can pick any target note under `私人笔记/` in Settings, which automatically scans Kanban columns or Markdown headings—inserting clean cards into the chosen column for Kanban boards or Obsidian callouts under the chosen heading / end of file for standard notes.
 
-### Knowledge base mindmap and Markdown Kanban
+### Knowledge base mindmap, outline mindmap writing, and Markdown Kanban
 
-- **Knowledge base mindmap**: native SVG mindmap view with cursor-anchored zoom, smooth panning, live search & focus, right-click subfolder focus, and a private-notes visibility toggle.
-- **Markdown Kanban view**: pure Markdown-backed board view (compatible with `kanban-plugin:` and `team-core-board:` frontmatter) supporting **Board / List / Table** modes and one-click switch to Markdown source. Includes cross-lane drag-and-drop, native Obsidian Markdown card rendering, `#tag` pill filtering, completed-card archiving, direct inbox pulling, and one-click promotion of a card into a standalone note linked via `[[wikilink]]`.
+- **Outline mindmap writing view (lossless Markdown)**: switch any `.md` note into a keyboard-first outline mindmap via the top-right header icon or file menu—ideal for drafting step-by-step tutorials by organizing headings and screenshots first, then switching back to Markdown to write prose. Supports XMind-style mouse-free controls (`Enter` sibling, `Tab` child, `Space` or direct typing with full CJK IME support, `Shift+Enter` body prose, `Ctrl+V` inline image paste that automatically derives visual image child cards, `Alt+Arrows` reorder/reparent, `/` anchored collapse/expand, `Ctrl+E` switch back to Markdown), a context-aware top-left shortcut HUD, and high-DPI SVG export.
+- **Knowledge base mindmap**: native SVG mindmap view with cursor-anchored zoom, smooth panning, live search & focus, right-click subfolder focus, a private-notes visibility toggle, a top-left shortcut HUD, and full keyboard navigation (`Arrows`, `Space`, `Enter`, `0`).
+- **Markdown Kanban view**: pure Markdown-backed board view (compatible with `kanban-plugin:` and `team-core-board:` frontmatter) supporting **Board / List / Table** modes, draggable lane widths, and one-click switch to Markdown source. Includes cross-lane drag-and-drop, a native Obsidian Live Preview card editor modal (`Ctrl+N` quick add, guarded against external sync overwrites), `#tag` filtering, multi-note task/char progress trackers, archiving, direct inbox pulling, and one-click promotion of a card into a standalone note linked via `[[wikilink]]`.
+- **One-step `[[` creation & unified Git Diff**: typing `[[` with zero matches offers direct `Create & link` note creation, with second-`Tab` folder expansion; Local Changes and Commit History feature flicker-free in-place refresh and a GitHub-style unified Diff modal.
 
 ### Shared plugins
 

@@ -201,6 +201,7 @@ export function mergeSettings(data: unknown): TeamCoreSettings {
       ? normalizeVaultPath(input.inboxTargetNotePath)
       : DEFAULT_SETTINGS.inboxTargetNotePath,
     inboxTargetSection: typeof input.inboxTargetSection === "string" ? input.inboxTargetSection.trim() : DEFAULT_SETTINGS.inboxTargetSection,
+    inboxFeedbackSection: typeof input.inboxFeedbackSection === "string" ? input.inboxFeedbackSection.trim() : DEFAULT_SETTINGS.inboxFeedbackSection,
     kanbanPreferredModes: normalizeKanbanPreferredModes(input.kanbanPreferredModes)
   });
 }
@@ -320,6 +321,7 @@ function normalizeSettings(input: TeamCoreSettings): TeamCoreSettings {
       ? normalizeVaultPath(input.inboxTargetNotePath)
       : DEFAULT_SETTINGS.inboxTargetNotePath,
     inboxTargetSection: typeof input.inboxTargetSection === "string" ? input.inboxTargetSection.trim() : "",
+    inboxFeedbackSection: typeof input.inboxFeedbackSection === "string" ? input.inboxFeedbackSection.trim() : "",
     kanbanPreferredModes: normalizeKanbanPreferredModes(input.kanbanPreferredModes)
   };
   try {
