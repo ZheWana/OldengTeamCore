@@ -127,18 +127,30 @@
 .team-core-commit-change-tab:hover:not(:disabled) { color: var(--text-normal); background: var(--background-modifier-hover); }
 .team-core-commit-change-tab.is-active { color: var(--text-accent); border-bottom-color: var(--interactive-accent); }
 .team-core-commit-change-tab:disabled { opacity: .48; cursor: default; }
-.team-core-local-changes-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; margin-bottom: 1rem; }
-.team-core-local-changes-header h2 { margin: 0; }
+.team-core-local-changes-header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1.25rem; }
+.team-core-local-changes-header h2 { margin: 0; font-size: 1.35rem; font-weight: 700; letter-spacing: -0.01em; }
 .team-core-local-changes-header > div > span { display: block; margin-top: .25rem; color: var(--text-muted); font-size: var(--font-ui-small); }
-.team-core-local-changes-header > button { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; width: 2rem; height: 2rem; padding: 0; }
-.team-core-local-change-area-tabs { display: flex; gap: .35rem; margin: 0 0 .75rem; border-bottom: 1px solid var(--background-modifier-border); }
-.team-core-local-change-area-tab { display: inline-flex; align-items: center; gap: .38rem; min-height: 2.15rem; padding: .32rem .65rem; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--text-muted); background: transparent; box-shadow: none; font-size: var(--font-ui-small); }
+.team-core-local-changes-header > button { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; width: 2.1rem; height: 2.1rem; padding: 0; border-radius: 8px; }
+@keyframes team-core-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+.team-core-local-changes-header > button.is-loading svg { animation: team-core-spin 0.8s linear infinite; }
+.team-core-local-change-area-tabs { display: inline-flex; gap: 4px; margin: 0 0 1rem; padding: 4px; border-radius: 10px; background: var(--background-secondary); border: 1px solid var(--background-modifier-border); }
+.team-core-local-change-area-tab { display: inline-flex; align-items: center; gap: .45rem; min-height: 2rem; padding: .28rem .85rem; border: 0; border-radius: 7px; color: var(--text-muted); background: transparent; box-shadow: none; font-size: var(--font-ui-small); font-weight: 500; cursor: pointer; transition: background-color 120ms ease, color 120ms ease; }
 .team-core-local-change-area-tab:hover { color: var(--text-normal); background: var(--background-modifier-hover); }
-.team-core-local-change-area-tab.is-active { color: var(--text-accent); border-bottom-color: var(--interactive-accent); }
-.team-core-local-change-status { font-size: var(--font-ui-smaller); font-weight: var(--font-semibold); white-space: nowrap; }
-.team-core-local-change-status.is-added { color: var(--color-green); }
-.team-core-local-change-status.is-modified, .team-core-local-change-status.is-pending { color: var(--text-accent); }
-.team-core-local-change-status.is-deleted { color: var(--text-error); }
+.team-core-local-change-area-tab.is-active { color: var(--text-normal); background: var(--background-primary); box-shadow: 0 1px 3px rgb(0 0 0 / 12%); }
+.team-core-local-changes-content .team-core-commit-change-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 .9rem; border-bottom: 0; }
+.team-core-local-changes-content .team-core-commit-change-tab { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 999px; border: 1px solid var(--background-modifier-border); background: var(--background-secondary); color: var(--text-muted); font-size: var(--font-ui-small); transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease; }
+.team-core-local-changes-content .team-core-commit-change-tab:hover { color: var(--text-normal); border-color: var(--interactive-accent); }
+.team-core-local-changes-content .team-core-commit-change-tab.is-active { color: var(--text-accent); border-color: var(--interactive-accent); background: var(--background-primary); box-shadow: 0 1px 4px rgb(0 0 0 / 10%); }
+.team-core-local-changes-content .team-core-commit-change-table-meta { display: flex; align-items: center; justify-content: space-between; margin-bottom: .6rem; color: var(--text-muted); font-size: var(--font-ui-smaller); }
+.team-core-local-changes-content .team-core-local-change-table { border-collapse: separate; border-spacing: 0; border: 1px solid var(--background-modifier-border); border-radius: 10px; overflow: hidden; background: var(--background-primary); }
+.team-core-local-changes-content .team-core-local-change-table thead th { padding: .6rem .85rem; background: var(--background-secondary); color: var(--text-muted); font-size: var(--font-ui-smaller); font-weight: 600; border-bottom: 1px solid var(--background-modifier-border); }
+.team-core-local-changes-content .team-core-local-change-table tbody td { padding: .65rem .85rem; border-bottom: 1px solid var(--background-modifier-border); }
+.team-core-local-changes-content .team-core-local-change-table tbody tr:hover td { background: var(--background-modifier-hover); }
+.team-core-local-changes-content .team-core-commit-change-empty { padding: 2.2rem 1rem; text-align: center; border-radius: 10px; border: 1px dashed var(--background-modifier-border); background: var(--background-secondary); color: var(--text-muted); font-size: var(--font-ui-small); }
+.team-core-local-change-status { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.team-core-local-change-status.is-added { color: var(--color-green); background: color-mix(in srgb, var(--color-green) 14%, transparent); }
+.team-core-local-change-status.is-modified, .team-core-local-change-status.is-pending { color: var(--text-accent); background: color-mix(in srgb, var(--interactive-accent) 14%, transparent); }
+.team-core-local-change-status.is-deleted { color: var(--text-error); background: color-mix(in srgb, var(--color-red) 14%, transparent); }
 .team-core-commit-change-tab-icon { display: inline-flex; flex: 0 0 auto; width: .95rem; height: .95rem; }
 .team-core-commit-change-tab-icon .svg-icon { width: .95rem; height: .95rem; }
 .team-core-commit-change-count { display: inline-grid; min-width: 1.25rem; height: 1.25rem; place-items: center; border-radius: 50%; color: var(--text-muted); background: var(--background-secondary); font-family: var(--font-monospace); font-size: .68rem; }
@@ -158,8 +170,8 @@
 .team-core-history-view .team-core-commit-change-table > thead > tr > th, .team-core-history-view .team-core-commit-change-table > tbody > tr > td { vertical-align: middle; }
 .team-core-commit-change-table td { padding: .5rem .55rem; overflow-wrap: anywhere; }
 .team-core-local-change-actions { text-align: center; white-space: nowrap; }
-.team-core-local-change-undo { display: inline-flex; align-items: center; justify-content: center; width: auto; min-width: 0; min-height: 0; height: auto; padding: .18rem .42rem; color: var(--text-muted); font-size: var(--font-ui-smaller); line-height: 1.25; }
-.team-core-local-change-undo:hover { color: var(--text-normal); }
+.team-core-local-change-undo { display: inline-flex; align-items: center; justify-content: center; width: auto; min-width: 0; min-height: 0; height: auto; padding: 3px 10px; border-radius: 6px; border: 1px solid var(--background-modifier-border); background: transparent; color: var(--text-muted); font-size: var(--font-ui-smaller); line-height: 1.3; cursor: pointer; transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease; }
+.team-core-local-change-undo:hover { color: var(--text-error); border-color: var(--text-error); background: color-mix(in srgb, var(--color-red) 10%, transparent); }
 .team-core-commit-change-table tbody tr:last-child td { border-bottom: 0; }
 .team-core-commit-change-content { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .team-core-commit-change-link { display: inline; color: var(--text-accent); cursor: pointer; text-decoration: none; }
@@ -256,7 +268,9 @@ button.team-core-destructive-button { background-color: var(--color-red); color:
 .team-core-settings .setting-item:not(.setting-item-heading) { align-items: center; gap: 1rem; }
 .team-core-settings .setting-item:not(.setting-item-heading) > .setting-item-info { flex: 1 1 auto; min-width: 0; }
 .team-core-settings .setting-item:not(.setting-item-heading) > .setting-item-control { flex: 0 0 auto; width: auto; }
-.team-core-settings .setting-item:not(.setting-item-heading):has(input[type="text"], input[type="password"], input[type="number"]) > .setting-item-control { flex: 0 1 28rem; width: min(52%, 28rem); }
+@media (min-width: 721px) {
+  .team-core-settings .setting-item:not(.setting-item-heading):has(input[type="text"], input[type="password"], input[type="number"]) > .setting-item-control { flex: 0 1 28rem; width: min(52%, 28rem); }
+}
 .team-core-settings .setting-item-control input[type="text"],
 .team-core-settings .setting-item-control input[type="password"],
 .team-core-settings .setting-item-control input[type="number"] { width: 100%; min-width: 0; max-width: none; }
@@ -316,8 +330,12 @@ button.team-core-destructive-button { background-color: var(--color-red); color:
   .team-core-audit-metric:nth-child(2) { border-right: 0; }
   .team-core-audit-summary-note { grid-column: 1 / -1; border-top: 1px solid var(--background-modifier-border); }
   .team-core-settings .setting-item:not(.setting-item-heading) { align-items: stretch; flex-direction: column; gap: .55rem; }
+  .team-core-settings .setting-item:not(.setting-item-heading) > .setting-item-info { flex: 0 0 auto; width: 100%; }
   .team-core-settings .setting-item:not(.setting-item-heading) > .setting-item-control,
-  .team-core-settings .team-core-config-transfer > .setting-item-control { flex-basis: auto; width: 100%; max-width: none; }
+  .team-core-settings .team-core-config-transfer > .setting-item-control { flex: 0 0 auto; width: 100%; max-width: none; justify-content: flex-start; flex-wrap: wrap; }
+  .team-core-settings .setting-item:not(.setting-item-heading):has(.checkbox-container) { flex-direction: row; align-items: center; justify-content: space-between; }
+  .team-core-settings .setting-item:not(.setting-item-heading):has(.checkbox-container) > .setting-item-info { flex: 1 1 auto; width: auto; }
+  .team-core-settings .setting-item:not(.setting-item-heading):has(.checkbox-container) > .setting-item-control { flex: 0 0 auto; width: auto; }
   .team-core-settings .team-core-config-transfer > .setting-item-control { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .team-core-config-input { grid-column: 1 / -1; }
   .team-core-config-action { width: 100%; }
@@ -400,7 +418,8 @@ button.team-core-destructive-button { background-color: var(--color-red); color:
 .team-core-inline-title-unclaimed::after { color: var(--text-warning); }
 .team-core-inline-author-hover { cursor: pointer; }
 .team-core-inline-author-hover::after { opacity: 1; text-decoration: underline; }
-.team-core-quick-author-modal { width: min(92vw, 30rem); }
+.team-core-quick-author-modal { width: min(92vw, 34rem); max-width: 92vw; }
+.team-core-quick-author-modal .modal-content { overflow-x: hidden; }
 .team-core-quick-author-modal h3 { margin-top: 0; }
 .team-core-quick-author-path { margin: -.25rem 0 .85rem; color: var(--text-muted); font-size: var(--font-ui-smaller); overflow-wrap: anywhere; }
 .team-core-quick-author-input-wrap { margin-bottom: .75rem; }
@@ -465,4 +484,1667 @@ button.team-core-destructive-button { background-color: var(--color-red); color:
 .team-core-setting-live-status {
   color: var(--color-green);
   font-size: var(--font-ui-smaller);
+}
+
+.team-core-settings .team-core-advanced-toggle-row .setting-item-control button .svg-icon {
+  margin-right: 0.35rem;
+  vertical-align: text-bottom;
+}
+
+/* Knowledge Base Mindmap View */
+.view-content.team-core-mindmap-view {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 0;
+  overflow: hidden;
+  background: var(--background-primary);
+}
+
+.team-core-mindmap-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  flex-wrap: wrap;
+}
+
+.team-core-mindmap-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.team-core-mindmap-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.team-core-mindmap-search-icon {
+  position: absolute;
+  left: 8px;
+  display: inline-flex;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.team-core-mindmap-search-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.team-core-mindmap-search-wrap .team-core-mindmap-search {
+  width: 220px;
+  padding-left: 28px;
+  height: 28px;
+  font-size: var(--font-ui-small);
+}
+
+.team-core-mindmap-match-badge {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-accent);
+  background: var(--background-modifier-hover);
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.team-core-mindmap-focus-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--background-modifier-hover);
+  font-size: var(--font-ui-smaller);
+  color: var(--text-normal);
+}
+
+.team-core-mindmap-focus-reset {
+  padding: 1px 8px;
+  height: auto;
+  font-size: var(--font-ui-smaller);
+}
+
+.team-core-mindmap-btn.is-active {
+  color: var(--text-accent);
+  background: var(--background-modifier-hover);
+}
+
+.team-core-mindmap-canvas-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  background:
+    radial-gradient(circle at 1px 1px, var(--background-modifier-border) 1px, transparent 0) 0 0 / 24px 24px,
+    var(--background-primary);
+}
+
+.team-core-mindmap-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: grab;
+  user-select: none;
+}
+
+.team-core-mindmap-svg.is-dragging {
+  cursor: grabbing;
+}
+
+.team-core-mindmap-edge {
+  fill: none;
+  opacity: 0.72;
+  transition: opacity 120ms ease;
+}
+
+.team-core-mindmap-edge.is-dimmed {
+  opacity: 0.14;
+}
+
+.team-core-mindmap-node {
+  cursor: pointer;
+  transition: opacity 120ms ease;
+}
+
+.team-core-mindmap-node.is-dimmed {
+  opacity: 0.22;
+}
+
+.team-core-mindmap-box {
+  fill: var(--background-secondary);
+  stroke-width: 1.4;
+  transition: fill 120ms ease, stroke-width 120ms ease;
+}
+
+.team-core-mindmap-node.is-root .team-core-mindmap-box {
+  fill: var(--background-secondary-alt);
+  stroke: var(--interactive-accent);
+  stroke-width: 2;
+}
+
+.team-core-mindmap-node.is-file .team-core-mindmap-box {
+  fill: var(--background-primary);
+  stroke-opacity: 0.55;
+}
+
+.team-core-mindmap-node:hover .team-core-mindmap-box {
+  fill: var(--background-modifier-hover);
+  stroke-width: 2.2;
+  stroke-opacity: 1;
+}
+
+.team-core-mindmap-node.is-matched .team-core-mindmap-box {
+  fill: var(--text-selection);
+  stroke: var(--interactive-accent);
+  stroke-width: 2.4;
+}
+
+.team-core-mindmap-label {
+  fill: var(--text-normal);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.team-core-mindmap-node.is-root .team-core-mindmap-label {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.team-core-mindmap-node.is-file .team-core-mindmap-label {
+  font-weight: 400;
+}
+
+.team-core-mindmap-count {
+  fill: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.team-core-mindmap-hint {
+  position: absolute;
+  left: 12px;
+  bottom: 10px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  opacity: 0.85;
+  pointer-events: none;
+}
+
+.team-core-mindmap-view .is-hidden {
+  display: none;
+}
+
+/* Modern Kanban View */
+.view-content.team-core-kanban-view {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 0;
+  overflow: hidden;
+  background: var(--background-primary);
+}
+
+.team-core-kanban-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  flex-wrap: wrap;
+}
+
+.team-core-kanban-toolbar-left,
+.team-core-kanban-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.team-core-kanban-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.team-core-kanban-search-icon {
+  position: absolute;
+  left: 9px;
+  display: inline-flex;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.team-core-kanban-search-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.team-core-kanban-search-wrap .team-core-kanban-search {
+  width: 210px;
+  height: 30px;
+  padding-left: 30px;
+  font-size: var(--font-ui-small);
+}
+
+.team-core-kanban-tag-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.team-core-kanban-filter-pill {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: var(--font-ui-smaller);
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.team-core-kanban-filter-pill.is-active {
+  background: var(--interactive-accent);
+  border-color: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+.team-core-kanban-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  font-size: var(--font-ui-small);
+}
+
+.team-core-kanban-tool-btn-icon {
+  display: inline-flex;
+}
+
+.team-core-kanban-tool-btn-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.team-core-kanban-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px;
+}
+
+.team-core-kanban-body.mode-board .team-core-kanban-lanes {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  min-height: 100%;
+}
+
+.team-core-kanban-body.mode-list .team-core-kanban-lanes {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 860px;
+  margin: 0 auto;
+}
+
+.team-core-kanban-lane {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  overflow: hidden;
+}
+
+.team-core-kanban-body.mode-board .team-core-kanban-lane {
+  flex: 1 1 280px;
+  min-width: 260px;
+  max-height: calc(100vh - 150px);
+}
+
+.team-core-kanban-body.mode-board .team-core-kanban-lane.has-custom-width {
+  flex: 0 0 var(--lane-width, 320px);
+  min-width: 200px;
+}
+
+.team-core-kanban-body.mode-board .team-core-kanban-lane.is-collapsed {
+  flex: 0 0 180px;
+  min-width: 160px;
+}
+
+.team-core-kanban-lane-resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 6px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 4;
+  transition: background-color 120ms ease;
+}
+
+.team-core-kanban-lane-resizer:hover,
+.team-core-kanban-lane-resizer.is-resizing {
+  background: var(--interactive-accent);
+  opacity: 0.45;
+}
+
+.team-core-kanban-lane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 3px solid var(--lane-accent, var(--interactive-accent));
+}
+
+.team-core-kanban-lane-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.team-core-kanban-collapse-btn {
+  padding: 2px;
+}
+
+.team-core-kanban-lane-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--lane-accent, var(--interactive-accent));
+  flex-shrink: 0;
+}
+
+.team-core-kanban-lane-title {
+  font-weight: 600;
+  font-size: var(--font-ui-medium);
+  color: var(--text-normal);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.team-core-kanban-lane-count {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--background-primary);
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  font-weight: 500;
+}
+
+.team-core-kanban-lane-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0.7;
+}
+
+.team-core-kanban-lane-header:hover .team-core-kanban-lane-actions {
+  opacity: 1;
+}
+
+.team-core-kanban-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 2px 10px 10px;
+  overflow-y: auto;
+  min-height: 44px;
+  transition: background-color 120ms ease;
+}
+
+.team-core-kanban-cards.is-drop-target {
+  background: var(--background-modifier-hover);
+  border-radius: 8px;
+}
+
+.team-core-kanban-card {
+  position: relative;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 6%);
+  transition: border-color 120ms ease, transform 120ms ease, box-shadow 120ms ease, opacity 120ms ease;
+  cursor: grab;
+}
+
+.team-core-kanban-card:hover {
+  border-color: var(--interactive-accent);
+  box-shadow: 0 3px 10px rgb(0 0 0 / 10%);
+}
+
+.team-core-kanban-card.is-dragging {
+  opacity: 0.45;
+  cursor: grabbing;
+}
+
+.team-core-kanban-card.is-done {
+  opacity: 0.62;
+}
+
+.team-core-kanban-card.is-done .team-core-kanban-card-md {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
+.team-core-kanban-card.drop-before {
+  border-top: 2px solid var(--interactive-accent);
+}
+
+.team-core-kanban-card.drop-after {
+  border-bottom: 2px solid var(--interactive-accent);
+}
+
+.team-core-kanban-card-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.team-core-kanban-card-main .team-core-kanban-checkbox {
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  flex-shrink: 0;
+}
+
+.team-core-kanban-card-content {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.team-core-kanban-card-md {
+  font-size: var(--font-ui-small);
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+.team-core-kanban-card-md p {
+  margin: 0;
+}
+
+.team-core-kanban-card-md p + p {
+  margin-top: 4px;
+}
+
+.team-core-kanban-card-md .callout {
+  margin: 0;
+  padding: 6px 10px;
+}
+
+.team-core-kanban-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--background-modifier-border);
+}
+
+.team-core-kanban-card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.team-core-kanban-tag {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--tag-background);
+  color: var(--tag-color);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.team-core-kanban-card-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-faint);
+}
+
+.team-core-kanban-card-meta-icon {
+  display: inline-flex;
+}
+
+.team-core-kanban-card-meta-icon svg {
+  width: 11px;
+  height: 11px;
+}
+
+.team-core-kanban-card-actions {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.team-core-kanban-card:hover .team-core-kanban-card-actions,
+.team-core-kanban-card:focus-within .team-core-kanban-card-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.team-core-kanban-card-action-btn {
+  padding: 3px;
+}
+
+.team-core-kanban-card-action-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+.team-core-kanban-add-card-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  margin: 0 10px 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: transparent;
+  border: 1px dashed var(--background-modifier-border);
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  cursor: pointer;
+}
+
+.team-core-kanban-add-card-btn:hover {
+  border-color: var(--interactive-accent);
+  color: var(--text-normal);
+  background: var(--background-primary);
+}
+
+.team-core-kanban-composer {
+  padding: 8px;
+  border-radius: 9px;
+  background: var(--background-primary);
+  border: 1px solid var(--interactive-accent);
+}
+
+.team-core-kanban-editor {
+  width: 100%;
+  resize: vertical;
+  font-size: var(--font-ui-small);
+}
+
+.team-core-kanban-editor-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.team-core-kanban-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-height: 240px;
+  color: var(--text-muted);
+}
+
+.team-core-kanban-table-wrap {
+  max-width: 1080px;
+  margin: 0 auto;
+  overflow-x: auto;
+}
+
+.team-core-kanban-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-ui-small);
+}
+
+.team-core-kanban-table th,
+.team-core-kanban-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.team-core-kanban-table th {
+  color: var(--text-muted);
+  font-weight: 600;
+  background: var(--background-secondary);
+}
+
+.team-core-kanban-table tr.is-done td {
+  opacity: 0.6;
+}
+
+.team-core-kanban-table-body p {
+  margin: 0;
+}
+
+.team-core-kanban-table-meta {
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+.team-core-kanban-table-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.team-core-kanban-prompt-input {
+  width: 100%;
+  margin-bottom: 12px;
+}
+
+.team-core-kanban-prompt-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.team-core-kanban-note-trackers {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 8px;
+}
+
+.team-core-kanban-note-tracker {
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.team-core-kanban-note-tracker:hover {
+  border-color: var(--interactive-accent);
+  background: var(--background-modifier-hover);
+}
+
+.team-core-kanban-note-tracker-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+}
+
+.team-core-kanban-note-tracker-icon {
+  display: inline-flex;
+  color: var(--text-accent);
+  flex-shrink: 0;
+}
+
+.team-core-kanban-note-tracker-icon svg {
+  width: 12px;
+  height: 12px;
+}
+
+.team-core-kanban-note-tracker-title {
+  color: var(--text-normal);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+}
+
+.team-core-kanban-note-tracker-stats {
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.team-core-kanban-progress-bar {
+  height: 4px;
+  margin-top: 5px;
+  border-radius: 999px;
+  background: var(--background-modifier-border);
+  overflow: hidden;
+}
+
+.team-core-kanban-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--interactive-accent);
+  transition: width 160ms ease;
+}
+
+.team-core-kanban-progress-fill.is-complete {
+  background: var(--color-green);
+}
+
+.team-core-kanban-editor-wrap {
+  position: relative;
+}
+
+.team-core-kanban-suggest {
+  position: fixed;
+  width: 360px;
+  max-width: calc(100vw - 24px);
+  z-index: 1000;
+  max-height: 280px;
+  overflow-y: auto;
+  border-radius: 10px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  box-shadow: 0 10px 30px rgb(0 0 0 / 32%);
+  padding: 6px;
+}
+
+.team-core-kanban-suggest.is-hidden {
+  display: none;
+}
+
+.team-core-kanban-suggest-item {
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.team-core-kanban-suggest-item.is-selected {
+  background: var(--background-modifier-hover);
+}
+
+.team-core-kanban-suggest-title {
+  font-size: var(--font-ui-small);
+  font-weight: 500;
+  color: var(--text-normal);
+}
+
+.team-core-kanban-suggest-path {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.team-core-kanban-card-modal {
+  width: min(92vw, 620px);
+  max-width: 92vw;
+}
+
+.team-core-kanban-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.team-core-kanban-modal-header h3 {
+  margin: 0;
+}
+
+.team-core-kanban-modal-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.team-core-kanban-modal-done {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.team-core-kanban-modal-textarea {
+  width: 100%;
+  min-height: 190px;
+  padding: 12px 14px;
+  font-size: var(--font-ui-medium);
+  line-height: 1.65;
+  border-radius: 10px;
+  resize: vertical;
+  box-sizing: border-box;
+}
+
+.team-core-kanban-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+
+.team-core-kanban-modal-hint {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-faint);
+}
+
+.team-core-caret-mirror {
+  position: fixed;
+  left: -9999px;
+  top: 0;
+  visibility: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+.team-core-kanban-native-editor {
+  min-height: 200px;
+  max-height: 55vh;
+  overflow-y: auto;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  transition: border-color 120ms ease;
+}
+
+.team-core-kanban-native-editor:focus-within {
+  border-color: var(--interactive-accent);
+}
+
+.team-core-kanban-native-editor .cm-editor {
+  min-height: 176px;
+}
+
+.team-core-kanban-native-editor .cm-scroller {
+  overflow: visible;
+}
+
+.team-core-kanban-native-editor .cm-gutters {
+  display: none;
+}
+
+.team-core-create-suggest-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.team-core-create-suggest-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+  color: var(--text-normal);
+}
+
+.team-core-create-suggest-icon {
+  display: inline-flex;
+  color: var(--text-accent);
+}
+
+.team-core-create-suggest-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.team-core-create-suggest-path {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding-left: 20px;
+}
+
+/* Modern Local Changes & Commit History Shared Shell */
+.team-core-lc-shell {
+  width: min(70%, 1160px);
+  min-width: min(100%, 680px);
+  margin: 0 auto;
+  padding: 24px 20px 44px;
+  box-sizing: border-box;
+}
+
+.team-core-lc-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.team-core-lc-title-wrap h2 {
+  margin: 0;
+  font-size: 1.35rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.team-core-lc-title-wrap span {
+  display: block;
+  margin-top: 3px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+
+.team-core-lc-refresh {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+}
+
+.team-core-lc-refresh.is-loading svg {
+  animation: team-core-spin 0.8s linear infinite;
+}
+
+.team-core-lc-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+
+.team-core-lc-segmented {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+}
+
+.team-core-lc-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.team-core-lc-seg-btn:hover {
+  color: var(--text-normal);
+}
+
+.team-core-lc-seg-btn.is-active {
+  color: var(--text-normal);
+  background: var(--background-primary);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 16%);
+}
+
+.team-core-lc-seg-count,
+.team-core-lc-chip-count {
+  font-family: var(--font-monospace);
+  font-size: 11px;
+  color: var(--text-faint);
+}
+
+.team-core-lc-filters {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.team-core-lc-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  cursor: pointer;
+}
+
+.team-core-lc-filter:hover {
+  color: var(--text-normal);
+  background: var(--background-modifier-hover);
+}
+
+.team-core-lc-filter.is-active {
+  color: var(--text-accent);
+  background: var(--background-secondary);
+  border-color: var(--background-modifier-border);
+}
+
+.team-core-lc-card {
+  border-radius: 10px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  overflow: hidden;
+}
+
+.team-core-lc-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  transition: background-color 120ms ease;
+}
+
+.team-core-lc-row:last-child {
+  border-bottom: 0;
+}
+
+.team-core-lc-row:hover {
+  background: var(--background-modifier-hover);
+}
+
+.team-core-lc-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  font-family: var(--font-monospace);
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.team-core-lc-badge.is-added {
+  color: var(--color-green);
+  background: color-mix(in srgb, var(--color-green) 15%, transparent);
+}
+
+.team-core-lc-badge.is-modified,
+.team-core-lc-badge.is-pending {
+  color: var(--text-accent);
+  background: color-mix(in srgb, var(--interactive-accent) 16%, transparent);
+}
+
+.team-core-lc-badge.is-deleted {
+  color: var(--text-error);
+  background: color-mix(in srgb, var(--color-red) 15%, transparent);
+}
+
+.team-core-lc-row-main {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.team-core-lc-name {
+  font-size: var(--font-ui-medium);
+  font-weight: 500;
+  color: var(--text-normal);
+  overflow-wrap: anywhere;
+}
+
+.team-core-lc-name.is-link {
+  color: var(--text-normal);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.team-core-lc-name.is-link:hover {
+  color: var(--text-accent);
+  text-decoration: underline;
+}
+
+.team-core-lc-name.is-deleted {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
+.team-core-lc-path {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-faint);
+  overflow-wrap: anywhere;
+}
+
+.team-core-lc-undo {
+  flex-shrink: 0;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  cursor: pointer;
+  opacity: 0.72;
+  transition: opacity 120ms ease, color 120ms ease, border-color 120ms ease, background-color 120ms ease;
+}
+
+.team-core-lc-row:hover .team-core-lc-undo {
+  opacity: 1;
+}
+
+.team-core-lc-undo:hover {
+  color: var(--text-error);
+  border-color: var(--text-error);
+  background: color-mix(in srgb, var(--color-red) 10%, transparent);
+}
+
+.team-core-lc-empty,
+.team-core-lc-error {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 40px 16px;
+  border-radius: 10px;
+  border: 1px dashed var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+
+.team-core-lc-error {
+  color: var(--text-error);
+}
+
+.team-core-lc-empty-icon {
+  display: inline-flex;
+  color: var(--color-green);
+}
+
+.team-core-lc-empty-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.team-core-lc-pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 12px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+
+.team-core-lc-preview-modal {
+  width: min(92vw, 760px);
+  max-width: 92vw;
+}
+
+.team-core-lc-preview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 4px;
+  flex-wrap: wrap;
+}
+
+.team-core-lc-preview-header h3 {
+  margin: 0;
+}
+
+.team-core-lc-preview-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.team-core-lc-preview-path {
+  margin-bottom: 10px;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.team-core-lc-preview-code {
+  max-height: 62vh;
+  overflow: auto;
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  font-family: var(--font-monospace);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Modern Commit History Feed */
+.team-core-ch-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.team-core-ch-dash-btn {
+  height: 30px;
+  padding: 0 12px;
+  font-size: var(--font-ui-small);
+}
+
+.team-core-ch-search-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.team-core-ch-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.team-core-ch-search-icon {
+  position: absolute;
+  left: 10px;
+  display: inline-flex;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.team-core-ch-search-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.team-core-ch-search-wrap .team-core-ch-search-input {
+  width: 100%;
+  height: 34px;
+  padding-left: 32px;
+  font-size: var(--font-ui-small);
+}
+
+.team-core-ch-search-btn {
+  height: 34px;
+  padding: 0 14px;
+  flex-shrink: 0;
+}
+
+.team-core-ch-clear-btn {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+}
+
+.team-core-ch-filter-status {
+  margin-bottom: 10px;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+
+.team-core-ch-item {
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.team-core-ch-item:last-child {
+  border-bottom: 0;
+}
+
+.team-core-ch-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.team-core-ch-row:hover {
+  background: var(--background-modifier-hover);
+}
+
+.team-core-ch-chevron {
+  display: inline-flex;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.team-core-ch-chevron svg {
+  width: 15px;
+  height: 15px;
+}
+
+.team-core-ch-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.team-core-ch-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.team-core-ch-msg {
+  font-size: var(--font-ui-medium);
+  font-weight: 500;
+  color: var(--text-normal);
+  overflow-wrap: anywhere;
+}
+
+.team-core-ch-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.team-core-ch-pill.is-latest {
+  color: var(--color-green);
+  background: color-mix(in srgb, var(--color-green) 15%, transparent);
+}
+
+.team-core-ch-pill.is-merge {
+  color: var(--text-accent);
+  background: color-mix(in srgb, var(--interactive-accent) 16%, transparent);
+}
+
+.team-core-ch-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  flex-wrap: wrap;
+}
+
+.team-core-ch-sep {
+  opacity: 0.5;
+}
+
+.team-core-ch-oid {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  font-family: var(--font-monospace);
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.team-core-ch-details {
+  padding: 10px 14px 12px 38px;
+  background: var(--background-secondary);
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.team-core-ch-details.is-hidden {
+  display: none;
+}
+
+.team-core-ch-details-loading {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  padding: 6px 0;
+}
+
+.team-core-ch-detail-filters {
+  margin-bottom: 8px;
+}
+
+.team-core-ch-detail-list {
+  border-radius: 8px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  overflow: hidden;
+}
+
+.team-core-ch-detail-row {
+  padding: 8px 12px;
+}
+
+.team-core-ch-detail-summary {
+  font-family: var(--font-monospace);
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Mobile Responsive Overrides for Local Changes, Commit History, Kanban */
+@media (max-width: 760px) {
+  .team-core-lc-shell {
+    width: 100%;
+    min-width: 0;
+    padding: 14px 12px 32px;
+  }
+
+  .team-core-lc-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .team-core-lc-segmented {
+    width: 100%;
+  }
+
+  .team-core-lc-seg-btn {
+    flex: 1 1 50%;
+    justify-content: center;
+    height: 34px;
+  }
+
+  .team-core-lc-row {
+    padding: 10px 10px;
+    gap: 10px;
+  }
+
+  .team-core-lc-row-main {
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .team-core-lc-undo {
+    opacity: 1;
+    height: 30px;
+    padding: 0 10px;
+    border-color: var(--background-modifier-border);
+  }
+
+  .team-core-ch-row {
+    padding: 11px 10px;
+    align-items: flex-start;
+  }
+
+  .team-core-ch-details {
+    padding: 10px 10px 12px 14px;
+  }
+
+  .team-core-ch-detail-summary {
+    display: none;
+  }
+
+  .team-core-kanban-toolbar {
+    padding: 8px 10px;
+  }
+
+  .team-core-kanban-toolbar-left,
+  .team-core-kanban-toolbar-right {
+    width: 100%;
+  }
+
+  .team-core-kanban-search-wrap {
+    width: 100%;
+  }
+
+  .team-core-kanban-search-wrap .team-core-kanban-search {
+    width: 100%;
+  }
+
+  .team-core-kanban-body {
+    padding: 10px;
+  }
+
+  .team-core-kanban-body.mode-board .team-core-kanban-lane,
+  .team-core-kanban-body.mode-board .team-core-kanban-lane.has-custom-width {
+    flex: 0 0 84vw;
+    min-width: 260px;
+  }
+
+  .team-core-kanban-card-actions {
+    opacity: 0.9;
+    pointer-events: auto;
+  }
+}
+
+.team-core-lc-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.team-core-lc-diff-btn {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  cursor: pointer;
+  opacity: 0.72;
+  transition: opacity 120ms ease, color 120ms ease, border-color 120ms ease, background-color 120ms ease;
+}
+
+.team-core-lc-row:hover .team-core-lc-diff-btn {
+  opacity: 1;
+}
+
+.team-core-lc-diff-btn:hover {
+  color: var(--text-accent);
+  border-color: var(--interactive-accent);
+  background: color-mix(in srgb, var(--interactive-accent) 10%, transparent);
+}
+
+.team-core-lc-diff-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.team-core-lc-diff-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-monospace);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.team-core-lc-diff-stats .is-added {
+  color: var(--color-green);
+}
+
+.team-core-lc-diff-stats .is-removed {
+  color: var(--text-error);
+}
+
+.team-core-lc-diff-box {
+  max-height: 64vh;
+  overflow: auto;
+  border-radius: 8px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  font-family: var(--font-monospace);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.team-core-lc-diff-line {
+  display: flex;
+  align-items: flex-start;
+  padding: 1px 10px 1px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.team-core-lc-diff-line.is-added {
+  background: color-mix(in srgb, var(--color-green) 14%, transparent);
+}
+
+.team-core-lc-diff-line.is-removed {
+  background: color-mix(in srgb, var(--color-red) 14%, transparent);
+}
+
+.team-core-lc-diff-line.is-hunk {
+  padding: 4px 12px;
+  background: var(--background-secondary);
+  color: var(--text-accent);
+  font-size: 11px;
+  border-top: 1px solid var(--background-modifier-border);
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.team-core-lc-diff-ln {
+  width: 42px;
+  padding-right: 8px;
+  text-align: right;
+  color: var(--text-faint);
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.team-core-lc-diff-sign {
+  width: 18px;
+  text-align: center;
+  font-weight: 700;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.team-core-lc-diff-line.is-added .team-core-lc-diff-sign {
+  color: var(--color-green);
+}
+
+.team-core-lc-diff-line.is-removed .team-core-lc-diff-sign {
+  color: var(--text-error);
+}
+
+.team-core-lc-diff-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-normal);
 }

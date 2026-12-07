@@ -378,6 +378,9 @@ export class SyncCoordinator {
   markFileDeleted(file: TFile): void {
     const path = normalizeVaultPath(file.path);
     if (this.internalManagedWrites.delete(path)) return;
+    // In on-demand (lazyAttachments) mode, local assets/ is a disposable cache.
+    // Missing or locally cleared cache files must never be treated as team-wide deletions.
+    if (this.settings().lazyAttachments && isAssetPath(path)) return;
     this.forgetPendingPublicMoves(path);
     if (path === MANIFEST_PATH) {
       this.fullAttachmentScanPending = true;
@@ -576,6 +579,9 @@ export class SyncCoordinator {
         .filter((path) => !relative || path === relative || path.startsWith(`${relative}/`));
       this.queuePrivatePaths(known, !known.length);
       this.schedulePrivateSync();
+      return;
+    }
+    if (this.settings().lazyAttachments && (normalized === "assets" || isAssetPath(normalized))) {
       return;
     }
     const descendants: string[] = [];
@@ -1608,14 +1614,16 @@ export class SyncCoordinator {
       const deletedManagedPaths = stagedPublicChanges
         .filter((change) => change.status === "deleted")
         .map((change) => change.path);
-      const deletedAssetPaths = [...new Set([
-        ...(this.settings().pendingDeletionPaths ?? []),
-        ...[...pendingAssets].filter((path) => !this.app.vault.getAbstractFileByPath(path))
-      ].map(normalizeVaultPath).filter(Boolean))].filter((path) => (
-        isAssetPath(path)
-        && !this.app.vault.getAbstractFileByPath(path)
-        && Boolean(manifestForDeletionCheck.files[path])
-      ));
+      const deletedAssetPaths = this.settings().lazyAttachments
+        ? []
+        : [...new Set([
+          ...(this.settings().pendingDeletionPaths ?? []),
+          ...[...pendingAssets].filter((path) => !this.app.vault.getAbstractFileByPath(path))
+        ].map(normalizeVaultPath).filter(Boolean))].filter((path) => (
+          isAssetPath(path)
+          && !this.app.vault.getAbstractFileByPath(path)
+          && Boolean(manifestForDeletionCheck.files[path])
+        ));
       let deletionCandidates = [...new Set([...deletedManagedPaths, ...deletedAssetPaths])]
         .filter((path) => !movedSourcePaths.has(path))
         .sort();
@@ -2066,9 +2074,14 @@ export class SyncCoordinator {
    */
   private async requiresAttachmentReconciliation(vault: BinaryVault): Promise<boolean> {
     const manifest = await readManifest(vault);
+    const lazy = this.settings().lazyAttachments;
     for (const [path, entry] of Object.entries(manifest.files)) {
       const file = this.app.vault.getAbstractFileByPath(path);
-      if (!(file instanceof TFile) || hashFromAssetPath(path) !== entry.sha256 || file.stat.size !== entry.size) return true;
+      if (!(file instanceof TFile)) {
+        if (lazy) continue;
+        return true;
+      }
+      if (hashFromAssetPath(path) !== entry.sha256 || file.stat.size !== entry.size) return true;
     }
     for (const file of this.app.vault.getFiles()) {
       const path = normalizeVaultPath(file.path);
@@ -2139,15 +2152,17 @@ export class SyncCoordinator {
     const vault = this.createVault();
     const manifest = await readManifest(vault);
     let next = manifest;
-    for (const path of pendingAssets) {
-      const normalized = normalizeVaultPath(path);
-      if (isAssetPath(normalized) && !(this.app.vault.getAbstractFileByPath(normalized) instanceof TFile) && next.files[normalized]) {
-        next = removeManifestEntry(next, normalized);
+    if (!this.settings().lazyAttachments) {
+      for (const path of pendingAssets) {
+        const normalized = normalizeVaultPath(path);
+        if (isAssetPath(normalized) && !(this.app.vault.getAbstractFileByPath(normalized) instanceof TFile) && next.files[normalized]) {
+          next = removeManifestEntry(next, normalized);
+        }
       }
-    }
-    if (forceFullScan) {
-      for (const path of Object.keys(next.files)) {
-        if (!(this.app.vault.getAbstractFileByPath(path) instanceof TFile)) next = removeManifestEntry(next, path);
+      if (forceFullScan) {
+        for (const path of Object.keys(next.files)) {
+          if (!(this.app.vault.getAbstractFileByPath(path) instanceof TFile)) next = removeManifestEntry(next, path);
+        }
       }
     }
     const discovered = await this.collectAttachmentCandidates(pendingNotes, pendingAssets, forceFullScan);
@@ -2828,7 +2843,9 @@ export class SyncCoordinator {
 
     while (pending.length) {
       const deferred: DeferredAttachmentDownload[] = [];
-      for (const [path, entry] of pending) {
+      const state: { abortError: Error | null } = { abortError: null };
+      const runOne = async ([path, entry]: [string, AssetManifestEntry]): Promise<void> => {
+        if (state.abortError) return;
         try {
           await materializeOne(path, entry);
           this.advanceProgress(path);
@@ -2837,18 +2854,20 @@ export class SyncCoordinator {
             this.remoteAttachmentIssues.set(path, `远端附件对象暂不可用：${path}（${entry.sha256}）`);
             this.logger.warn("Remote attachment object is missing", { path, hash: entry.sha256 });
             this.advanceProgress(path);
-            continue;
+            return;
           }
           if (!options.deferRetryableFailures || !this.isRetryableAttachmentDownloadError(error)) {
             this.logger.error("Attachment download failed", { path, hash: entry.sha256, error: String(error) });
-            throw error;
+            state.abortError ??= error instanceof Error ? error : new Error(String(error));
+            return;
           }
           deferred.push({ path, entry, error });
           deferredFailures += 1;
           if (error instanceof S3HttpError && error.status === 403) {
             distinct403Objects.add(entry.sha256);
             if (distinct403Objects.size >= FULL_IMPORT_MAX_DISTINCT_403) {
-              throw new Error(`对象存储连续拒绝读取 ${distinct403Objects.size} 个不同附件（HTTP 403）；已停止导入，请检查附件存储访问配置后重试。`);
+              state.abortError ??= new Error(`对象存储连续拒绝读取 ${distinct403Objects.size} 个不同附件（HTTP 403）；已停止导入，请检查附件存储访问配置后重试。`);
+              return;
             }
           }
           this.logger.warn("Attachment download deferred", {
@@ -2862,7 +2881,16 @@ export class SyncCoordinator {
           });
         }
         if (Platform?.isMobile) await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+      };
+
+      const regularPending = pending.filter(([, entry]) => entry.size <= S3_CHUNKED_DOWNLOAD_THRESHOLD);
+      const largePending = pending.filter(([, entry]) => entry.size > S3_CHUNKED_DOWNLOAD_THRESHOLD);
+      await runWithConcurrency(regularPending, ATTACHMENT_UPLOAD_CONCURRENCY, runOne);
+      for (const item of largePending) {
+        if (state.abortError) break;
+        await runOne(item);
       }
+      if (state.abortError) throw state.abortError;
       if (!deferred.length) break;
       if (retryRound >= retryDelays.length) {
         for (const { path, entry, error } of deferred) {
@@ -2957,6 +2985,6 @@ export class SyncCoordinator {
 
   private isOffline(error: unknown): boolean {
     const message = error instanceof Error ? error.message : String(error);
-    return /network|offline|fetch|timeout|failed to fetch|ECONN|ENOTFOUND/i.test(message);
+    return /network|offline|fetch|timeout|timed out|failed to fetch|socket hang up|net::ERR_|ECONN|ENOTFOUND|ETIMEDOUT|EPIPE|EAI_AGAIN/i.test(message);
   }
 }

@@ -3,8 +3,13 @@ import type { App, RequestUrlParam, RequestUrlResponse, TFile } from "obsidian";
 import {
   DEFAULT_INBOX_NOTE_PATH,
   deriveInboxApiBaseUrl,
+  extractNoteSections,
   formatInboxItemsMarkdown,
-  pullRemoteInboxToPrivateNote
+  formatKanbanItemsMarkdown,
+  insertInboxItemsIntoMarkdown,
+  isKanbanMarkdown,
+  pullRemoteInboxToPrivateNote,
+  resolveInboxTargetPath
 } from "../src/inbox-pull";
 
 function createMockApp() {
@@ -30,6 +35,9 @@ function createMockApp() {
       },
       append: async (f: TFile, content: string) => {
         files.set(f.path, `${files.get(f.path) ?? ""}${content}`);
+      },
+      modify: async (f: TFile, content: string) => {
+        files.set(f.path, content);
       }
     }
   } as unknown as App;
@@ -115,5 +123,86 @@ describe("Minimal QQ inbox pull (no Kanban UI)", () => {
     expect(res.pulled).toBe(0);
     expect(files.size).toBe(0);
     expect(requestImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("detects Kanban boards vs normal notes and scans columns or headings", () => {
+    const kanban = [
+      "---",
+      "",
+      "kanban-plugin: board",
+      "",
+      "---",
+      "",
+      "## 灵感",
+      "",
+      "- [ ] 已有卡片",
+      "",
+      "## 在做",
+      "",
+      "## 放弃",
+      "",
+      "%% kanban:settings",
+      "```",
+      "{\"kanban-plugin\":\"board\"}",
+      "```",
+      "%%"
+    ].join("\n");
+
+    expect(isKanbanMarkdown(kanban)).toBe(true);
+    expect(extractNoteSections(kanban)).toEqual({ isKanban: true, sections: ["灵感", "在做", "放弃"] });
+
+    const normal = "# 灵感记录\n\n## 硬件想法\n\n内容\n\n### 子主题\n\n## 软件想法\n";
+    expect(isKanbanMarkdown(normal)).toBe(false);
+    expect(extractNoteSections(normal)).toEqual({ isKanban: false, sections: ["灵感记录", "硬件想法", "子主题", "软件想法"] });
+  });
+
+  it("inserts multi-line inbox items as clean Kanban cards under the chosen column while preserving kanban settings", () => {
+    const kanban = [
+      "---",
+      "kanban-plugin: board",
+      "---",
+      "",
+      "## 灵感",
+      "",
+      "- [ ] 已有卡片",
+      "",
+      "## 在做",
+      "",
+      "- [ ] 正在做",
+      "",
+      "%% kanban:settings",
+      "```",
+      "{\"kanban-plugin\":\"board\"}",
+      "```",
+      "%%"
+    ].join("\n");
+
+    const single = formatKanbanItemsMarkdown([
+      { id: "1", text: "第一行想法\n第二行补充", tags: ["电影"], source: "qq-bot", createdAt: "2026-12-06T15:04:00Z" }
+    ]);
+    expect(single).toContain("- [ ] 第一行想法<br>第二行补充 #电影 · ");
+    expect(single).toContain("qq-bot");
+
+    const updated = insertInboxItemsIntoMarkdown(kanban, [
+      { id: "1", text: "新灵感A", tags: ["硬件"], source: "qq-bot" },
+      { id: "2", text: "新灵感B\n附注" }
+    ], "灵感");
+
+    expect(updated.indexOf("- [ ] 已有卡片")).toBeLessThan(updated.indexOf("- [ ] 新灵感A #硬件 · qq-bot"));
+    expect(updated.indexOf("- [ ] 新灵感B<br>附注")).toBeLessThan(updated.indexOf("## 在做"));
+    expect(updated).toContain("## 在做\n\n- [ ] 正在做");
+    expect(updated.trimEnd().endsWith("%%")).toBe(true);
+  });
+
+  it("inserts callouts under a selected heading in normal notes and confines target path to 私人笔记/", () => {
+    expect(resolveInboxTargetPath("公共笔记.md")).toBe(DEFAULT_INBOX_NOTE_PATH);
+    expect(resolveInboxTargetPath("私人笔记/个人看板")).toBe("私人笔记/个人看板.md");
+
+    const normal = "# 日记\n\n## 灵感\n\n已有内容\n\n## 待办\n\n- [ ] 买菜\n";
+    const updated = insertInboxItemsIntoMarkdown(normal, [
+      { id: "1", text: "测试标题插入", source: "qq" }
+    ], "灵感");
+    expect(updated.indexOf("已有内容")).toBeLessThan(updated.indexOf("测试标题插入"));
+    expect(updated.indexOf("测试标题插入")).toBeLessThan(updated.indexOf("## 待办"));
   });
 });

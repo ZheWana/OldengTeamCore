@@ -1,4 +1,4 @@
-import { ItemView, Notice, TFile, WorkspaceLeaf, setIcon } from "obsidian";
+import { ItemView, Notice, TFile, WorkspaceLeaf, setIcon, setTooltip } from "obsidian";
 import { GitRepository } from "../git";
 import type { CommitChangeDetails, CommitDocumentChange, CommitSummary, TeamCoreSettings } from "../types";
 import { createVaultAdapter } from "../vault";
@@ -9,8 +9,13 @@ import { COMMIT_HISTORY_VIEW_TYPE, consoleLogger, DASHBOARD_VIEW_TYPE } from "./
 export { COMMIT_HISTORY_VIEW_TYPE };
 
 type CommitChangeGroupId = "documents" | "attachments" | "settings" | "other";
+type CommitCategoryFilter = "all" | CommitChangeGroupId;
 
 interface CommitChangeItem {
+  category: CommitChangeGroupId;
+  badge: "A" | "M" | "D" | "S";
+  badgeClass: "is-added" | "is-modified" | "is-deleted";
+  badgeTitle: string;
   text: string;
   summary: string;
   location: string;
@@ -18,15 +23,18 @@ interface CommitChangeItem {
   muted?: boolean;
 }
 
-interface CommitChangeGroup {
-  id: CommitChangeGroupId;
-  label: string;
-  items: CommitChangeItem[];
-}
-
 export class TeamCoreCommitHistoryView extends ItemView {
   private renderRevision = 0;
-  private changeDetailsPageSize = 10;
+  private page = 0;
+  private readonly pageSize = 15;
+  private query = "";
+  private hasLoadedOnce = false;
+
+  private viewportEl: HTMLElement | null = null;
+  private resultsEl: HTMLElement | null = null;
+  private searchInputEl: HTMLInputElement | null = null;
+  private datalistEl: HTMLDataListElement | null = null;
+  private refreshBtnEl: HTMLButtonElement | null = null;
 
   constructor(
     leaf: WorkspaceLeaf,
@@ -40,312 +48,401 @@ export class TeamCoreCommitHistoryView extends ItemView {
   getDisplayText(): string { return "提交历史"; }
   getIcon(): string { return "git-commit-horizontal"; }
 
-  async onOpen(): Promise<void> { await this.render(); }
+  async onOpen(): Promise<void> {
+    this.ensureShell();
+    await this.render();
+  }
 
-  async render(): Promise<void> {
-    const renderRevision = ++this.renderRevision;
+  private ensureShell(): void {
+    if (this.resultsEl && this.viewportEl) return;
     const viewport = this.containerEl.children[1] as HTMLElement;
     viewport.empty();
     viewport.addClass("team-core-history-view");
-    const container = viewport.createDiv("team-core-history-content");
-    const header = container.createDiv("team-core-commit-history-header");
-    const title = header.createDiv();
+
+    const shell = viewport.createDiv("team-core-lc-shell");
+    const header = shell.createDiv("team-core-lc-header");
+    const title = header.createDiv("team-core-lc-title-wrap");
     title.createEl("h2", { text: "提交历史" });
-    title.createSpan({ text: "按文件筛选团队知识库的 Git 提交记录" });
-    const dashboard = header.createEl("button", { text: "返回团队看板" });
-    dashboard.addEventListener("click", () => void this.openDashboard());
+    title.createSpan({ text: "按文件筛选团队知识库的提交记录" });
+
+    const headerActions = header.createDiv("team-core-ch-header-actions");
+    const dashboardBtn = headerActions.createEl("button", { text: "团队看板", cls: "team-core-ch-dash-btn" });
+    dashboardBtn.type = "button";
+    dashboardBtn.addEventListener("click", () => void this.openDashboard());
+
+    const refresh = headerActions.createEl("button", {
+      cls: "clickable-icon team-core-lc-refresh",
+      attr: { "aria-label": "刷新提交历史" }
+    });
+    setIcon(refresh, "refresh-cw");
+    setTooltip(refresh, "刷新提交历史");
+    refresh.addEventListener("click", () => void this.render());
+
+    const searchRow = shell.createDiv("team-core-ch-search-row");
+    const searchWrap = searchRow.createDiv("team-core-ch-search-wrap");
+    const searchIcon = searchWrap.createSpan("team-core-ch-search-icon");
+    setIcon(searchIcon, "search");
+    const input = searchWrap.createEl("input", {
+      type: "search",
+      placeholder: "按文件路径或文件名筛选…",
+      cls: "team-core-ch-search-input"
+    });
+    input.setAttr("list", "team-core-commit-history-file-list");
+    const datalist = searchWrap.createEl("datalist", { attr: { id: "team-core-commit-history-file-list" } });
+
+    const searchBtn = searchRow.createEl("button", { text: "筛选", cls: "team-core-ch-search-btn" });
+    searchBtn.type = "button";
+    const clearBtn = searchRow.createEl("button", { cls: "clickable-icon team-core-ch-clear-btn", attr: { "aria-label": "清除筛选" } });
+    clearBtn.type = "button";
+    setIcon(clearBtn, "x");
+    setTooltip(clearBtn, "清除筛选");
+
+    const submitSearch = () => {
+      this.query = input.value.trim();
+      this.page = 0;
+      void this.render();
+    };
+    searchBtn.addEventListener("click", submitSearch);
+    clearBtn.addEventListener("click", () => {
+      input.value = "";
+      this.query = "";
+      this.page = 0;
+      void this.render();
+    });
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") submitSearch();
+    });
+
+    this.viewportEl = viewport;
+    this.searchInputEl = input;
+    this.datalistEl = datalist;
+    this.refreshBtnEl = refresh;
+    this.resultsEl = shell.createDiv("team-core-ch-results");
+  }
+
+  async render(): Promise<void> {
+    this.ensureShell();
+    const viewport = this.viewportEl;
+    const results = this.resultsEl;
+    if (!viewport || !results) return;
+    const renderRevision = ++this.renderRevision;
+
     const settings = this.getSettings();
     if (!settings.gitUrl) {
-      container.createEl("p", { text: "请先在插件设置中配置 Git 和 S3。" });
+      results.empty();
+      results.createDiv({ text: "请先在插件设置中导入团队配置。", cls: "team-core-lc-empty" });
       return;
     }
-    const repo = new GitRepository(createVaultAdapter(this.app.vault.adapter), settings, consoleLogger(), this.app.vault.configDir);
+
     const markdownFiles = listAuthorableMarkdownFiles(this.app.vault);
-    const filter = container.createDiv("team-core-history-filter team-core-commit-history-filter");
-    const input = filter.createEl("input", { type: "search", placeholder: "按文件路径筛选，例如 notes/readme.md" });
-    input.setAttr("list", "team-core-commit-history-file-list");
-    const datalist = filter.createEl("datalist", { attr: { id: "team-core-commit-history-file-list" } });
-    for (const file of markdownFiles) datalist.createEl("option", { attr: { value: file.path } });
-    const searchButton = filter.createEl("button", { attr: { "aria-label": "搜索文件提交历史", title: "搜索文件提交历史" } });
-    setIcon(searchButton, "search");
-    const clearButton = filter.createEl("button", { attr: { "aria-label": "清除文件筛选", title: "清除文件筛选" } });
-    setIcon(clearButton, "x");
-    const results = container.createDiv("team-core-history-results");
-    const pageSize = 10;
-    let requestId = 0;
-    const renderResults = async (page = 0): Promise<void> => {
-      const scrollTop = viewport.scrollTop;
-      const query = input.value.trim();
-      const currentRequest = ++requestId;
-      results.empty();
-      results.createEl("p", { text: query ? `正在查询提交历史（第 ${page + 1} 页）…` : `正在加载提交历史（第 ${page + 1} 页）…`, cls: "team-core-history-loading" });
-      try {
-        let filepath = query;
-        if (query && !query.includes("/")) {
-          const normalized = query.toLocaleLowerCase();
-          const matches = markdownFiles.filter((file) => file.basename.toLocaleLowerCase() === normalized || file.name.toLocaleLowerCase() === normalized);
-          if (matches.length > 1) throw new Error(`存在 ${matches.length} 个同名文件，请从候选项中选择完整路径`);
-          if (matches.length === 1) {
-            filepath = matches[0].path;
-            input.value = filepath;
-          }
-        }
-        // isomorphic-git has no offset parameter. Read one extra item to determine
-        // whether a next page exists, while keeping the initial request bounded.
-        const loaded = await repo.log(filepath || undefined, (page + 1) * pageSize + 1);
-        const filtered = loaded.slice(page * pageSize, (page + 1) * pageSize);
-        const hasNext = loaded.length > (page + 1) * pageSize;
-        if (currentRequest !== requestId || this.renderRevision !== renderRevision) return;
-        results.empty();
-        if (filepath) results.createEl("p", { text: filtered.length ? `${filepath} · 第 ${page + 1} 页` : `${filepath} · 暂无提交记录`, cls: "team-core-history-filter-result" });
-        this.renderCommitList(results, repo, filtered, page, hasNext, (nextPage) => void renderResults(nextPage));
-        window.requestAnimationFrame(() => { viewport.scrollTop = scrollTop; });
-      } catch (error) {
-        if (currentRequest !== requestId || this.renderRevision !== renderRevision) return;
-        results.empty();
-        results.createEl("p", { text: `查询失败：${error instanceof Error ? error.message : String(error)}`, cls: "team-core-history-error" });
+    if (this.datalistEl) {
+      this.datalistEl.empty();
+      for (const file of markdownFiles) {
+        this.datalistEl.createEl("option", { attr: { value: file.path } });
       }
-    };
-    searchButton.addEventListener("click", () => void renderResults());
-    clearButton.addEventListener("click", () => { input.value = ""; void renderResults(); });
-    input.addEventListener("keydown", (event) => { if (event.key === "Enter") void renderResults(); });
-    void renderResults();
+    }
+
+    if (this.refreshBtnEl) {
+      this.refreshBtnEl.disabled = true;
+      this.refreshBtnEl.addClass("is-loading");
+    }
+    if (!this.hasLoadedOnce) {
+      results.empty();
+      results.createDiv({ text: "正在加载提交历史…", cls: "team-core-lc-empty" });
+    }
+
+    const prevScrollTop = viewport.scrollTop;
+    const repo = new GitRepository(createVaultAdapter(this.app.vault.adapter), settings, consoleLogger(), this.app.vault.configDir);
+
+    try {
+      let filepath = this.query;
+      if (this.query && !this.query.includes("/")) {
+        const normalized = this.query.toLocaleLowerCase();
+        const matches = markdownFiles.filter((file) => (
+          file.basename.toLocaleLowerCase() === normalized || file.name.toLocaleLowerCase() === normalized
+        ));
+        if (matches.length > 1) throw new Error(`存在 ${matches.length} 个同名文件，请从候选项中选择完整路径`);
+        if (matches.length === 1) {
+          filepath = matches[0].path;
+          this.query = filepath;
+          if (this.searchInputEl) this.searchInputEl.value = filepath;
+        }
+      }
+
+      const loaded = await repo.log(filepath || undefined, (this.page + 1) * this.pageSize + 1);
+      const filtered = loaded.slice(this.page * this.pageSize, (this.page + 1) * this.pageSize);
+      const hasNext = loaded.length > (this.page + 1) * this.pageSize;
+      if (this.renderRevision !== renderRevision) return;
+
+      this.hasLoadedOnce = true;
+      results.empty();
+      if (filepath) {
+        results.createDiv({
+          text: filtered.length ? `筛选：${filepath} · 第 ${this.page + 1} 页` : `筛选：${filepath} · 暂无提交记录`,
+          cls: "team-core-ch-filter-status"
+        });
+      }
+      this.renderCommitFeed(results, repo, filtered, hasNext);
+      viewport.scrollTop = prevScrollTop;
+    } catch (error) {
+      if (this.renderRevision !== renderRevision) return;
+      results.empty();
+      results.createDiv({
+        text: `查询失败：${error instanceof Error ? error.message : String(error)}`,
+        cls: "team-core-lc-error"
+      });
+    } finally {
+      if (this.renderRevision === renderRevision && this.refreshBtnEl) {
+        this.refreshBtnEl.disabled = false;
+        this.refreshBtnEl.removeClass("is-loading");
+      }
+    }
   }
 
   private async openDashboard(): Promise<void> {
-    const leaf = this.app.workspace.getLeaf(true);
+    const existing = this.app.workspace.getLeavesOfType(DASHBOARD_VIEW_TYPE)[0];
+    const leaf = existing ?? this.app.workspace.getLeaf(true);
     await leaf.setViewState({ type: DASHBOARD_VIEW_TYPE, active: true });
     await this.app.workspace.revealLeaf(leaf);
   }
 
-  private renderCommitList(container: HTMLElement, repo: GitRepository, commits: CommitSummary[], page: number, hasNext: boolean, onPage: (page: number) => void): void {
+  private renderCommitFeed(container: HTMLElement, repo: GitRepository, commits: CommitSummary[], hasNext: boolean): void {
     if (!commits.length) {
-      container.createEl("p", { text: "暂无提交历史", cls: "team-core-history-empty" });
+      container.createDiv({ text: "暂无提交历史", cls: "team-core-lc-empty" });
       return;
     }
-    const wrapper = container.createDiv("team-core-commit-table-wrap");
-    const table = wrapper.createEl("table", { cls: "team-core-commit-table" });
-    const head = table.createEl("thead").createEl("tr");
-    for (const label of ["提交说明", "更新内容", "作者", "提交时间", "哈希", "类型"]) head.createEl("th", { text: label });
-    const body = table.createEl("tbody");
+
+    const card = container.createDiv("team-core-lc-card");
     const authorDisplay = this.getAuthorDisplay();
-    for (const [index, commit] of commits.entries()) {
-      const row = body.createEl("tr");
-      const message = row.createEl("td", { cls: "team-core-commit-message" });
-      message.createSpan({ text: commit.message || "无提交说明" });
-      if (page === 0 && index === 0) message.createSpan({ text: "最新", cls: "team-core-commit-latest" });
-      const changes = row.createEl("td", { cls: "team-core-commit-changes" });
-      const expand = changes.createEl("button", { cls: "team-core-commit-changes-toggle", attr: { "aria-label": `查看 ${commit.shortOid} 的更新内容`, "aria-expanded": "false" } });
-      this.setCommitChangesButton(expand, "查看更新内容", "list-tree");
-      expand.addEventListener("click", () => void this.toggleCommitChanges(repo, commit, row, message, expand));
-      row.createEl("td", { text: authorDisplay.display(commit.author), cls: "team-core-commit-author" });
-      row.createEl("td", { text: new Date(commit.timestamp).toLocaleString(), cls: "team-core-commit-date" });
-      row.createEl("td", { text: commit.shortOid, cls: "team-core-commit-oid" });
-      const type = row.createEl("td");
-      type.createSpan({ text: commit.parents.length > 1 ? "合并" : "普通", cls: commit.parents.length > 1 ? "team-core-commit-merge" : "team-core-commit-type" });
+
+    commits.forEach((commit, index) => {
+      const itemWrap = card.createDiv("team-core-ch-item");
+      const row = itemWrap.createDiv("team-core-ch-row");
+      const chevron = row.createSpan("team-core-ch-chevron");
+      setIcon(chevron, "chevron-right");
+
+      const main = row.createDiv("team-core-ch-main");
+      const topLine = main.createDiv("team-core-ch-top");
+      topLine.createSpan({ text: commit.message || "无提交说明", cls: "team-core-ch-msg" });
+      if (this.page === 0 && index === 0) {
+        topLine.createSpan({ text: "最新", cls: "team-core-ch-pill is-latest" });
+      }
+      if (commit.parents.length > 1) {
+        topLine.createSpan({ text: "合并", cls: "team-core-ch-pill is-merge" });
+      }
+
+      const metaLine = main.createDiv("team-core-ch-meta");
+      metaLine.createSpan({ text: authorDisplay.display(commit.author), cls: "team-core-ch-author" });
+      metaLine.createSpan({ text: "·", cls: "team-core-ch-sep" });
+      metaLine.createSpan({ text: this.formatTime(commit.timestamp), cls: "team-core-ch-time" });
+
+      row.createSpan({ text: commit.shortOid, cls: "team-core-ch-oid" });
+
+      let detailsEl: HTMLElement | null = null;
+      let loading = false;
+      row.addEventListener("click", () => {
+        if (loading) return;
+        if (detailsEl) {
+          const nextHidden = !detailsEl.hasClass("is-hidden");
+          detailsEl.toggleClass("is-hidden", nextHidden);
+          itemWrap.toggleClass("is-expanded", !nextHidden);
+          setIcon(chevron, nextHidden ? "chevron-right" : "chevron-down");
+          return;
+        }
+        loading = true;
+        itemWrap.addClass("is-expanded");
+        setIcon(chevron, "chevron-down");
+        detailsEl = itemWrap.createDiv("team-core-ch-details");
+        detailsEl.createDiv({ text: "正在读取变更详情…", cls: "team-core-ch-details-loading" });
+
+        void repo.commitChanges(commit.oid).then((changes) => {
+          if (!detailsEl) return;
+          detailsEl.empty();
+          this.renderCommitDetails(detailsEl, changes);
+        }).catch((error) => {
+          if (!detailsEl) return;
+          detailsEl.empty();
+          detailsEl.createDiv({
+            text: `无法读取更新内容：${error instanceof Error ? error.message : String(error)}`,
+            cls: "team-core-lc-error"
+          });
+        }).finally(() => {
+          loading = false;
+        });
+      });
+    });
+
+    if (this.page > 0 || hasNext) {
+      const pager = container.createDiv("team-core-lc-pager");
+      const first = pager.createEl("button", { text: "首页" });
+      first.disabled = this.page === 0;
+      first.addEventListener("click", () => { this.page = 0; void this.render(); });
+
+      const prev = pager.createEl("button", { text: "上一页" });
+      prev.disabled = this.page === 0;
+      prev.addEventListener("click", () => { this.page -= 1; void this.render(); });
+
+      pager.createSpan({ text: `第 ${this.page + 1} 页` });
+
+      const next = pager.createEl("button", { text: "下一页" });
+      next.disabled = !hasNext;
+      next.addEventListener("click", () => { this.page += 1; void this.render(); });
     }
-    const pagination = container.createDiv("team-core-pagination");
-    const first = pagination.createEl("button", { attr: { "aria-label": "跳转到首页", title: "跳转到首页" } });
-    setIcon(first, "chevrons-left");
-    first.disabled = page === 0;
-    first.addEventListener("click", () => onPage(0));
-    const previous = pagination.createEl("button", { attr: { "aria-label": "上一页", title: "上一页" } });
-    setIcon(previous, "chevron-left");
-    previous.disabled = page === 0;
-    previous.addEventListener("click", () => onPage(page - 1));
-    pagination.createSpan({ text: `第 ${page + 1} 页`, cls: "team-core-pagination-label" });
-    const next = pagination.createEl("button", { attr: { "aria-label": "下一页", title: "下一页" } });
-    setIcon(next, "chevron-right");
-    next.disabled = !hasNext;
-    next.addEventListener("click", () => onPage(page + 1));
   }
 
-  private async toggleCommitChanges(repo: GitRepository, commit: CommitSummary, row: HTMLTableRowElement, message: HTMLElement, button: HTMLButtonElement): Promise<void> {
-    const existing = row.nextElementSibling;
-    if (existing?.classList.contains("team-core-commit-changes-row")) {
-      existing.remove();
-      this.setCommitChangesButton(button, "查看更新内容", "list-tree");
-      button.setAttr("aria-expanded", "false");
+  private renderCommitDetails(container: HTMLElement, changes: CommitChangeDetails): void {
+    const allItems = this.collectChangeItems(changes);
+    if (!allItems.length) {
+      container.createDiv({ text: "本次提交没有记录到文件变更。", cls: "team-core-ch-details-loading" });
       return;
     }
-    const detailRow = row.parentElement?.createEl("tr");
-    if (!detailRow) return;
-    row.insertAdjacentElement("afterend", detailRow);
-    detailRow.addClass("team-core-commit-changes-row");
-    const detail = detailRow.createEl("td", { attr: { colspan: "6" } });
-    detail.createSpan({ text: "正在读取更新内容…", cls: "team-core-commit-changes-loading" });
-    button.disabled = true;
-    button.setAttr("aria-expanded", "true");
-    try {
-      const changes = await repo.commitChanges(commit.oid);
-      detail.empty();
-      this.renderCommitChanges(detail, changes);
-      this.renderCommitTypeIndicators(message, changes);
-      this.setCommitChangesButton(button, "收起更新内容", "chevron-up");
-    } catch (error) {
-      detail.empty();
-      detail.createSpan({ text: `无法读取更新内容：${error instanceof Error ? error.message : String(error)}`, cls: "team-core-commit-changes-error" });
-    } finally {
-      button.disabled = false;
-    }
-  }
 
-  private renderCommitChanges(container: HTMLElement, changes: CommitChangeDetails): void {
-    const groups = this.commitChangeGroups(changes);
-    const tabs = container.createDiv("team-core-commit-change-tabs");
-    const tableArea = container.createDiv("team-core-commit-change-table-area");
-    let active = groups.find((group) => group.items.length > 0) ?? groups[0];
-    let page = 0;
-    const tabButtons = new Map<CommitChangeGroupId, HTMLButtonElement>();
+    const categories: Array<{ id: CommitCategoryFilter; label: string; count: number }> = [
+      { id: "all", label: "全部", count: allItems.length },
+      { id: "documents", label: "文档", count: allItems.filter((i) => i.category === "documents").length },
+      { id: "attachments", label: "附件", count: allItems.filter((i) => i.category === "attachments").length },
+      { id: "settings", label: "设置", count: allItems.filter((i) => i.category === "settings").length },
+      { id: "other", label: "其他", count: allItems.filter((i) => i.category === "other").length }
+    ];
 
-    const renderTable = (): void => {
-      tableArea.empty();
-      for (const [id, button] of tabButtons) {
-        const selected = id === active.id;
-        button.classList.toggle("is-active", selected);
-        button.setAttr("aria-selected", String(selected));
+    let activeCat: CommitCategoryFilter = "all";
+    const filterBar = container.createDiv("team-core-lc-filters team-core-ch-detail-filters");
+    const listWrap = container.createDiv("team-core-ch-detail-list");
+
+    const renderList = () => {
+      filterBar.empty();
+      for (const cat of categories) {
+        if (cat.id !== "all" && cat.count === 0) continue;
+        const btn = filterBar.createEl("button", {
+          cls: `team-core-lc-filter${activeCat === cat.id ? " is-active" : ""}`
+        });
+        btn.type = "button";
+        btn.createSpan({ text: cat.label });
+        btn.createSpan({ text: String(cat.count), cls: "team-core-lc-chip-count" });
+        btn.addEventListener("click", () => {
+          activeCat = cat.id;
+          renderList();
+        });
       }
-      if (!active.items.length) {
-        tableArea.createEl("p", { text: `本次提交没有${active.label}。`, cls: "team-core-commit-change-empty" });
-        return;
-      }
-      const pageCount = Math.ceil(active.items.length / this.changeDetailsPageSize);
-      page = Math.min(page, pageCount - 1);
-      const start = page * this.changeDetailsPageSize;
-      const visible = active.items.slice(start, start + this.changeDetailsPageSize);
-      const meta = tableArea.createDiv("team-core-commit-change-table-meta");
-      meta.createSpan({ text: `共 ${active.items.length} 项` });
-      const pageSize = meta.createEl("select", { attr: { "aria-label": "每页显示条数", title: "每页显示条数" } });
-      for (const size of [10, 25, 50]) pageSize.createEl("option", { text: `${size} 条/页`, value: String(size) });
-      pageSize.value = String(this.changeDetailsPageSize);
-      pageSize.addEventListener("change", () => {
-        this.changeDetailsPageSize = Number(pageSize.value);
-        page = 0;
-        renderTable();
-      });
-      const table = tableArea.createEl("table", { cls: "team-core-commit-change-table" });
-      const head = table.createEl("thead").createEl("tr");
-      head.createEl("th", { text: "更新内容" });
-      head.createEl("th", { text: "变更概览" });
-      head.createEl("th", { text: "位置" });
-      const body = table.createEl("tbody");
+
+      listWrap.empty();
+      const visible = activeCat === "all" ? allItems : allItems.filter((i) => i.category === activeCat);
       for (const item of visible) {
-        const row = body.createEl("tr");
-        const content = row.createEl("td", { cls: "team-core-commit-change-content" });
+        const row = listWrap.createDiv("team-core-lc-row team-core-ch-detail-row");
+        const badge = row.createSpan({ cls: `team-core-lc-badge ${item.badgeClass}`, text: item.badge });
+        setTooltip(badge, item.badgeTitle);
+
+        const main = row.createDiv("team-core-lc-row-main");
         if (item.documentPath) {
-          const link = content.createSpan({ text: item.text, cls: "team-core-commit-change-link", attr: { role: "link", tabindex: "0", title: item.documentPath } });
-          link.addEventListener("click", () => void this.openChangedDocument(item.documentPath!));
-          link.addEventListener("keydown", (event) => {
-            if (event.key !== "Enter" && event.key !== " ") return;
-            event.preventDefault();
-            void this.openChangedDocument(item.documentPath!);
+          const docPath = item.documentPath;
+          const link = main.createEl("a", {
+            text: item.text,
+            cls: `team-core-lc-name is-link${item.muted ? " is-deleted" : ""}`,
+            href: "#"
           });
-        } else content.createSpan({ text: item.text, cls: item.muted ? "is-muted" : "" });
-        row.createEl("td", { text: item.summary, cls: item.muted ? "is-muted" : "" });
-        row.createEl("td", { text: item.location, cls: "team-core-commit-change-location" });
-      }
-      if (pageCount > 1) {
-        const pagination = tableArea.createDiv("team-core-commit-change-pagination");
-        this.createCommitChangePageButton(pagination, "跳转到第一页", "chevrons-left", page === 0, () => { page = 0; renderTable(); });
-        this.createCommitChangePageButton(pagination, "上一页", "chevron-left", page === 0, () => { page--; renderTable(); });
-        pagination.createSpan({ text: `${page + 1} / ${pageCount}`, cls: "team-core-commit-change-page-label" });
-        this.createCommitChangePageButton(pagination, "下一页", "chevron-right", page >= pageCount - 1, () => { page++; renderTable(); });
-        this.createCommitChangePageButton(pagination, "跳转到最后一页", "chevrons-right", page >= pageCount - 1, () => { page = pageCount - 1; renderTable(); });
+          link.addEventListener("click", (event) => {
+            event.preventDefault();
+            void this.openChangedDocument(docPath);
+          });
+        } else {
+          main.createSpan({ text: item.text, cls: `team-core-lc-name${item.muted ? " is-deleted" : ""}` });
+        }
+        if (item.location) {
+          main.createSpan({ text: item.location, cls: "team-core-lc-path" });
+        }
+
+        row.createSpan({ text: item.summary, cls: "team-core-ch-detail-summary" });
       }
     };
 
-    for (const group of groups) {
-      const tab = tabs.createEl("button", { cls: "team-core-commit-change-tab", attr: { role: "tab", "aria-selected": "false" } });
-      const icon = tab.createSpan("team-core-commit-change-tab-icon");
-      setIcon(icon, group.id === "documents" ? "files" : group.id === "attachments" ? "paperclip" : group.id === "settings" ? "sliders-horizontal" : "ellipsis");
-      tab.createSpan({ text: group.label });
-      tab.createSpan({ text: String(group.items.length), cls: "team-core-commit-change-count" });
-      tab.disabled = group.items.length === 0;
-      tab.addEventListener("click", () => {
-        active = group;
-        page = 0;
-        renderTable();
+    renderList();
+  }
+
+  private collectChangeItems(changes: CommitChangeDetails): CommitChangeItem[] {
+    const items: CommitChangeItem[] = [];
+    const docByPath = new Map(changes.documentChanges.map((c) => [c.path, c]));
+
+    for (const change of changes.documentChanges) {
+      const badge = change.status === "added" ? "A" : change.status === "deleted" ? "D" : "M";
+      const badgeClass = change.status === "added" ? "is-added" : change.status === "deleted" ? "is-deleted" : "is-modified";
+      const badgeTitle = change.status === "added" ? "新增文档" : change.status === "deleted" ? "删除文档" : "修改文档";
+      items.push({
+        category: "documents",
+        badge,
+        badgeClass,
+        badgeTitle,
+        text: this.documentLabel(change.path),
+        summary: this.documentChangeSummary(change),
+        location: this.documentLocation(change.path),
+        documentPath: change.status === "deleted" ? undefined : change.path,
+        muted: change.status === "deleted"
       });
-      tabButtons.set(group.id, tab);
     }
-    renderTable();
-  }
 
-  private setCommitChangesButton(button: HTMLButtonElement, label: string, icon: string): void {
-    button.empty();
-    button.setAttr("aria-label", label);
-    button.setAttr("title", label);
-    setIcon(button, icon);
-  }
+    for (const path of changes.attachmentDocumentPaths) {
+      const isDeleted = docByPath.get(path)?.status === "deleted";
+      items.push({
+        category: "attachments",
+        badge: "M",
+        badgeClass: "is-modified",
+        badgeTitle: "附件引用变更",
+        text: `${this.documentLabel(path)}（附件）`,
+        summary: "附件引用更新",
+        location: this.documentLocation(path),
+        documentPath: isDeleted ? undefined : path,
+        muted: isDeleted
+      });
+    }
 
-  private createCommitChangePageButton(container: HTMLElement, label: string, icon: string, disabled: boolean, onClick: () => void): HTMLButtonElement {
-    const button = container.createEl("button", { attr: { "aria-label": label, title: label } });
-    setIcon(button, icon);
-    button.disabled = disabled;
-    button.addEventListener("click", onClick);
-    return button;
-  }
-
-  private commitChangeGroups(changes: CommitChangeDetails): CommitChangeGroup[] {
-    const documents: CommitChangeItem[] = changes.documentChanges.map((change) => ({
-      text: `更改 ${this.documentLabel(change.path)}`,
-      summary: this.documentChangeSummary(change),
-      location: this.documentLocation(change.path),
-      documentPath: change.path
-    }));
-    const documentChangeByPath = new Map(changes.documentChanges.map((change) => [change.path, change]));
-    const attachments: CommitChangeItem[] = changes.attachmentDocumentPaths.map((path) => ({
-      text: `更改 ${this.documentLabel(path)} 附件`,
-      summary: "关联文档中的附件引用发生变化",
-      location: this.documentLocation(path),
-      documentPath: path,
-      muted: documentChangeByPath.get(path)?.status === "deleted"
-    }));
-    const settings: CommitChangeItem[] = [
-      ...changes.pluginChanges.map((plugin) => ({
-        text: `更改 ${plugin.name} 设置`,
-        summary: `${plugin.version ? `版本 ${plugin.version} · ` : ""}涉及 ${plugin.changedFileCount} 个文件`,
+    for (const plugin of changes.pluginChanges) {
+      items.push({
+        category: "settings",
+        badge: "S",
+        badgeClass: "is-modified",
+        badgeTitle: "公共插件变更",
+        text: `${plugin.name} 插件设置`,
+        summary: `${plugin.version ? `v${plugin.version} · ` : ""}${plugin.changedFileCount} 个文件`,
         location: "公共插件"
-      })),
-      ...(changes.sharedPluginStateChanged ? [{ text: "更改公共插件启用状态", summary: "团队共享的启用状态已调整", location: "公共插件" }] : []),
-      ...(changes.sharedPluginRulesChanged ? [{ text: "更改公共插件同步规则", summary: "共享插件白名单规则已调整", location: "同步配置" }] : []),
-      ...(changes.fileAuthorsChanged ? [{ text: "更改文件作者归属", summary: "文档作者归属记录已调整", location: "同步配置" }] : [])
-    ];
-    const other: CommitChangeItem[] = [
-      ...(changes.hasUnassociatedAttachmentChanges ? [{ text: "更改附件（未关联文档）", summary: "未在本次变更的文档中找到引用", location: "附件区", muted: true }] : []),
-      ...(changes.hasOtherChanges ? [{ text: "更改团队同步元数据", summary: "不属于文档、附件或公共插件的同步变更", location: "同步配置", muted: true }] : [])
-    ];
-    return [
-      { id: "documents", label: "文档更改", items: documents },
-      { id: "attachments", label: "附件更改", items: attachments },
-      { id: "settings", label: "设置更改", items: settings },
-      { id: "other", label: "其他改动", items: other }
-    ];
+      });
+    }
+    if (changes.sharedPluginStateChanged) {
+      items.push({ category: "settings", badge: "S", badgeClass: "is-modified", badgeTitle: "配置变更", text: "公共插件启用状态", summary: "团队共享启用状态调整", location: "公共插件" });
+    }
+    if (changes.sharedPluginRulesChanged) {
+      items.push({ category: "settings", badge: "S", badgeClass: "is-modified", badgeTitle: "配置变更", text: "公共插件白名单规则", summary: "共享白名单调整", location: "同步配置" });
+    }
+    if (changes.fileAuthorsChanged) {
+      items.push({ category: "settings", badge: "S", badgeClass: "is-modified", badgeTitle: "作者归属", text: "文件作者归属", summary: "作者记录调整", location: "同步配置" });
+    }
+    if (changes.hasUnassociatedAttachmentChanges) {
+      items.push({ category: "other", badge: "M", badgeClass: "is-modified", badgeTitle: "附件变更", text: "未关联文档的附件变更", summary: "附件清单调整", location: "附件区", muted: true });
+    }
+    if (changes.hasOtherChanges) {
+      items.push({ category: "other", badge: "M", badgeClass: "is-modified", badgeTitle: "元数据变更", text: "团队同步元数据", summary: "其他同步变更", location: "同步配置", muted: true });
+    }
+
+    return items;
   }
 
-  private renderCommitTypeIndicators(container: HTMLElement, changes: CommitChangeDetails): void {
-    container.querySelector(".team-core-commit-type-indicators")?.remove();
-    const indicator = container.createSpan("team-core-commit-type-indicators");
-    for (const group of this.commitChangeGroups(changes)) {
-      if (!group.items.length) continue;
-      const item = indicator.createSpan({ cls: "team-core-commit-type-indicator", attr: { title: `${group.label}：${group.items.length} 项`, "aria-label": `${group.label}：${group.items.length} 项` } });
-      setIcon(item, group.id === "documents" ? "file-text" : group.id === "attachments" ? "paperclip" : group.id === "settings" ? "sliders-horizontal" : "ellipsis");
-      item.createSpan({ text: String(group.items.length) });
-    }
+  private formatTime(timestamp: number): string {
+    const d = new Date(timestamp);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
   private documentChangeSummary(change: CommitDocumentChange): string {
-    if (change.status === "added") return `新增 · ${change.currentLineCount ?? 0} 行`;
-    if (change.status === "deleted") return `删除 · 原 ${change.previousLineCount ?? 0} 行`;
+    if (change.status === "added") return `+${change.currentLineCount ?? 0} 行`;
+    if (change.status === "deleted") return `-${change.previousLineCount ?? 0} 行`;
     const previous = change.previousLineCount ?? 0;
     const current = change.currentLineCount ?? 0;
     const delta = current - previous;
-    return `修改 · ${previous} -> ${current} 行${delta === 0 ? "" : `（${delta > 0 ? "+" : ""}${delta}）`}`;
+    if (delta === 0) return `${current} 行`;
+    return `${current} 行 (${delta > 0 ? "+" : ""}${delta})`;
   }
 
   private documentLocation(path: string): string {
     const parent = path.split("/").slice(0, -1).join("/");
-    return parent || "根目录";
+    return parent || "";
   }
 
   private async openChangedDocument(path: string): Promise<void> {

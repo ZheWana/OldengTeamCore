@@ -77,7 +77,12 @@ Oldeng Team Core 使用 Git 同步 Markdown 笔记与团队插件配置，使用
 ### 端到端加密配置与灵感拉取
 
 - **服务器加密配置**：支持在客户端通过 `PBKDF2-SHA256 + AES-256-GCM` 端到端加密推送或拉取团队配置，服务器不接触明文凭据，拉取时保留各自本机用户名、自动同步与 AI 开关。
-- **极简灵感拉取**：若部署了伴随服务（如 QQ 机器人信箱），插件会在启动、每 5 分钟、切回窗口、手动同步及命令面板触发时，自动将新灵感以干净的 Callout 追加到 `私人笔记/灵感收件箱.md` 并向服务器确认。
+- **可配置灵感收件箱**：若部署了伴随服务（如 QQ 机器人信箱），插件会在启动、每 5 分钟、切回窗口、手动同步及命令面板触发时自动拉取新灵感。支持在设置中选择 `私人笔记/` 下的任意目标笔记并自动扫描其看板列或标题：普通笔记按 Callout 追加到指定标题下或文末，看板文件自动按卡片格式插入选定列并保留看板配置块。
+
+### 知识库导图与 Markdown 看板
+
+- **知识库导图**：内置原生 SVG 思维导图视图，支持鼠标中心缩放、60fps 平移、实时搜索定位、右键聚焦任意专题目录分支，以及一键切换是否显示 `私人笔记/`。
+- **Markdown 看板视图**：基于纯 Markdown 文件（兼容 `kanban-plugin:` 与 `team-core-board:` frontmatter），支持 **看板（Board）/ 列表（List）/ 表格（Table）** 三种形态一键切换与「以 Markdown 原文打开」；内置跨列拖拽排序、原生 Markdown 卡片渲染、`#标签` 胶囊筛选、归档已完成卡片、一键拉取灵感，以及将卡片转为独立笔记并自动回填 `[[链接]]`。
 
 ### 公共插件
 
@@ -164,6 +169,10 @@ npm run check
 发布版本必须提供 `.github/release-notes/<版本>.md`。推送与 `manifest.json` 完全一致且不带 `v` 前缀的标签后，GitHub Actions 会验证并发布 `main.js`、`manifest.json` 和 `styles.css`。
 
 完整更新记录见 [CHANGELOG.md](./CHANGELOG.md)。参与开发前请阅读 [CONTRIBUTING.md](./CONTRIBUTING.md)，安全问题请参阅 [SECURITY.md](./SECURITY.md)。
+
+## 致谢与参考
+
+- 内置的 Markdown 看板功能参考并兼容了开源项目 [obsidian-kanban](https://github.com/community-archive/obsidian-kanban)（MIT License）的 Markdown 看板格式与交互理念，采用零外部依赖的 TypeScript 重新实现，并与本插件的私人笔记及灵感收件箱深度整合。
 
 ## 许可证
 

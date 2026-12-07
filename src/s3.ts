@@ -377,7 +377,23 @@ export class S3Transport {
     delete headers.host;
     const request: RequestUrlParam = { url, method, headers, body, throw: false };
     this.logger.debug(`${method} S3 object`, { key, size: body?.byteLength });
-    const response = await requestUrl(request);
+    const maxAttempts = method === "GET" || method === "HEAD" ? 3 : 1;
+    let response!: Awaited<ReturnType<typeof requestUrl>>;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        response = await requestUrl(request);
+        break;
+      } catch (error) {
+        if (attempt >= maxAttempts || !isTransientS3TransportError(error)) throw error;
+        this.logger.warn(`${method} S3 transient transport error; retrying`, {
+          key,
+          attempt,
+          maxAttempts,
+          error: String(error)
+        });
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 250 * attempt));
+      }
+    }
     const responseHeaders: Record<string, string> = {};
     for (const [name, value] of Object.entries(response.headers ?? {})) responseHeaders[name.toLowerCase()] = String(value);
     return { status: response.status, headers: responseHeaders, arrayBuffer: response.arrayBuffer };
@@ -402,6 +418,11 @@ export class S3Transport {
       ?? xmlTagText(body, "RequestId");
     return new S3HttpError(method, key, response.status, serviceCode, requestId);
   }
+}
+
+function isTransientS3TransportError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /net::ERR_CONNECTION_CLOSED|net::ERR_CONNECTION_RESET|net::ERR_EMPTY_RESPONSE|net::ERR_HTTP2_PROTOCOL_ERROR|net::ERR_TIMED_OUT|socket hang up|ECONNRESET|EPIPE|ETIMEDOUT/i.test(message);
 }
 
 function compareAscii(left: string, right: string): number {

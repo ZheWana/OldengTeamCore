@@ -1,11 +1,11 @@
-import { ButtonComponent, MarkdownView, Modal, Notice, Platform, Plugin, TFile, TFolder, type App } from "obsidian";
+import { ButtonComponent, FuzzySuggestModal, MarkdownView, Modal, Notice, Platform, Plugin, TFile, TFolder, WorkspaceLeaf, setIcon, setTooltip, type App, type FuzzyMatch } from "obsidian";
 import { DEFAULT_SETTINGS, type SyncSnapshot, type TeamCoreSettings } from "./types";
 import { mergeSettings } from "./config";
 import { DiagnosticsModal } from "./diagnostics-ui";
 import { parseLogEntries, PluginLogger, type LogEntry } from "./logger";
 import { SyncCoordinator, type RemoteDeletionDecision, type RemoteDeletionGroups } from "./sync";
 import type { PublicWorktreeChange } from "./git";
-import { COMMIT_HISTORY_VIEW_TYPE, DASHBOARD_VIEW_TYPE, LOCAL_CHANGES_VIEW_TYPE, TeamCoreCommitHistoryView, TeamCoreDashboardView, TeamCoreLocalChangesView, TeamCoreSettingTab, TeamCoreToolsModal, type TeamCoreToolItem } from "./ui";
+import { COMMIT_HISTORY_VIEW_TYPE, DASHBOARD_VIEW_TYPE, KANBAN_VIEW_TYPE, LOCAL_CHANGES_VIEW_TYPE, MINDMAP_VIEW_TYPE, TeamCoreCommitHistoryView, TeamCoreDashboardView, TeamCoreKanbanView, TeamCoreLocalChangesView, TeamCoreMindmapView, TeamCoreSettingTab, TeamCoreToolsModal, type TeamCoreToolItem } from "./ui";
 import { ConflictEditorModal } from "./conflict-ui";
 import { requestConfirmation, requestDeletionConfirmation, type DeletionRestoreItem } from "./confirm";
 import { createVaultAdapter, isHiddenAssetsFolderPath, isPrivatePath } from "./vault";
@@ -18,6 +18,8 @@ import { QuickAuthorModal } from "./quick-author-modal";
 import { LocalAiBridgeServer, type AiBridgeRuntimeInfo } from "./ai-bridge";
 import { AGENTS_MD_PATH, CLAUDE_MD_PATH, PROJECT_MCP_CONFIG_PATH, syncAiWorkspaceFiles } from "./ai-workspace";
 import { pullRemoteInboxToPrivateNote } from "./inbox-pull";
+import { createDefaultKanbanMarkdown, isKanbanBoardFrontmatter } from "./kanban-parser";
+import { tryExpandWikiLinkToFolderOnTab, WikiLinkCreateSuggest } from "./wikilink-create-suggest";
 
 function createInstallationId(): string {
   const bytes = new Uint8Array(24);
@@ -135,15 +137,78 @@ export default class TeamCorePlugin extends Plugin {
     this.registerView(LOCAL_CHANGES_VIEW_TYPE, (leaf) => new TeamCoreLocalChangesView(
       leaf,
       () => this.coordinator.getLocalChangeSnapshot(),
-      (item) => this.coordinator.discardLocalChange(item)
+      (item) => this.coordinator.discardLocalChange(item),
+      (path) => this.readHeadText(path)
     ));
+    this.registerView(MINDMAP_VIEW_TYPE, (leaf) => new TeamCoreMindmapView(leaf));
+    this.registerView(KANBAN_VIEW_TYPE, (leaf) => new TeamCoreKanbanView(leaf, {
+      onOpenAsMarkdown: async (targetLeaf) => this.openKanbanLeafAsMarkdown(targetLeaf),
+      onPullInbox: async () => this.pullQqInbox(true)
+    }));
+    const createSuggest = new WikiLinkCreateSuggest(this.app);
+    this.registerEditorSuggest(createSuggest);
+    // Prioritize ahead of Obsidian's built-in [[ suggestor ONLY when no existing note matches
+    // (onTrigger returns null whenever any existing note matches, keeping native suggest untouched).
+    const suggestMgr = (this.app.workspace as unknown as { editorSuggest?: { suggests?: unknown[] } }).editorSuggest;
+    if (Array.isArray(suggestMgr?.suggests)) {
+      const idx = suggestMgr.suggests.indexOf(createSuggest);
+      if (idx > 0) {
+        suggestMgr.suggests.splice(idx, 1);
+        suggestMgr.suggests.unshift(createSuggest);
+      }
+    }
+    this.registerDomEvent(document, "keydown", (event: KeyboardEvent) => {
+      if (event.key !== "Tab" || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return;
+      const suggestEl = document.querySelector<HTMLElement>(".suggestion-container");
+      if (suggestEl && suggestEl.offsetParent !== null && suggestEl.getBoundingClientRect().height > 0) return;
+      const editor = this.app.workspace.activeEditor?.editor;
+      if (!editor) return;
+      if (tryExpandWikiLinkToFolderOnTab(this.app, editor)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    }, true);
+    this.addRibbonIcon("git-fork", "打开知识库导图", () => void this.openMindmap());
+    this.addRibbonIcon("kanban", "打开看板", () => void this.openKanban());
     this.addCommand({ id: "sync-now", name: "立即同步", callback: () => void this.handleSyncAction() });
     this.addCommand({ id: "clone-remote", name: "从远端知识库导入", callback: () => void this.confirmClone() });
     this.addCommand({ id: "pull-qq-inbox", name: "拉取灵感收件箱", callback: () => void this.pullQqInbox(true) });
+    this.addCommand({ id: "open-kanban", name: "打开看板", callback: () => void this.openKanban() });
+    this.addCommand({ id: "open-mindmap", name: "打开知识库导图", callback: () => void this.openMindmap() });
     this.addCommand({ id: "open-dashboard", name: "打开团队看板", callback: () => void this.openDashboard() });
     this.addCommand({ id: "open-local-changes", name: "打开本地修改", callback: () => void this.openLocalChanges() });
     this.addCommand({ id: "open-commit-history", name: "打开提交历史", callback: () => void this.openCommitHistory() });
     this.addCommand({ id: "open-tools-menu", name: "更多工具与高级操作…", callback: () => this.openToolsMenu() });
+    this.registerEvent(this.app.workspace.on("file-open", (file) => {
+      if (file instanceof TFile) {
+        void this.maybeOpenFileAsKanban(file);
+        window.requestAnimationFrame(() => void this.maybeOpenFileAsKanban(file));
+      }
+      this.refreshKanbanHeaderButtons();
+    }));
+    this.registerEvent(this.app.workspace.on("active-leaf-change", (leaf) => {
+      if (leaf?.view instanceof MarkdownView && leaf.view.file) {
+        void this.maybeOpenFileAsKanban(leaf.view.file, leaf);
+      }
+      this.refreshKanbanHeaderButtons();
+    }));
+    this.registerEvent(this.app.workspace.on("layout-change", () => {
+      this.refreshKanbanHeaderButtons();
+    }));
+    this.registerEvent(this.app.metadataCache.on("changed", () => {
+      this.refreshKanbanHeaderButtons();
+    }));
+    this.app.workspace.onLayoutReady(() => {
+      this.refreshKanbanHeaderButtons();
+    });
+    this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
+      if (!(file instanceof TFile) || file.extension !== "md") return;
+      const isBoard = this.isKanbanFileByCache(file);
+      menu.addItem((item) => item
+        .setTitle(isBoard ? "用看板视图打开" : "转为看板视图打开")
+        .setIcon("kanban")
+        .onClick(() => void this.openFileInKanban(file)));
+    }));
     this.registerEvent(this.app.vault.on("modify", (file) => {
       if (!(file instanceof TFile)) return;
       if (file.path === FILE_AUTHORS_PATH) this.invalidateFileAuthors();
@@ -207,6 +272,7 @@ export default class TeamCorePlugin extends Plugin {
     this.mobileSyncProgressOpenTimer = undefined;
     this.coordinator?.stop();
     void this.aiBridge?.stop();
+    document.querySelectorAll(".team-core-switch-kanban-action").forEach((el) => el.remove());
   }
 
   async saveSettings(): Promise<void> {
@@ -601,6 +667,8 @@ export default class TeamCorePlugin extends Plugin {
   openToolsMenu(): void {
     const items: TeamCoreToolItem[] = [
       { category: "冲突与恢复", label: "解决同步冲突", description: "和队友改到同一段话时，点这里并排对比选择保留哪个版本", keywords: "conflict", run: () => void this.openConflictEditor() },
+      { category: "视图与看板", label: "将当前笔记转为看板视图", description: "为当前打开的任意 Markdown 笔记启用看板视图（可随时切回原文）", keywords: "kanban convert board", run: () => void this.convertActiveNoteToKanban() },
+      { category: "视图与看板", label: "新建空白看板", description: "在私人笔记目录新建一个包含灵感/在做/维护/放弃四列的看板", keywords: "kanban board new", run: () => void this.createNewKanbanBoard() },
       { category: "冲突与恢复", label: "重置本地并重新同步", description: "本地改乱想重来时用：清空本机公共笔记并从云端重拉（不动私人笔记）", keywords: "reset overwrite", run: () => void this.confirmRemoteOverwrite() },
       { category: "附件", label: "下载全部远端附件", description: "把云端所有历史图片和附件一次性下载到本机，方便离线浏览", keywords: "attachment download", run: () => void this.downloadAllRemoteAttachments() },
       { category: "附件", label: "规范化全部附件", description: "批量整理所有公共图片名称与链接（仅在初次迁移或图片乱了时使用）", keywords: "normalize", run: () => void this.normalizeAllAttachments() },
@@ -658,6 +726,201 @@ export default class TeamCorePlugin extends Plugin {
     }
   }
 
+  async openKanban(): Promise<void> {
+    const active = this.app.workspace.getActiveFile();
+    if (active && active.extension === "md") {
+      const content = await this.app.vault.cachedRead(active);
+      if (isKanbanBoardFrontmatter(content)) {
+        await this.openFileInKanban(active);
+        return;
+      }
+    }
+
+    const boardFiles: TFile[] = [];
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      if (this.isKanbanFileByCache(file)) boardFiles.push(file);
+    }
+    boardFiles.sort((a, b) => b.stat.mtime - a.stat.mtime);
+
+    interface BoardPickerOption {
+      kind: "file" | "convert-active" | "create-new";
+      label: string;
+      desc: string;
+      file?: TFile;
+    }
+
+    const options: BoardPickerOption[] = boardFiles.map((file) => ({
+      kind: "file",
+      label: file.basename,
+      desc: file.path,
+      file
+    }));
+    if (active && active.extension === "md") {
+      options.push({
+        kind: "convert-active",
+        label: `将当前笔记转为看板：${active.basename}`,
+        desc: active.path,
+        file: active
+      });
+    }
+    options.push({
+      kind: "create-new",
+      label: "新建空白看板",
+      desc: `在 ${PRIVATE_FOLDER}/ 中创建一个新的看板笔记`
+    });
+
+    class KanbanPickerModal extends FuzzySuggestModal<BoardPickerOption> {
+      constructor(app: App, private readonly items: BoardPickerOption[], private readonly onPick: (opt: BoardPickerOption) => void) {
+        super(app);
+        this.setPlaceholder("选择要打开的看板，或将当前笔记转为看板…");
+      }
+      getItems(): BoardPickerOption[] { return this.items; }
+      getItemText(item: BoardPickerOption): string { return `${item.label} ${item.desc}`; }
+      renderSuggestion(match: FuzzyMatch<BoardPickerOption>, el: HTMLElement): void {
+        const row = el.createDiv({ cls: "team-core-tool-item" });
+        row.createDiv({ text: match.item.label, cls: "team-core-tool-title" });
+        row.createDiv({ text: match.item.desc, cls: "team-core-tool-desc" });
+      }
+      onChooseItem(item: BoardPickerOption): void { this.onPick(item); }
+    }
+
+    new KanbanPickerModal(this.app, options, (picked) => {
+      if (picked.kind === "file" && picked.file) {
+        void this.openFileInKanban(picked.file);
+      } else if (picked.kind === "convert-active" && picked.file) {
+        void this.openFileInKanban(picked.file);
+      } else {
+        void this.createNewKanbanBoard();
+      }
+    }).open();
+  }
+
+  async convertActiveNoteToKanban(): Promise<void> {
+    const active = this.app.workspace.getActiveFile();
+    if (!active || active.extension !== "md") {
+      new Notice("请先打开一篇 Markdown 笔记");
+      return;
+    }
+    await this.openFileInKanban(active);
+  }
+
+  async createNewKanbanBoard(): Promise<void> {
+    if (!(await this.app.vault.adapter.exists(PRIVATE_FOLDER))) {
+      await this.app.vault.createFolder(PRIVATE_FOLDER).catch(() => undefined);
+    }
+    let idx = 1;
+    let candidate = `${PRIVATE_FOLDER}/新建看板.md`;
+    while (this.app.vault.getAbstractFileByPath(candidate)) {
+      idx += 1;
+      candidate = `${PRIVATE_FOLDER}/新建看板 ${idx}.md`;
+    }
+    const created = await this.app.vault.create(candidate, createDefaultKanbanMarkdown());
+    await this.openFileInKanban(created);
+  }
+
+  private isKanbanFileByCache(file: TFile): boolean {
+    const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
+    return Boolean(fm && ("kanban-plugin" in fm || "team-core-board" in fm));
+  }
+
+  private refreshKanbanHeaderButtons(): void {
+    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+      if (!(leaf.view instanceof MarkdownView)) continue;
+      const actionsEl = leaf.view.containerEl.querySelector<HTMLElement>(".view-actions");
+      if (!actionsEl) continue;
+      const existing = actionsEl.querySelector<HTMLElement>(".team-core-switch-kanban-action");
+      const file = leaf.view.file;
+      if (!file || !this.isKanbanFileByCache(file)) {
+        existing?.remove();
+        continue;
+      }
+      if (existing) continue;
+      const btn = createEl("button", {
+        type: "button",
+        cls: "clickable-icon view-action team-core-switch-kanban-action",
+        attr: { "aria-label": "切换为看板视图" }
+      });
+      setIcon(btn, "kanban");
+      setTooltip(btn, "切换为看板视图", { placement: "bottom" });
+      btn.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const currentFile = leaf.view instanceof MarkdownView ? leaf.view.file : null;
+        if (currentFile) void this.openFileInKanban(currentFile, leaf);
+      });
+      actionsEl.prepend(btn);
+    }
+  }
+
+  private async setKanbanPreferredMode(path: string, mode: "kanban" | "markdown"): Promise<void> {
+    if (this.teamCoreSettings.kanbanPreferredModes[path] === mode) return;
+    this.teamCoreSettings.kanbanPreferredModes = {
+      ...this.teamCoreSettings.kanbanPreferredModes,
+      [path]: mode
+    };
+    await this.saveSettings();
+  }
+
+  private async ensureKanbanFrontmatter(file: TFile): Promise<void> {
+    const content = await this.app.vault.read(file);
+    if (isKanbanBoardFrontmatter(content)) return;
+    await this.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
+      if (!("kanban-plugin" in fm) && !("team-core-board" in fm)) {
+        fm["kanban-plugin"] = "board";
+      }
+    });
+  }
+
+  private async openFileInKanban(file: TFile, targetLeaf?: WorkspaceLeaf): Promise<void> {
+    await this.ensureKanbanFrontmatter(file);
+    await this.setKanbanPreferredMode(file.path, "kanban");
+    const existingLeaf = targetLeaf ?? this.app.workspace.getLeavesOfType(KANBAN_VIEW_TYPE)
+      .find((leaf) => leaf.view instanceof TeamCoreKanbanView && leaf.view.file?.path === file.path);
+    const leaf = existingLeaf ?? this.app.workspace.getLeaf(false);
+    await leaf.setViewState({ type: KANBAN_VIEW_TYPE, active: true, state: { file: file.path } });
+    await this.app.workspace.revealLeaf(leaf);
+  }
+
+  private async openKanbanLeafAsMarkdown(leaf: WorkspaceLeaf): Promise<void> {
+    const file = leaf.view instanceof TeamCoreKanbanView ? leaf.view.file : null;
+    if (!file) return;
+    await this.setKanbanPreferredMode(file.path, "markdown");
+    await leaf.setViewState({ type: "markdown", active: true, state: { file: file.path } });
+    this.refreshKanbanHeaderButtons();
+  }
+
+  private isLegacyKanbanPluginEnabled(): boolean {
+    const plugins = (this.app as unknown as { plugins?: { enabledPlugins?: Set<string> } }).plugins;
+    return Boolean(plugins?.enabledPlugins?.has("obsidian-kanban"));
+  }
+
+  private async maybeOpenFileAsKanban(file: TFile, explicitLeaf?: WorkspaceLeaf): Promise<void> {
+    if (file.extension !== "md") return;
+    const preferred = this.teamCoreSettings.kanbanPreferredModes[file.path];
+    if (preferred === "markdown") return;
+    if (!preferred && this.isLegacyKanbanPluginEnabled()) return;
+
+    const candidateLeaves = explicitLeaf
+      ? [explicitLeaf]
+      : this.app.workspace.getLeavesOfType("markdown");
+    const targetLeaf = candidateLeaves.find(
+      (leaf) => leaf.view instanceof MarkdownView && leaf.view.file?.path === file.path
+    );
+    if (!targetLeaf) return;
+
+    const content = await this.app.vault.cachedRead(file);
+    if (!isKanbanBoardFrontmatter(content)) return;
+    // Re-check preference after async read in case user switched to markdown in the meantime
+    if (this.teamCoreSettings.kanbanPreferredModes[file.path] === "markdown") return;
+    await targetLeaf.setViewState({ type: KANBAN_VIEW_TYPE, active: true, state: { file: file.path } });
+  }
+
+  async openMindmap(): Promise<void> {
+    const leaf = this.app.workspace.getLeavesOfType(MINDMAP_VIEW_TYPE)[0] ?? this.app.workspace.getLeaf(true);
+    await leaf.setViewState({ type: MINDMAP_VIEW_TYPE, active: true });
+    await this.app.workspace.revealLeaf(leaf);
+  }
+
   async openDashboard(): Promise<void> {
     const leaf = this.app.workspace.getLeaf(true);
     await leaf.setViewState({ type: DASHBOARD_VIEW_TYPE, active: true });
@@ -668,6 +931,23 @@ export default class TeamCorePlugin extends Plugin {
     const leaf = this.app.workspace.getLeaf(true);
     await leaf.setViewState({ type: COMMIT_HISTORY_VIEW_TYPE, active: true });
     await this.app.workspace.revealLeaf(leaf);
+  }
+
+  private async readHeadText(path: string): Promise<string | undefined> {
+    if (!this.teamCoreSettings.gitUrl) return undefined;
+    try {
+      const repo = new GitRepository(
+        createVaultAdapter(this.app.vault.adapter),
+        this.teamCoreSettings,
+        this.logger,
+        this.app.vault.configDir
+      );
+      const bytes = await repo.readHeadFile(path);
+      if (!bytes) return undefined;
+      return new TextDecoder("utf-8").decode(bytes);
+    } catch {
+      return undefined;
+    }
   }
 
   async openLocalChanges(): Promise<void> {

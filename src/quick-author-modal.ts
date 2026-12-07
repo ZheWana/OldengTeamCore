@@ -28,9 +28,9 @@ export class QuickAuthorModal extends Modal {
   }
 
   onOpen(): void {
-    const { contentEl } = this;
+    const { contentEl, modalEl } = this;
+    modalEl.addClass("team-core-quick-author-modal");
     contentEl.empty();
-    contentEl.addClass("team-core-quick-author-modal");
 
     contentEl.createEl("h3", { text: "修改文档作者归属" });
     contentEl.createEl("p", { cls: "team-core-quick-author-path", text: this.options.filepath });

@@ -2057,7 +2057,9 @@ describe("remote attachment materialization", () => {
         materializeRemoteAttachments(before: ReturnType<typeof createEmptyManifest>, after: ReturnType<typeof createEmptyManifest>, options: { deferRetryableFailures: boolean; retryDelaysMs: readonly number[] }): Promise<void>;
       }).materializeRemoteAttachments(createEmptyManifest(), manifest, { deferRetryableFailures: true, retryDelaysMs: [0] });
 
-      expect(attempts).toEqual([firstHash, secondHash, firstHash]);
+      expect(attempts).toHaveLength(3);
+      expect(new Set(attempts.slice(0, 2))).toEqual(new Set([firstHash, secondHash]));
+      expect(attempts[2]).toBe(firstHash);
       expect(new Uint8Array(await vault.read(`assets/tc-sha256-${firstHash}.bin`))).toEqual(first);
       expect(new Uint8Array(await vault.read(`assets/tc-sha256-${secondHash}.bin`))).toEqual(second);
     } finally {

@@ -89,6 +89,12 @@ export interface TeamCoreSettings {
   aiBridgeAllowPrivateNotes: boolean;
   /** Optional HTTPS endpoint hosting an end-to-end encrypted team configuration envelope. */
   remoteConfigUrl: string;
+  /** Local-only private note path where pulled inbox items are inserted. */
+  inboxTargetNotePath: string;
+  /** Local-only target heading or Kanban column name inside inboxTargetNotePath (empty = append to end). */
+  inboxTargetSection: string;
+  /** Local-only remembered view mode ("kanban" | "markdown") per Kanban-formatted file path. */
+  kanbanPreferredModes: Record<string, "kanban" | "markdown">;
 }
 
 export const DEFAULT_SETTINGS: TeamCoreSettings = {
@@ -130,7 +136,10 @@ export const DEFAULT_SETTINGS: TeamCoreSettings = {
   aiBridgeEnabled: true,
   aiBridgeAllowWrite: true,
   aiBridgeAllowPrivateNotes: true,
-  remoteConfigUrl: ""
+  remoteConfigUrl: "",
+  inboxTargetNotePath: "私人笔记/灵感收件箱.md",
+  inboxTargetSection: "",
+  kanbanPreferredModes: {}
 };
 
 export interface PendingPublicMove {

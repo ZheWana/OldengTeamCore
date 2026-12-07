@@ -77,7 +77,12 @@ If the Community Plugins directory is unavailable, download the matching `main.j
 ### Encrypted remote config and inbox pull
 
 - **End-to-end encrypted remote config**: encrypts and decrypts team settings client-side using `PBKDF2-SHA256 + AES-256-GCM` so servers never see plaintext credentials while preserving each member's local username, auto-sync, and AI toggles.
-- **Minimal remote inbox pull**: pulls captured ideas from an optional companion API into `私人笔记/灵感收件箱.md` as clean Obsidian callouts on startup, every 5 minutes, on window focus (15s debounce), on sync, and via command palette.
+- **Configurable remote inbox pull**: pulls captured ideas from an optional companion API on startup, every 5 minutes, on window focus (15s debounce), on sync, and via command palette. Members can pick any target note under `私人笔记/` in Settings, which automatically scans Kanban columns or Markdown headings—inserting clean cards into the chosen column for Kanban boards or Obsidian callouts under the chosen heading / end of file for standard notes.
+
+### Knowledge base mindmap and Markdown Kanban
+
+- **Knowledge base mindmap**: native SVG mindmap view with cursor-anchored zoom, smooth panning, live search & focus, right-click subfolder focus, and a private-notes visibility toggle.
+- **Markdown Kanban view**: pure Markdown-backed board view (compatible with `kanban-plugin:` and `team-core-board:` frontmatter) supporting **Board / List / Table** modes and one-click switch to Markdown source. Includes cross-lane drag-and-drop, native Obsidian Markdown card rendering, `#tag` pill filtering, completed-card archiving, direct inbox pulling, and one-click promotion of a card into a standalone note linked via `[[wikilink]]`.
 
 ### Shared plugins
 
@@ -164,6 +169,10 @@ Production output is written to `dist/`. `npm run check` runs the production bui
 Every release requires `.github/release-notes/<version>.md`. Pushing a tag that exactly matches `manifest.json`, without a `v` prefix, makes GitHub Actions verify and publish `main.js`, `manifest.json`, and `styles.css`.
 
 See [CHANGELOG.md](./CHANGELOG.md) for release history, [CONTRIBUTING.md](./CONTRIBUTING.md) for contribution guidance, and [SECURITY.md](./SECURITY.md) for security reporting.
+
+## Acknowledgements
+
+- The built-in Markdown Kanban view is inspired by and compatible with the Markdown board format and workflow of [obsidian-kanban](https://github.com/community-archive/obsidian-kanban) (MIT License), implemented cleanly in TypeScript with zero extra third-party dependencies and integrated with Oldeng Team Core's private notes and inbox workflow.
 
 ## License
 

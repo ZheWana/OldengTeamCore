@@ -1,8 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import type { App } from "obsidian";
 import { DEFAULT_SETTINGS } from "../src/types";
 import { mergeSettings } from "../src/config";
 import { GitRepository } from "../src/git";
+import { SyncCoordinator } from "../src/sync";
+import { createEmptyManifest, writeManifest } from "../src/manifest";
 import { normalizeVaultPath, type BinaryVault } from "../src/vault";
+
+vi.mock("obsidian", () => ({
+  TFile: class TFile {},
+  TFolder: class TFolder {},
+  Platform: { isMobile: false }
+}));
 
 const silentLogger = { debug: () => {}, warn: () => {}, error: () => {} };
 
@@ -146,5 +155,48 @@ describe("Performance pruning and lazyAttachments settings", () => {
     const indexAfter = await repo.fileAuthorsIndex();
     expect(indexAfter.get("notes/old-1.md")).toEqual(["待认领"]);
     expect(indexAfter.get("notes/old-2.md")).toEqual(["bob"]);
+  });
+
+  it("skips absent manifest assets in requiresAttachmentReconciliation when lazyAttachments is true", async () => {
+    const vault = createTrackedVault();
+    const manifest = createEmptyManifest();
+    const hash = "a".repeat(64);
+    manifest.files[`assets/tc-sha256-${hash}.png`] = {
+      sha256: hash,
+      size: 1234,
+      mime: "image/png",
+      uploadedAt: "2026-12-07T00:00:00.000Z",
+      uploadedBy: "wangzhe"
+    };
+    await writeManifest(vault, manifest);
+
+    const mockApp = {
+      vault: {
+        configDir: ".obsidian",
+        getAbstractFileByPath: () => null,
+        getFiles: () => []
+      }
+    } as unknown as App;
+
+    let lazy = true;
+    const coordinator = new SyncCoordinator(
+      mockApp,
+      () => ({ ...DEFAULT_SETTINGS, lazyAttachments: lazy }),
+      { onSnapshot() {}, onNotice() {}, onRestartRequired() {}, onPrivateSyncState() {} },
+      silentLogger
+    );
+    const internals = coordinator as unknown as {
+      requiresAttachmentReconciliation(v: BinaryVault): Promise<boolean>;
+      isRetryableAttachmentDownloadError(error: unknown): boolean;
+    };
+
+    expect(await internals.requiresAttachmentReconciliation(vault)).toBe(false);
+    lazy = false;
+    expect(await internals.requiresAttachmentReconciliation(vault)).toBe(true);
+
+    expect(internals.isRetryableAttachmentDownloadError(new Error("net::ERR_CONNECTION_CLOSED"))).toBe(true);
+    expect(internals.isRetryableAttachmentDownloadError(new Error("net::ERR_CONNECTION_RESET"))).toBe(true);
+    expect(internals.isRetryableAttachmentDownloadError(new Error("socket hang up"))).toBe(true);
+    expect(internals.isRetryableAttachmentDownloadError(new Error("invalid manifest"))).toBe(false);
   });
 });

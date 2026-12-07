@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.29 - 2026-12-07
+
+- **P0 Fix (`lazyAttachments` cache safety & startup reconciliation)**: Deleting or clearing local cached `assets/` files in on-demand attachment mode no longer records remote deletions, triggers false bulk-deletion confirmation dialogs, or modifies `.team/assets-manifest.json`; startup reconciliation now skips absent remote attachments when `lazyAttachments` is enabled.
+- **Faster & More Resilient Attachment Downloads**: Upgrade remote attachment downloads (`<= 8 MiB`) to 4x concurrency while keeping `> 8 MiB` chunked downloads sequential; automatically retry transient S3 transport errors (`net::ERR_CONNECTION_CLOSED`, `net::ERR_CONNECTION_RESET`, `socket hang up`, etc.) for idempotent `GET`/`HEAD` requests and treat all Chromium `net::ERR_*` errors as retryable.
+- **Native Markdown Kanban View**: Add a lossless, zero-dependency Markdown Kanban view (`Board` / `List` / `Table` modes) with native Obsidian Live Preview card editing (`Ctrl+N` quick add, Easy Typing & `[[` suggest support), draggable lane widths, per-file preferred view persistence, universal "Open as Kanban" conversion preserving existing prose, and multi-note task/char progress tracking under cards.
+- **Native Knowledge Base Mindmap**: Add a 60fps SVG pan-and-zoom Knowledge Base Mindmap view with live search, subfolder focus, `私人笔记/` toggle, and automatic refresh on vault changes.
+- **One-Step `[[` Note Creation & Folder Expansion**: Pressing `[[` for a non-existent title offers direct `新建并引用` creation (preserving native suggest whenever matches exist), and pressing `Tab` a second time on a folder link expands it into `[[Folder/|]]`.
+- **Configurable Inbox Target**: Allow choosing any private note under `私人笔记/` and auto-scanning Kanban columns or Markdown headings as the inbox pull destination.
+- **Redesigned Local Changes, Commit History & Unified Git Diff Modal**: In-place refreshes without flicker, responsive desktop (`70%` width) and mobile layouts, and a GitHub-style unified Diff modal (`HEAD` vs worktree) with dual line numbers and changed-only / full-file toggle.
+- **Reorganized Settings & Destructive Action Highlighting**: Move Quick Config & Identity to the top, collapse team-synced/infrastructure/dangerous controls under an expandable Advanced Settings section, and highlight repository-reset/wipe buttons in red.
+
 ## 0.1.28 - 2026-12-06
 
 - Streamline the Command Palette from 19 flat entries down to 7 daily commands plus a fuzzy-searchable `更多工具与高级操作…` submenu modal, while exposing every plugin action as a dedicated control in the Settings tab.

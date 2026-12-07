@@ -196,8 +196,24 @@ export function mergeSettings(data: unknown): TeamCoreSettings {
     aiBridgeEnabled: typeof input.aiBridgeEnabled === "boolean" ? input.aiBridgeEnabled : DEFAULT_SETTINGS.aiBridgeEnabled,
     aiBridgeAllowWrite: typeof input.aiBridgeAllowWrite === "boolean" ? input.aiBridgeAllowWrite : DEFAULT_SETTINGS.aiBridgeAllowWrite,
     aiBridgeAllowPrivateNotes: typeof input.aiBridgeAllowPrivateNotes === "boolean" ? input.aiBridgeAllowPrivateNotes : DEFAULT_SETTINGS.aiBridgeAllowPrivateNotes,
-    remoteConfigUrl: typeof input.remoteConfigUrl === "string" ? input.remoteConfigUrl.trim() : DEFAULT_SETTINGS.remoteConfigUrl
+    remoteConfigUrl: typeof input.remoteConfigUrl === "string" ? input.remoteConfigUrl.trim() : DEFAULT_SETTINGS.remoteConfigUrl,
+    inboxTargetNotePath: typeof input.inboxTargetNotePath === "string" && input.inboxTargetNotePath.trim()
+      ? normalizeVaultPath(input.inboxTargetNotePath)
+      : DEFAULT_SETTINGS.inboxTargetNotePath,
+    inboxTargetSection: typeof input.inboxTargetSection === "string" ? input.inboxTargetSection.trim() : DEFAULT_SETTINGS.inboxTargetSection,
+    kanbanPreferredModes: normalizeKanbanPreferredModes(input.kanbanPreferredModes)
   });
+}
+
+function normalizeKanbanPreferredModes(value: unknown): Record<string, "kanban" | "markdown"> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const result: Record<string, "kanban" | "markdown"> = {};
+  for (const [rawPath, mode] of Object.entries(value as Record<string, unknown>)) {
+    const normalized = normalizeVaultPath(rawPath);
+    if (!normalized) continue;
+    if (mode === "kanban" || mode === "markdown") result[normalized] = mode;
+  }
+  return result;
 }
 
 function normalizePrivateSyncState(value: unknown): PrivateSyncState {
@@ -299,7 +315,12 @@ function normalizeSettings(input: TeamCoreSettings): TeamCoreSettings {
     aiBridgeEnabled: typeof input.aiBridgeEnabled === "boolean" ? input.aiBridgeEnabled : DEFAULT_SETTINGS.aiBridgeEnabled,
     aiBridgeAllowWrite: typeof input.aiBridgeAllowWrite === "boolean" ? input.aiBridgeAllowWrite : DEFAULT_SETTINGS.aiBridgeAllowWrite,
     aiBridgeAllowPrivateNotes: typeof input.aiBridgeAllowPrivateNotes === "boolean" ? input.aiBridgeAllowPrivateNotes : DEFAULT_SETTINGS.aiBridgeAllowPrivateNotes,
-    remoteConfigUrl: typeof input.remoteConfigUrl === "string" ? input.remoteConfigUrl.trim() : ""
+    remoteConfigUrl: typeof input.remoteConfigUrl === "string" ? input.remoteConfigUrl.trim() : "",
+    inboxTargetNotePath: typeof input.inboxTargetNotePath === "string" && input.inboxTargetNotePath.trim()
+      ? normalizeVaultPath(input.inboxTargetNotePath)
+      : DEFAULT_SETTINGS.inboxTargetNotePath,
+    inboxTargetSection: typeof input.inboxTargetSection === "string" ? input.inboxTargetSection.trim() : "",
+    kanbanPreferredModes: normalizeKanbanPreferredModes(input.kanbanPreferredModes)
   };
   try {
     return { ...merged, authorDisplayMappings: normalizeAuthorDisplayMappings(input.authorDisplayMappings) };

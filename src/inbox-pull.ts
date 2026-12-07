@@ -1,8 +1,10 @@
 import { requestUrl, TFile, type App } from "obsidian";
 import { PRIVATE_FOLDER } from "./constants";
 import type { TeamCoreSettings } from "./types";
+import { isPrivatePath, normalizeVaultPath } from "./vault";
 
 export const DEFAULT_INBOX_NOTE_PATH = `${PRIVATE_FOLDER}/灵感收件箱.md`;
+const KANBAN_SETTINGS_MARKER = "%% kanban:settings";
 
 export interface RemoteInboxItem {
   id: string;
@@ -15,6 +17,58 @@ export interface RemoteInboxItem {
 export interface InboxPullResult {
   pulled: number;
   notePath: string;
+}
+
+export interface InboxNoteScanResult {
+  isKanban: boolean;
+  sections: string[];
+}
+
+export function resolveInboxTargetPath(rawPath?: string): string {
+  const normalized = normalizeVaultPath(rawPath ?? "");
+  if (!normalized) return DEFAULT_INBOX_NOTE_PATH;
+  const withExt = normalized.toLowerCase().endsWith(".md") ? normalized : `${normalized}.md`;
+  if (!isPrivatePath(withExt)) return DEFAULT_INBOX_NOTE_PATH;
+  return withExt;
+}
+
+export function isKanbanMarkdown(content: string): boolean {
+  const normalized = content.replace(/\r\n?/g, "\n");
+  const fmMatch = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(normalized);
+  if (!fmMatch) return false;
+  return /^\s*kanban-plugin\s*:/m.test(fmMatch[1]);
+}
+
+function stripFrontmatterAndSettings(content: string): string {
+  let body = content.replace(/\r\n?/g, "\n");
+  body = body.replace(/^---\n[\s\S]*?\n---(?:\n|$)/, "");
+  const settingsIdx = body.indexOf(KANBAN_SETTINGS_MARKER);
+  if (settingsIdx >= 0) body = body.slice(0, settingsIdx);
+  return body;
+}
+
+export function extractNoteSections(content: string): InboxNoteScanResult {
+  const isKanban = isKanbanMarkdown(content);
+  const body = stripFrontmatterAndSettings(content);
+  const sections: string[] = [];
+  const seen = new Set<string>();
+  let inFence = false;
+
+  for (const line of body.split("\n")) {
+    if (/^\s*(```|~~~)/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const match = isKanban ? /^##\s+(.+?)\s*$/.exec(line) : /^#{1,6}\s+(.+?)\s*$/.exec(line);
+    if (!match) continue;
+    const title = match[1].trim();
+    if (title && !seen.has(title)) {
+      seen.add(title);
+      sections.push(title);
+    }
+  }
+  return { isKanban, sections };
 }
 
 export function deriveInboxApiBaseUrl(gitUrl: string): string | undefined {
@@ -44,6 +98,21 @@ function formatTimestamp(iso?: string): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
+function formatShortTimestamp(iso?: string): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function normalizeTags(tags?: string[]): string[] {
+  return (tags ?? [])
+    .map((t) => t.trim().replace(/^#/, ""))
+    .filter(Boolean)
+    .map((t) => `#${t}`);
+}
+
 export function formatInboxItemsMarkdown(items: readonly RemoteInboxItem[]): string {
   return items.map((item) => {
     const time = formatTimestamp(item.createdAt);
@@ -54,15 +123,170 @@ export function formatInboxItemsMarkdown(items: readonly RemoteInboxItem[]): str
       .trim()
       .split("\n")
       .map((line) => (line.length ? `> ${line}` : ">"));
-    const cleanTags = (item.tags ?? [])
-      .map((t) => t.trim().replace(/^#/, ""))
-      .filter(Boolean)
-      .map((t) => `#${t}`);
+    const cleanTags = normalizeTags(item.tags);
     if (cleanTags.length) {
       bodyLines.push(`> ${cleanTags.join(" ")}`);
     }
     return `${header}\n${bodyLines.join("\n")}`;
   }).join("\n\n");
+}
+
+export function formatKanbanItemsMarkdown(items: readonly RemoteInboxItem[]): string {
+  return items.map((item) => {
+    const lines = item.text
+      .replace(/\r\n?/g, "\n")
+      .trim()
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    const content = lines.join("<br>");
+    const cleanTags = normalizeTags(item.tags);
+    const metaParts: string[] = [];
+    const time = formatShortTimestamp(item.createdAt);
+    if (time) metaParts.push(time);
+    if (item.source?.trim()) metaParts.push(item.source.trim());
+    const parts = [content];
+    if (cleanTags.length) parts.push(cleanTags.join(" "));
+    if (metaParts.length) parts.push(`· ${metaParts.join(" · ")}`);
+    return `- [ ] ${parts.join(" ")}`;
+  }).join("\n");
+}
+
+function insertIntoKanban(existing: string, items: readonly RemoteInboxItem[], targetSection: string): string {
+  const normalized = existing.replace(/\r\n?/g, "\n");
+  const cards = formatKanbanItemsMarkdown(items);
+  const settingsIdx = normalized.indexOf(KANBAN_SETTINGS_MARKER);
+  const body = settingsIdx >= 0 ? normalized.slice(0, settingsIdx) : normalized;
+  const suffix = settingsIdx >= 0 ? normalized.slice(settingsIdx) : "";
+
+  const lines = body.split("\n");
+  const requested = targetSection.trim();
+  let headingLineIdx = -1;
+  let firstColumnIdx = -1;
+  let inFence = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\s*(```|~~~)/.test(lines[i])) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const match = /^##\s+(.+?)\s*$/.exec(lines[i]);
+    if (!match) continue;
+    if (firstColumnIdx < 0) firstColumnIdx = i;
+    if (requested && match[1].trim() === requested) {
+      headingLineIdx = i;
+      break;
+    }
+  }
+
+  if (headingLineIdx < 0 && !requested && firstColumnIdx >= 0) {
+    headingLineIdx = firstColumnIdx;
+  }
+
+  let nextBody: string;
+  if (headingLineIdx >= 0) {
+    let sectionEnd = lines.length;
+    inFence = false;
+    for (let i = headingLineIdx + 1; i < lines.length; i++) {
+      if (/^\s*(```|~~~)/.test(lines[i])) {
+        inFence = !inFence;
+        continue;
+      }
+      if (!inFence && /^##\s+/.test(lines[i])) {
+        sectionEnd = i;
+        break;
+      }
+    }
+    let insertAt = sectionEnd;
+    while (insertAt > headingLineIdx + 1 && lines[insertAt - 1].trim() === "") {
+      insertAt -= 1;
+    }
+    const before = lines.slice(0, insertAt);
+    const after = lines.slice(sectionEnd);
+    const needsLeadBlank = insertAt === headingLineIdx + 1;
+    const inserted = needsLeadBlank ? ["", ...cards.split("\n"), "", ""] : [...cards.split("\n"), "", ""];
+    nextBody = [...before, ...inserted, ...after].join("\n");
+  } else {
+    const colName = requested || "灵感";
+    const trimmedBody = body.replace(/\s+$/, "");
+    nextBody = `${trimmedBody}\n\n## ${colName}\n\n${cards}\n\n\n`;
+  }
+
+  if (suffix) {
+    const cleanBody = nextBody.replace(/\n*$/, "\n\n\n");
+    return `${cleanBody}${suffix}`;
+  }
+  return nextBody.endsWith("\n") ? nextBody : `${nextBody}\n`;
+}
+
+function insertIntoNormalNote(existing: string, items: readonly RemoteInboxItem[], targetSection: string): string {
+  const normalized = existing.replace(/\r\n?/g, "\n");
+  const block = formatInboxItemsMarkdown(items);
+  const requested = targetSection.trim();
+
+  if (requested) {
+    const lines = normalized.split("\n");
+    let headingIdx = -1;
+    let headingLevel = 0;
+    let inFence = false;
+
+    for (let i = 0; i < lines.length; i++) {
+      if (/^\s*(```|~~~)/.test(lines[i])) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence) continue;
+      const match = /^(#{1,6})\s+(.+?)\s*$/.exec(lines[i]);
+      if (match && match[2].trim() === requested) {
+        headingIdx = i;
+        headingLevel = match[1].length;
+        break;
+      }
+    }
+
+    if (headingIdx >= 0) {
+      let sectionEnd = lines.length;
+      inFence = false;
+      for (let i = headingIdx + 1; i < lines.length; i++) {
+        if (/^\s*(```|~~~)/.test(lines[i])) {
+          inFence = !inFence;
+          continue;
+        }
+        if (inFence) continue;
+        const match = /^(#{1,6})\s+/.exec(lines[i]);
+        if (match && match[1].length <= headingLevel) {
+          sectionEnd = i;
+          break;
+        }
+      }
+      let insertAt = sectionEnd;
+      while (insertAt > headingIdx + 1 && lines[insertAt - 1].trim() === "") {
+        insertAt -= 1;
+      }
+      const before = lines.slice(0, insertAt);
+      const after = lines.slice(sectionEnd);
+      const middle = ["", ...block.split("\n")];
+      if (after.length) middle.push("");
+      const result = [...before, ...middle, ...after].join("\n");
+      return result.endsWith("\n") ? result : `${result}\n`;
+    }
+  }
+
+  const prefix = normalized.endsWith("\n\n") ? "" : normalized.endsWith("\n") ? "\n" : normalized.length ? "\n\n" : "";
+  return `${normalized}${prefix}${block}\n`;
+}
+
+export function insertInboxItemsIntoMarkdown(
+  existing: string,
+  items: readonly RemoteInboxItem[],
+  targetSection = ""
+): string {
+  if (!items.length) return existing;
+  if (isKanbanMarkdown(existing)) {
+    return insertIntoKanban(existing, items, targetSection);
+  }
+  return insertIntoNormalNote(existing, items, targetSection);
 }
 
 function isVaultFile(value: unknown): value is TFile {
@@ -74,10 +298,11 @@ function isVaultFile(value: unknown): value is TFile {
 
 export async function pullRemoteInboxToPrivateNote(
   app: App,
-  settings: Pick<TeamCoreSettings, "gitUrl" | "gitUsername" | "gitPassword">,
-  options: { notePath?: string; requestImpl?: typeof requestUrl } = {}
+  settings: Pick<TeamCoreSettings, "gitUrl" | "gitUsername" | "gitPassword"> & Partial<Pick<TeamCoreSettings, "inboxTargetNotePath" | "inboxTargetSection">>,
+  options: { notePath?: string; targetSection?: string; requestImpl?: typeof requestUrl } = {}
 ): Promise<InboxPullResult> {
-  const notePath = options.notePath ?? DEFAULT_INBOX_NOTE_PATH;
+  const notePath = resolveInboxTargetPath(options.notePath ?? settings.inboxTargetNotePath);
+  const targetSection = (options.targetSection ?? settings.inboxTargetSection ?? "").trim();
   const baseUrl = deriveInboxApiBaseUrl(settings.gitUrl);
   const username = settings.gitUsername.trim();
   const password = settings.gitPassword;
@@ -116,7 +341,6 @@ export async function pullRemoteInboxToPrivateNote(
     return { pulled: 0, notePath };
   }
 
-  const block = formatInboxItemsMarkdown(items);
   const folder = notePath.includes("/") ? notePath.slice(0, notePath.lastIndexOf("/")) : "";
   if (folder && !(await app.vault.adapter.exists(folder))) {
     await app.vault.createFolder(folder).catch(async () => {
@@ -127,10 +351,12 @@ export async function pullRemoteInboxToPrivateNote(
   const existing = app.vault.getAbstractFileByPath(notePath);
   if (isVaultFile(existing)) {
     const current = await app.vault.read(existing);
-    const prefix = current.endsWith("\n\n") ? "" : current.endsWith("\n") ? "\n" : current.length ? "\n\n" : "";
-    await app.vault.append(existing, `${prefix}${block}\n`);
+    const updated = insertInboxItemsIntoMarkdown(current, items, targetSection);
+    await app.vault.modify(existing, updated);
   } else {
-    await app.vault.create(notePath, `# 灵感收件箱\n\n${block}\n`);
+    const block = formatInboxItemsMarkdown(items);
+    const heading = targetSection ? `\n\n## ${targetSection}\n\n` : "\n\n";
+    await app.vault.create(notePath, `# 灵感收件箱${heading}${block}\n`);
   }
 
   await doRequest({
