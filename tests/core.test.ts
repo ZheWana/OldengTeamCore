@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import type { TFile, Vault } from "obsidian";
+import { describe, expect, it, vi } from "vitest";
+import { TFile, type Vault } from "obsidian";
 import { mkdtemp, mkdir, open, readdir, readFile, rm, stat, rename, writeFile } from "node:fs/promises";
 import { execFile, spawn } from "node:child_process";
 import { createServer } from "node:http";
@@ -1614,6 +1614,53 @@ describe("manifest and vault path rules", () => {
     }
   });
 
+  it("publishes real embeddings without rewriting or transferring Markdown code examples", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-private-publication-code-"));
+    try {
+      const vault = new NodeVault(root);
+      const sourcePath = "私人笔记/assets/draft.png";
+      const data = encode("embedded image bytes");
+      await vault.write(sourcePath, data);
+      const targetPath = assetPathForHash(await sha256Hex(data), "png");
+      const lines = [
+        "用 `[[` 插入双链。",
+        "",
+        `![[${sourcePath}|700]] \`![[${sourcePath}|220]]\``,
+        `![\`caption\`](${sourcePath}#preview)`,
+        "",
+        "````md",
+        "```",
+        "![[私人笔记/assets/fenced-example.png]]",
+        "````",
+        "",
+        "> ~~~md",
+        "> ![code](私人笔记/assets/quoted-example.png)",
+        "> ~~~",
+        "",
+        "    ![[私人笔记/assets/indented-example.png]]",
+        "",
+        "``写法 `示例` ![[私人笔记/assets/span-example.png]]``"
+      ];
+      const originalPath = "私人笔记/draft.md";
+      const publicPath = "notes/draft.md";
+      const markdown = lines.join("\r\n");
+      expect(collectPrivateAttachmentReferences(markdown, originalPath)).toEqual([sourcePath]);
+      const plan = await planPrivateDraftPublication(vault, markdown, originalPath, publicPath, [{
+        path: "私人笔记/guide.md",
+        content: `演示：\`![[${sourcePath}]]\``
+      }]);
+      expect(plan.attachments).toHaveLength(1);
+      expect(plan.attachments[0]).toMatchObject({ sourcePath, targetPath, createTarget: true, removeSource: true });
+      lines[2] = `![[../${targetPath}|700]] \`![[${sourcePath}|220]]\``;
+      lines[3] = `![\`caption\`](../${targetPath}#preview)`;
+      expect(plan.markdown).toBe(lines.join("\r\n"));
+      expect(collectMarkdownReferences(plan.markdown, publicPath)).toEqual([targetPath]);
+      expect(collectPrivateAttachmentReferences(plan.markdown, publicPath)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("refuses to publish a draft whose private attachment is missing", async () => {
     const root = await mkdtemp(join(tmpdir(), "team-core-private-publication-missing-"));
     try {
@@ -2115,6 +2162,113 @@ describe("sync push reconciliation", () => {
 });
 
 describe("Git repository adapter", () => {
+  it("pushes newly created public notes and published draft bodies on the first sync", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-new-public-notes-"));
+    const bare = join(root, "repo.git");
+    const vault = new NodeVault(join(root, "client"));
+    const upload = vi.spyOn(S3Transport.prototype, "ensureUploaded").mockResolvedValue(undefined);
+    let server: Awaited<ReturnType<typeof startGitHttpServer>> | undefined;
+    try {
+      await runGit(["init", "--bare", "--initial-branch=main", bare]);
+      await runGit(["config", "http.receivepack", "true"], bare);
+      server = await startGitHttpServer(root, async () => undefined);
+      const currentSettings = settings({ gitUrl: server.url, autoSync: false, privateSyncEnabled: false });
+      const repository = new GitRepository(vault, currentSettings, logger, ".obsidian");
+      await repository.init();
+      await repository.ensureRemote();
+      await repository.ensureGitignore();
+      await vault.write(".team/assets-manifest.json", encode(serializeManifest(createEmptyManifest())));
+      await vault.write("notes/seed.md", encode("seed\n"));
+      await repository.commit("Base");
+      await repository.push();
+
+      const files = new Map<string, TFile>();
+      const addFile = (path: string, size: number) => {
+        const file = Object.assign(new TFile(), { path, extension: path.split(".").pop() ?? "", stat: { size } });
+        files.set(path, file);
+        return file;
+      };
+      const app = coordinatorTestApp(vault);
+      Object.assign(app.vault, {
+        getAbstractFileByPath: (path: string) => files.get(path) ?? null,
+        getFiles: () => [...files.values()],
+        getMarkdownFiles: () => [...files.values()].filter((file) => file.extension === "md"),
+        read: async (file: TFile) => decode(await vault.read(file.path)),
+        modify: (file: TFile, content: string) => vault.write(file.path, encode(content)),
+        createBinary: async (path: string, data: ArrayBuffer) => {
+          await vault.write(path, data);
+          return addFile(path, data.byteLength);
+        }
+      });
+      Object.assign(app, {
+        workspace: { getActiveFile: () => null },
+        fileManager: {
+          trashFile: async (file: TFile) => {
+            await vault.remove(file.path);
+            files.delete(file.path);
+          }
+        }
+      });
+      const notices: string[] = [];
+      const diagnostics = new PluginLogger(() => false);
+      const coordinator = new SyncCoordinator(app, () => currentSettings, {
+        onSnapshot() {},
+        onNotice: (message) => { notices.push(message); },
+        onRestartRequired() {},
+        onPrivateSyncState() {},
+        confirmPublicConfigurationChanges: async () => true
+      }, diagnostics);
+
+      const newPath = "notes/new-public.md";
+      await vault.write(newPath, encode("new public note\n"));
+      coordinator.markFileChanged(addFile(newPath, 16));
+      await coordinator.runManual();
+      expect(coordinator.snapshot().state, diagnostics.exportText()).toBe("synced");
+      expect(await runGit(["show", `main:${newPath}`], bare)).toBe("new public note");
+
+      const sourceImage = "私人笔记/assets/draft.png";
+      const image = encode("draft attachment bytes");
+      const imageHash = await sha256Hex(image);
+      const targetImage = assetPathForHash(imageHash, "png");
+      await vault.write(sourceImage, image);
+      addFile(sourceImage, image.byteLength);
+      const draftPath = "私人笔记/draft.md";
+      const publishedPath = "notes/published.md";
+      const draft = `draft body\n\n![[${sourceImage}|700]]\n`;
+      const expected = `draft body\n\n![[../${targetImage}|700]]`;
+      await vault.write(publishedPath, encode(draft));
+      // Obsidian has already moved the file; no separate modify event follows.
+      coordinator.markFileRenamed(addFile(publishedPath, encode(draft).byteLength), draftPath);
+      await vi.waitFor(() => expect(notices.some((notice) => notice.startsWith("私人草稿已发布"))).toBe(true));
+      expect(await repository.listPublicStagedChanges()).toContainEqual({ path: publishedPath, status: "added" });
+
+      await coordinator.runManual();
+      expect(await runGit(["show", `main:${publishedPath}`], bare)).toBe(expected);
+      const manifest = validateManifest(JSON.parse(await runGit(["show", "main:.team/assets-manifest.json"], bare)) as unknown);
+      expect(manifest.files[targetImage]?.sha256).toBe(imageHash);
+      expect(await runGit(["log", "-1", "--format=%H", "main", "--", publishedPath], bare)).toBe(
+        await runGit(["log", "-1", "--format=%H", "main", "--", ".team/assets-manifest.json"], bare)
+      );
+      expect(upload).toHaveBeenCalledOnce();
+      expect(coordinator.snapshot().state).toBe("synced");
+
+      // An immediate sync must wait for a pending migration to stage its Git change.
+      const privatePath = "私人笔记/new-public.md";
+      await vault.rename(newPath, privatePath);
+      files.delete(newPath);
+      coordinator.markFileRenamed(addFile(privatePath, 16), newPath);
+      await coordinator.runManual();
+      const publicFiles = await runGit(["ls-tree", "-r", "--name-only", "main"], bare);
+      expect(publicFiles.split(/\r?\n/)).not.toContain(newPath);
+      expect(decode(await vault.read(privatePath))).toBe("new public note\n");
+      expect(coordinator.snapshot().state, diagnostics.exportText()).toBe("synced");
+    } finally {
+      upload.mockRestore();
+      if (server) await server.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   it("uses the index as a durable public-change journal", async () => {
     const root = await mkdtemp(join(tmpdir(), "team-core-index-journal-"));
     try {
@@ -2652,6 +2806,11 @@ describe("Git repository adapter", () => {
       expect(history[0]).toMatchObject({ message: "Update note", author: "Alice.Example", email: "alice.example@knowledgebase.local" });
       expect(history[0].parents).toEqual([first]);
       expect(await repo.fileAuthors("notes/readme.md")).toEqual(["Alice.Example"]);
+
+      const untracked = "notes/新指南.md";
+      await vault.write(untracked, encode("not committed yet\n"));
+      await expect(repo.log(untracked, 1)).resolves.toEqual([]);
+      await vault.remove(untracked);
 
       await vault.write("notes/readme.md", new TextEncoder().encode("third\n").buffer);
       const secondAuthor = new GitRepository(vault, settings({ gitUsername: "Bob.Example" }), logger, ".obsidian");

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.32 - 2026-12-08
+
+- Fix private draft publication so the note body is staged for the same sync as its attachment manifest. Moving a public note back to the private folder likewise stages the old public path for removal. Manual sync waits for these local moves to finish staging.
+- Preserve Markdown syntax examples in inline code, fenced code blocks, and indented code blocks during attachment scanning, link rewriting, and pre-sync link checks. Real private links and exposed credentials are still checked.
+- An uncommitted note or an unavailable author history no longer causes an otherwise successful sync to report failure.
+
 ## 0.1.31 - 2026-12-08
 
 - **OldengClipper (Local Bridge + Chrome/Edge Extension)**:

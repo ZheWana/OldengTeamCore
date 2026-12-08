@@ -1,5 +1,6 @@
 import { FileSystemAdapter, Platform, type DataAdapter, type TFile, type Vault } from "obsidian";
 import { AGENTS_GUIDE_PATH, ASSETS_PREFIX, PRIVATE_FOLDER, PRIVATE_PREFIX, TRASH_FOLDER, TRASH_PREFIX } from "./constants";
+import { maskMarkdownCode } from "./markdown-code";
 import type { ReferenceInfo } from "./types";
 
 export interface BinaryVault {
@@ -352,6 +353,16 @@ function resolveReferencePath(value: string, sourcePath: string): string {
   return normalizeVaultPath(parent ? `${parent}/${cleaned}` : cleaned);
 }
 
+// Match links in the masked text, but use the same offsets in the original when editing.
+const MARKDOWN_LINK = /(!?\[\[)([^[\]\r\n]+)\]\]|(!?\[[^[\]\r\n]*\]\()([^)\r\n]+)\)/g;
+
+function parseMarkdownDestination(body: string): { prefix: string; target: string } {
+  const wrapped = /^<([^>]+)>/.exec(body);
+  if (wrapped) return { prefix: "<", target: wrapped[1] };
+  const title = /^(.*?)(\s+(?:"[^"]*"|'[^']*'))$/.exec(body);
+  return { prefix: "", target: title?.[1] ?? body };
+}
+
 function collectReferences(markdown: string, sourcePath: string, accepts: (path: string) => boolean): string[] {
   const found = new Set<string>();
   const add = (value: string) => {
@@ -360,11 +371,9 @@ function collectReferences(markdown: string, sourcePath: string, accepts: (path:
     const resolved = resolveReferencePath(cleaned, sourcePath);
     if (accepts(resolved)) found.add(resolved);
   };
-  for (const match of markdown.matchAll(/!\[\[[^\]]+\]\]|!\[\]\(([^)]+)\)|!\[[^\]]*\]\(([^)]+)\)/g)) {
-    if (match[0].startsWith("![[")) add(match[0].slice(3, -2));
-    else add(match[1] ?? match[2] ?? "");
+  for (const match of maskMarkdownCode(markdown).matchAll(MARKDOWN_LINK)) {
+    add(match[2] ?? parseMarkdownDestination(match[4]).target);
   }
-  for (const match of markdown.matchAll(/\[\[([^\]|]+)(?:\|[^\]]+)?\]\]/g)) add(match[1]);
   return [...found].sort();
 }
 
@@ -402,28 +411,23 @@ function replacementPath(original: string, sourcePath: string, destinationPath: 
  */
 export function rewriteAssetReferences(markdown: string, sourcePath: string, oldPath: string, newPath: string, referenceSourcePath = sourcePath): string {
   const expected = normalizeVaultPath(oldPath);
-  const replaceWiki = (_match: string, bang: string, body: string): string => {
-    const separator = body.indexOf("|");
-    const target = separator < 0 ? body : body.slice(0, separator);
-    const trailing = separator < 0 ? "" : body.slice(separator);
-    const { path, suffix } = splitPathSuffix(target);
-    if (resolveReferencePath(path, referenceSourcePath) !== expected) return `${bang}[[${body}]]`;
-    return `${bang}[[${replacementPath(path, sourcePath, newPath)}${suffix}${trailing}]]`;
-  };
-  const replaceMarkdown = (_match: string, prefix: string, body: string, suffix: string): string => {
-    const wrapped = /^<([^>]+)>(.*)$/.exec(body);
-    const title = wrapped ? undefined : /^(.*?)(\s+(?:"[^"]*"|'[^']*'))$/.exec(body);
-    const rawTarget = wrapped?.[1] ?? title?.[1] ?? body;
-    const trailing = wrapped?.[2] ?? body.slice(rawTarget.length);
-    const { path, suffix: fragment } = splitPathSuffix(rawTarget);
-    if (resolveReferencePath(path, referenceSourcePath) !== expected) return `${prefix}${body}${suffix}`;
-    const replacement = `${replacementPath(path, sourcePath, newPath)}${fragment}`;
-    return `${prefix}${wrapped ? `<${replacement}>${trailing}` : `${replacement}${trailing}`}${suffix}`;
-  };
-
-  return markdown
-    .replace(/(!?)\[\[([^\]]+)\]\]/g, replaceWiki)
-    .replace(/(!?\[[^\]]*\]\()([^)]+)(\))/g, replaceMarkdown);
+  const chunks: string[] = [];
+  let offset = 0;
+  for (const match of maskMarkdownCode(markdown).matchAll(MARKDOWN_LINK)) {
+    const wiki = match[2] !== undefined;
+    const bodyStart = match.index + (match[1] ?? match[3]).length;
+    const body = match[2] ?? match[4];
+    const destination = wiki
+      ? { prefix: "", target: body.split("|", 1)[0] }
+      : parseMarkdownDestination(body);
+    const { path } = splitPathSuffix(destination.target);
+    const pathStart = bodyStart + destination.prefix.length;
+    // Don't replace a destination partially masked as code. The label and suffix are left intact.
+    if (markdown.slice(pathStart, pathStart + path.length) !== path || resolveReferencePath(path, referenceSourcePath) !== expected) continue;
+    chunks.push(markdown.slice(offset, pathStart), replacementPath(path, sourcePath, newPath));
+    offset = pathStart + path.length;
+  }
+  return chunks.length ? chunks.join("") + markdown.slice(offset) : markdown;
 }
 
 export async function scanReferences(vault: Vault): Promise<Map<string, string[]>> {

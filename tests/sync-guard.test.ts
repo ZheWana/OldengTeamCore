@@ -87,4 +87,29 @@ describe("Pre-Sync hard guardrails", () => {
       ["archive/big.bin", "oversized-binary"]
     ]);
   });
+
+  it("ignores private-link syntax examples but still blocks active links and credential examples", async () => {
+    const example = [
+      `输入 \`[[${PRIVATE_FOLDER}/draft.md]]\`。`,
+      "",
+      "```md",
+      `![image](${PRIVATE_FOLDER}/assets/example.png)`,
+      "```"
+    ].join("\n");
+    const vault = createMemoryVault({
+      "guide.md": example,
+      "private-note-link.md": `${example}\n\n[[${PRIVATE_FOLDER}/draft.md]]`,
+      "credentials.md": `${example}\n\n\`SuperSecretPass123\``
+    });
+    const violations = await validatePublicChangesBeforeCommit(
+      vault,
+      ["guide.md", "private-note-link.md", "credentials.md"],
+      { ...DEFAULT_SETTINGS, gitPassword: "SuperSecretPass123" },
+      ".obsidian"
+    );
+    expect(violations.map(({ path, kind }) => [path, kind])).toEqual([
+      ["private-note-link.md", "private-link"],
+      ["credentials.md", "leaked-secret"]
+    ]);
+  });
 });

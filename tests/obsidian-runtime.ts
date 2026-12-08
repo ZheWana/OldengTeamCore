@@ -5,6 +5,8 @@ interface RequestUrlInput {
   body?: ArrayBuffer;
 }
 
+export class TFile {}
+
 export async function requestUrl(input: RequestUrlInput) {
   const response = await fetch(input.url, {
     method: input.method,

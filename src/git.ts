@@ -1520,6 +1520,12 @@ export class GitRepository {
       dir: "",
       filepath,
       ...(since === undefined ? { depth: depth ?? 200 } : { since: new Date(since) })
+    }).catch((error: unknown) => {
+      // A new/moved worktree file may not have been committed at this path yet.
+      const failure = error as { code?: string; data?: { what?: unknown } } | null;
+      const what = failure?.data?.what;
+      if (filepath && failure?.code === "NotFoundError" && typeof what === "string" && what.endsWith(`:${filepath}"`)) return [];
+      throw error;
     });
     return entries.map((entry) => ({
       oid: entry.oid,

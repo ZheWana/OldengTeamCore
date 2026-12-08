@@ -511,7 +511,7 @@ export class SyncCoordinator {
     if (shouldPublishPrivateDraftRename(previous, current, file.extension, this.app.vault.configDir, this.sharedPluginIds)) {
       const token = Symbol(current);
       this.pendingDraftPublications.set(token, { file, originalPath: previous });
-      void this.runExclusive(() => this.publishPrivateDraft(file, previous, moveRevision))
+      this.publicStagePersistence = this.runExclusive(() => this.publishPrivateDraft(file, previous, moveRevision))
         .catch((error) => {
           this.progress = undefined;
           this.lastError = error instanceof Error ? error.message : String(error);
@@ -526,7 +526,7 @@ export class SyncCoordinator {
       && isManagedPath(previous, this.app.vault.configDir, this.sharedPluginIds)) {
       const token = Symbol(current);
       this.pendingNotePrivatizations.set(token, { file, originalPath: previous });
-      void this.runExclusive(() => this.privatizePublicNote(file, previous, moveRevision))
+      this.publicStagePersistence = this.runExclusive(() => this.privatizePublicNote(file, previous, moveRevision))
         .catch((error) => {
           this.progress = undefined;
           this.lastError = error instanceof Error ? error.message : String(error);
@@ -782,7 +782,11 @@ export class SyncCoordinator {
   }
 
   async runManual(): Promise<void> {
-    await this.publicStagePersistence;
+    while (true) {
+      const staging = this.publicStagePersistence;
+      await staging;
+      if (staging === this.publicStagePersistence) break;
+    }
     this.logger.debug("Manual synchronization requested", {
       state: this.state,
       pendingFiles: this.pendingFiles.size,
@@ -1773,7 +1777,14 @@ export class SyncCoordinator {
       await this.collectExpiredAttachmentRetention(vault);
       this.startProgress("更新本地同步状态", 1);
       const active = this.app.workspace.getActiveFile();
-      if (active) this.currentAuthor = (await git.log(active.path, 1))[0]?.author;
+      this.currentAuthor = undefined;
+      if (active) {
+        try {
+          this.currentAuthor = (await git.log(active.path, 1))[0]?.author;
+        } catch (error: unknown) {
+          this.logger.warn("Could not refresh active note author after sync", { path: active.path, error });
+        }
+      }
       this.advanceProgress("作者信息");
       if (settings.privateSyncEnabled && settings.privateSyncWithTeam) {
         await this.executePrivateNotesSync(vault);
@@ -2464,12 +2475,14 @@ export class SyncCoordinator {
       }
 
       this.assertStableNoteMove(file, currentPath, moveRevision);
+      await this.stageNoteMigration(vault, currentPath, file, currentPath, moveRevision);
       this.advanceProgress(currentPath);
       this.progress = undefined;
       this.lastError = "";
       this.pendingFiles.add(currentPath);
       for (const attachment of plan.attachments) this.pendingAssets.add(attachment.targetPath);
       this.recordPrivateMigration();
+      if (this.hasPublicStagedChanges) this.setState("local-changes");
       this.scheduleSync();
       if (plan.attachments.length) {
         this.callbacks.onNotice(`私人草稿已发布，并整理 ${plan.attachments.length} 个附件。`);
@@ -2578,12 +2591,14 @@ export class SyncCoordinator {
       }
 
       this.assertStableNoteMove(file, currentPath, moveRevision);
+      await this.stageNoteMigration(vault, originalPath, file, currentPath, moveRevision);
       this.advanceProgress(currentPath);
       this.progress = undefined;
       this.lastError = "";
       this.pendingFiles.add(normalizeVaultPath(originalPath));
       for (const sourcePath of removedSources) this.pendingAssets.add(sourcePath);
       this.recordPrivateMigration();
+      if (this.hasPublicStagedChanges) this.setState("local-changes");
       this.scheduleSync();
       if (plan.attachments.length) {
         this.callbacks.onNotice(`笔记已移入“私人笔记”，并整理 ${plan.attachments.length} 个附件。`);
@@ -2625,6 +2640,15 @@ export class SyncCoordinator {
         ? `${reason}；笔记已移回原公共路径`
         : `${reason}；无法自动移回原路径，请检查当前笔记位置`);
     }
+  }
+
+  /** Migration writes suppress normal Vault events, so persist the public side explicitly. */
+  private async stageNoteMigration(vault: BinaryVault, publicPath: string, file: TFile, currentPath: string, moveRevision: number): Promise<void> {
+    const git = this.createRepository(vault);
+    if (!(await git.exists())) return;
+    this.assertStableNoteMove(file, currentPath, moveRevision);
+    await git.stageManagedEventPath(publicPath);
+    this.hasPublicStagedChanges = true;
   }
 
   /** Both public-to-private and private-to-public moves must suppress identical vault events. */

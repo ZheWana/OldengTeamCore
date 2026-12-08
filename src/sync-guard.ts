@@ -1,6 +1,7 @@
 import { FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER } from "./constants";
 import { parseFileAuthorRegistry } from "./file-authors";
 import { validateManifest } from "./manifest";
+import { maskMarkdownCode } from "./markdown-code";
 import { parseSharedPluginState, SHARED_PLUGIN_STATE_PATH } from "./shared-plugins";
 import type { TeamCoreSettings } from "./types";
 import { collectPrivateAttachmentReferences, isAssetPath, isConfigPath, isImageAttachmentPath, normalizeVaultPath, type BinaryVault } from "./vault";
@@ -8,7 +9,7 @@ import { collectPrivateAttachmentReferences, isAssetPath, isConfigPath, isImageA
 export const MAX_PUBLIC_GIT_BINARY_BYTES = 2 * 1024 * 1024;
 const MAX_TEXT_SCAN_BYTES = 512 * 1024;
 const CONFIG_BUNDLE_PATTERN = /(^|[^A-Za-z0-9_-])(tc1|tcp1)\.[A-Za-z0-9_-]{24,}/;
-const PRIVATE_WIKILINK_PATTERN = new RegExp(`\\[\\[\\s*${PRIVATE_FOLDER}/[^\\]]+\\]\\]`);
+const PRIVATE_WIKILINK_PATTERN = new RegExp(`\\[\\[[ \\t]*${PRIVATE_FOLDER}/[^\\]\\r\\n]+\\]\\]`);
 const PRIVATE_MDLINK_PATTERN = new RegExp(`\\]\\(\\s*<?(?:\\./)?${PRIVATE_FOLDER}/[^>)]+>?\\s*\\)`);
 const JUNK_SEGMENT_PATTERN = /(^|\/)(node_modules|__pycache__|\.venv)(\/|$)/i;
 const JUNK_EXTENSION_PATTERN = /\.(tmp|log)$/i;
@@ -45,7 +46,8 @@ function collectConfiguredSecrets(settings: Pick<
 
 function containsPrivateMarkdownLink(markdown: string, filepath: string): boolean {
   if (collectPrivateAttachmentReferences(markdown, filepath).length > 0) return true;
-  return PRIVATE_WIKILINK_PATTERN.test(markdown) || PRIVATE_MDLINK_PATTERN.test(markdown);
+  const withoutCode = maskMarkdownCode(markdown);
+  return PRIVATE_WIKILINK_PATTERN.test(withoutCode) || PRIVATE_MDLINK_PATTERN.test(withoutCode);
 }
 
 export async function validatePublicChangesBeforeCommit(

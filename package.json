@@ -1,6 +1,6 @@
 {
   "name": "team-core",
-  "version": "0.1.31",
+  "version": "0.1.32",
   "description": "Cross-platform Oldeng Team Core collaboration plugin for Obsidian",
   "main": "main.js",
   "type": "module",
@@ -42,6 +42,7 @@
     "url": "https://github.com/ZheWana/OldengTeamCore/issues"
   },
   "dependencies": {
+    "@lezer/markdown": "^1.8.3",
     "buffer": "^6.0.3",
     "diff3": "0.0.3",
     "fflate": "^0.8.3",
