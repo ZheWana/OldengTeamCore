@@ -74,9 +74,9 @@ If the Community Plugins directory is unavailable, download the matching `main.j
 - **Shared team AI rules**: edits `.team/agents-rules.md` in Settings and automatically synthesizes local-only `AGENTS.md` (git-ignored, preserving personal sections outside the managed block).
 - **Multi-layer hard guardrails**: installs `.git/hooks/{pre-commit, pre-push, reference-transaction}` to block external Git CLI mutations with actionable Agent guidance; enforces real-time image link validation, anti-truncation checks, and a 60s burst circuit breaker on public MCP writes (while letting private drafting and publishing flow freely); runs a Pre-Sync Gate blocking corrupted `.team/*.json`, private-link leaks, leaked credentials, raw images, junk files, and oversized binaries; and verifies admin permission before remote reset/init operations.
 
-### Browser Web Clipper Extension (Oldeng Team Core Clipper)
+### Browser Web Clipper Extension (OldengClipper)
 
-Ships with a zero-dependency Chrome/Edge Manifest V3 extension ([`clipper-extension/`](./clipper-extension)), packaged as `oldeng-team-core-clipper-<version>.zip` on every [GitHub Release](https://github.com/ZheWana/OldengTeamCore/releases):
+Ships with a zero-dependency Chrome/Edge Manifest V3 extension **OldengClipper** ([`clipper-extension/`](./clipper-extension)), packaged as `OldengClipper-<version>.zip` on every [GitHub Release](https://github.com/ZheWana/OldengTeamCore/releases):
 
 1. Unzip the archive, open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, and click **Load unpacked** on the extracted folder.
 2. With desktop Obsidian open, click the blue crystal toolbar icon for **zero-config local connection** (auto-authenticated for browser extension origins while rejecting arbitrary websites).

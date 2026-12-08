@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Oldeng Team Core Clipper",
+  "name": "OldengClipper",
   "version": "0.1.31",
-  "description": "与 Obsidian Oldeng Team Core 深度联动的网页剪藏扩展：实时读取知识库目录、直抓防盗链图片进内容寻址图床、一键联动个人看板。",
+  "description": "OldengClipper —— 与 Obsidian Oldeng Team Core 深度联动的 Chrome / Edge 网页剪藏扩展：实时同步知识库目录、直抓防盗链图片进内容寻址图床、一键联动任意笔记与看板。",
   "permissions": [
     "activeTab",
     "scripting",

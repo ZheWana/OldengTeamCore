@@ -35,7 +35,7 @@ jobs:
             dist/styles.css
       - name: Package Clipper browser extension
         run: |
-          (cd clipper-extension && zip -r "../dist/oldeng-team-core-clipper-$GITHUB_REF_NAME.zip" .)
+          (cd clipper-extension && zip -r "../dist/OldengClipper-$GITHUB_REF_NAME.zip" .)
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -44,4 +44,4 @@ jobs:
             --verify-tag \
             --title "Oldeng Team Core $GITHUB_REF_NAME" \
             --notes-file ".github/release-notes/$GITHUB_REF_NAME.md" \
-            dist/main.js dist/manifest.json dist/styles.css "dist/oldeng-team-core-clipper-$GITHUB_REF_NAME.zip"
+            dist/main.js dist/manifest.json dist/styles.css "dist/OldengClipper-$GITHUB_REF_NAME.zip"

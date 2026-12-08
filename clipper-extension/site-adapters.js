@@ -1,5 +1,5 @@
 /**
- * Site-specific adapters + universal DOM-to-Markdown engine for Oldeng Team Core Clipper.
+ * Site-specific adapters + universal DOM-to-Markdown engine for OldengClipper.
  * Runs in both Chrome/Edge content scripts (window.TeamCoreClipperEngine) and Node/Vitest tests.
  */
 (function initTeamCoreClipperEngine(globalScope) {

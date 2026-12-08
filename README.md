@@ -74,9 +74,9 @@ Oldeng Team Core 使用 Git 同步 Markdown 笔记与团队插件配置，使用
 - **团队 AI 规范托管**：在设置页维护随团队同步的 `.team/agents-rules.md`，插件自动写入本机 `AGENTS.md` 托管区块（不进 Git、保留区块外个人规范）。
 - **多层硬护栏**：自动安装 `.git/hooks/{pre-commit, pre-push, reference-transaction}` 拦截外部 Git CLI 写入并输出改走 MCP/插件的指引；公共区 MCP 写入内置图片链接实时校验、防截断护栏与 60 秒 15 次防暴走熔断（`私人笔记/` 起草与发布草稿免受熔断限制）；同步前自动拦截损坏的 `.team/*.json`、跨区私链、凭据泄露、普通目录原始图片、临时垃圾与超大二进制文件；远端重置/初始化操作前置校验管理员权限。
 
-### 浏览器网页剪藏扩展（Oldeng Team Core Clipper）
+### 浏览器网页剪藏扩展（OldengClipper）
 
-仓库内置零依赖 Chrome / Edge 扩展（[`clipper-extension/`](./clipper-extension)），每个版本同时在 [GitHub Releases](https://github.com/ZheWana/OldengTeamCore/releases) 提供 `oldeng-team-core-clipper-<version>.zip` 直接下载：
+仓库内置零依赖 Chrome / Edge 扩展 **OldengClipper**（[`clipper-extension/`](./clipper-extension)），每个版本同时在 [GitHub Releases](https://github.com/ZheWana/OldengTeamCore/releases) 提供 `OldengClipper-<version>.zip` 直接下载：
 
 1. 解压 zip 后，在 Chrome / Edge 打开 `chrome://extensions`（或 `edge://extensions`），开启 **开发者模式**，点击 **加载已解压的扩展程序** 选择解压后的目录即可。
 2. 保持桌面端 Obsidian 打开，点击浏览器工具栏的蓝色黑曜石图标即可**零配置直连本机知识库**（无需复制配对码，同时拒绝普通网页跨站访问）。
