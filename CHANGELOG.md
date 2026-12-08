@@ -10,8 +10,9 @@
   - Resolve uncommitted moved files immediately via blob SHA-1 matching (excluding empty 0-byte files to prevent collisions on newly created untitled notes) and automatically migrate `.team/file-authors.json` entries on Obsidian rename events.
 - **Admin Permission Hardening for Remote Reset Operations**:
   - Verify admin permission against companion `GET /api/whoami` before `initializeEmptyRemote` and `clearRemoteData`, and reorder `clearRemoteData` to delete the Git branch (hitting server `pre-receive` admin gates) before clearing S3 objects.
-- **AI Collaboration Private Draft Workflow**:
+- **AI Collaboration Private Draft Workflow & Onboarding UX**:
   - Exempt `write_private_note`, `import_attachment(private)`, and `publish_private_note` from the public 60s burst circuit breaker and large-shrink guard while keeping full guardrails on public mutations.
+  - Move the `团队密码` (`gitPassword`) field back to the top **个人身份与快速配置** section right beneath `个人 username`, so first-time members can pull encrypted remote config without opening Advanced Settings.
 
 ## 0.1.30 - 2026-12-08
 

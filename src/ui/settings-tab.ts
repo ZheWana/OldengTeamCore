@@ -95,6 +95,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     const groups: SettingDefinitionItem[] = [
       this.group("个人身份与快速配置", [
         this.textDefinition("个人 username", "gitUsername", false),
+        this.textDefinition("团队密码", "gitPassword", true),
         this.remoteConfigDefinition(),
         this.transferDefinition(),
         this.cloneRemoteDefinition()
@@ -116,8 +117,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     if (this.advancedExpanded) {
       groups.push(
         this.group("Git 连接配置（团队同步）", [
-          this.textDefinition("Git 远端 URL", "gitUrl", false),
-          this.textDefinition("团队密码", "gitPassword", true)
+          this.textDefinition("Git 远端 URL", "gitUrl", false)
         ]),
         this.group("公共附件存储（团队同步）", this.attachmentStorageDefinitions()),
         this.group("团队公共管理（影响全员）", [
@@ -146,6 +146,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     containerEl.addClass("team-core-settings");
     new Setting(containerEl).setName("个人身份与快速配置").setHeading();
     this.addTextControl(new Setting(containerEl).setName("个人 username"), "gitUsername", false);
+    this.addTextControl(new Setting(containerEl).setName("团队密码"), "gitPassword", true);
     this.addRemoteConfigControl(new Setting(containerEl).setName("服务器加密配置"));
     this.addTransferControl(new Setting(containerEl).setName("配置字符串"));
     this.addCloneRemoteAction(new Setting(containerEl).setName("从远端知识库导入").setDesc("新成员首次加入时用：把团队现有的文章、图片和公共插件一次性导入这个空知识库。"));
@@ -167,7 +168,6 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     if (this.advancedExpanded) {
       new Setting(containerEl).setName("Git 连接配置（团队同步）").setHeading();
       this.addTextControl(new Setting(containerEl).setName("Git 远端 URL"), "gitUrl", false);
-      this.addTextControl(new Setting(containerEl).setName("团队密码"), "gitPassword", true);
       new Setting(containerEl).setName("公共附件存储（团队同步）").setHeading();
       this.addAttachmentProviderControl(new Setting(containerEl).setName("存储方式").setDesc("团队笔记里的图片和附件会存在这里。如果要换存储位置，记得通知大家一起同步新配置。"));
       if (this.teamPlugin.teamCoreSettings.attachmentStorageProvider === "webdav") {
