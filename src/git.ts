@@ -1712,45 +1712,151 @@ export class GitRepository {
     return referenced;
   }
 
+  async headMarkdownBlobPaths(): Promise<Map<string, string[]>> {
+    const byOid = new Map<string, string[]>();
+    const configDirectory = normalizeVaultPath(this.configDir);
+    const hasHead = await this.headOid().catch(() => undefined);
+    if (!hasHead) return byOid;
+    await walk({
+      fs: this.fs,
+      dir: "",
+      trees: [TREE({ ref: "HEAD" })],
+      map: async (filepath, [head]) => {
+        if (!head) return undefined;
+        if (await head.type() === "tree") {
+          return filepath === "assets" || filepath === configDirectory || filepath === "私人笔记" || filepath === ".trash" ? null : undefined;
+        }
+        if (!filepath.endsWith(".md") || filepath.startsWith(".team/")) return undefined;
+        const oid = await head.oid();
+        const list = byOid.get(oid) ?? [];
+        list.push(filepath);
+        byOid.set(oid, list);
+        return undefined;
+      }
+    });
+    return byOid;
+  }
+
   async fileAuthorsIndex(onProgress?: (current: number, total: number) => void): Promise<Map<string, string[]>> {
-    const commits = await git.log({ fs: this.fs, dir: "" });
+    const commits = (await git.log({ fs: this.fs, dir: "" })).reverse();
     const authorsByPath = new Map<string, Set<string>>();
     const bulkInitPaths = new Set<string>();
     const cache = {};
     const configDirectory = normalizeVaultPath(this.configDir);
+    type WalkChange = { path: string; currentOid?: string; parentOid?: string };
+
     for (const [index, entry] of commits.entries()) {
       const author = entry.commit.author.name.trim();
-      if (author) {
-        const changed = await walk({
-          fs: this.fs,
-          dir: "",
-          trees: [TREE({ ref: entry.oid }), ...entry.commit.parent.map((oid) => TREE({ ref: oid }))],
-          cache,
-          map: async (filepath, [current, ...parents]) => {
-            const treeEntry = current ?? parents.find(Boolean);
-            if (!treeEntry) return undefined;
-            if (await treeEntry.type() === "tree") {
-              return filepath === "assets" || filepath === configDirectory || filepath === "私人笔记" || filepath === ".trash" ? null : undefined;
-            }
-            if (!filepath.endsWith(".md") || filepath.startsWith(".team/")) return undefined;
-            const currentOid = current ? await current.oid() : undefined;
-            const parentOids = await Promise.all(parents.map(async (candidate) => candidate ? candidate.oid() : undefined));
-            if (entry.commit.parent.length > 1) {
-              // The path was inherited unchanged from at least one parent:
-              // this merge did not author it. A new blob relative to every
-              // parent is a deliberate merge-resolution contribution.
-              return currentOid && !parentOids.includes(currentOid) ? filepath : undefined;
-            }
-            return currentOid === parentOids[0] ? undefined : filepath;
+      const changed = (await walk({
+        fs: this.fs,
+        dir: "",
+        trees: [TREE({ ref: entry.oid }), ...entry.commit.parent.map((oid) => TREE({ ref: oid }))],
+        cache,
+        map: async (filepath, [current, ...parents]) => {
+          const treeEntry = current ?? parents.find(Boolean);
+          if (!treeEntry) return undefined;
+          if (await treeEntry.type() === "tree") {
+            return filepath === "assets" || filepath === configDirectory || filepath === "私人笔记" || filepath === ".trash" ? null : undefined;
           }
-        }) as string[];
-        if (this.isBulkInitialImportCommit(entry.commit.parent.length, entry.commit.message, changed.length)) {
-          for (const path of changed) bulkInitPaths.add(path);
-        } else {
-          for (const path of changed) {
-            const authors = authorsByPath.get(path) ?? new Set<string>();
+          if (!filepath.endsWith(".md") || filepath.startsWith(".team/")) return undefined;
+          const currentOid = current ? await current.oid() : undefined;
+          const parentOids = await Promise.all(parents.map(async (candidate) => candidate ? candidate.oid() : undefined));
+          if (entry.commit.parent.length > 1) {
+            // The path was inherited unchanged from at least one parent:
+            // this merge did not author it. A new blob relative to every
+            // parent is a deliberate merge-resolution contribution.
+            return currentOid && !parentOids.includes(currentOid)
+              ? { path: filepath, currentOid, parentOid: parentOids[0] }
+              : undefined;
+          }
+          return currentOid === parentOids[0] ? undefined : { path: filepath, currentOid, parentOid: parentOids[0] };
+        }
+      }) as WalkChange[]).filter(Boolean);
+
+      if (this.isBulkInitialImportCommit(entry.commit.parent.length, entry.commit.message, changed.length)) {
+        for (const item of changed) {
+          if (item.currentOid) bulkInitPaths.add(item.path);
+        }
+      } else {
+        // Pair deleted and added Markdown blobs with identical OIDs as pure renames
+        // so reorganizing folders preserves original authors and UNCLAIMED status
+        // without falsely attributing moved notes to the person who moved them.
+        const deletedByOid = new Map<string, string[]>();
+        const deletedByBase = new Map<string, string[]>();
+        const added: WalkChange[] = [];
+        const modified: WalkChange[] = [];
+
+        for (const item of changed) {
+          if (!item.currentOid && item.parentOid) {
+            const oidList = deletedByOid.get(item.parentOid) ?? [];
+            oidList.push(item.path);
+            deletedByOid.set(item.parentOid, oidList);
+            const base = item.path.slice(item.path.lastIndexOf("/") + 1);
+            const baseList = deletedByBase.get(base) ?? [];
+            baseList.push(item.path);
+            deletedByBase.set(base, baseList);
+          } else if (item.currentOid && !item.parentOid) {
+            added.push(item);
+          } else if (item.currentOid) {
+            modified.push(item);
+          }
+        }
+
+        const matchedDeleted = new Set<string>();
+        const inheritHistory = (oldPath: string, newPath: string): void => {
+          const prevAuthors = authorsByPath.get(oldPath);
+          if (prevAuthors?.size) {
+            const nextAuthors = authorsByPath.get(newPath) ?? new Set<string>();
+            for (const prev of prevAuthors) nextAuthors.add(prev);
+            authorsByPath.set(newPath, nextAuthors);
+          }
+          if (bulkInitPaths.has(oldPath)) {
+            bulkInitPaths.add(newPath);
+          }
+        };
+
+        const EMPTY_GIT_BLOB_OID = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+        for (const item of added) {
+          const base = item.path.slice(item.path.lastIndexOf("/") + 1);
+          const isEmptyBlob = item.currentOid === EMPTY_GIT_BLOB_OID;
+          const exactCandidates = item.currentOid ? deletedByOid.get(item.currentOid) : undefined;
+          const exactOld = exactCandidates?.find((candidate) =>
+            !matchedDeleted.has(candidate)
+            && (!isEmptyBlob || candidate.slice(candidate.lastIndexOf("/") + 1) === base)
+          );
+          if (exactOld) {
+            matchedDeleted.add(exactOld);
+            inheritHistory(exactOld, item.path);
+            continue;
+          }
+          const baseCandidates = deletedByBase.get(base);
+          const baseOld = baseCandidates?.length === 1 && !matchedDeleted.has(baseCandidates[0]) ? baseCandidates[0] : undefined;
+          if (baseOld) {
+            matchedDeleted.add(baseOld);
+            inheritHistory(baseOld, item.path);
+          }
+          if (author) {
+            const authors = authorsByPath.get(item.path) ?? new Set<string>();
             authors.add(author);
-            authorsByPath.set(path, authors);
+            authorsByPath.set(item.path, authors);
+          }
+        }
+
+        if (author) {
+          for (const item of modified) {
+            const authors = authorsByPath.get(item.path) ?? new Set<string>();
+            authors.add(author);
+            authorsByPath.set(item.path, authors);
+          }
+        }
+
+        // Remove deleted paths (including rename sources whose history has been
+        // transferred to their new paths) so deleted files do not linger as ghost
+        // entries or leak onto a brand-new file later created at the same path.
+        for (const item of changed) {
+          if (!item.currentOid && item.parentOid) {
+            authorsByPath.delete(item.path);
+            bulkInitPaths.delete(item.path);
           }
         }
       }
@@ -1758,7 +1864,7 @@ export class GitRepository {
     }
     const result = new Map<string, string[]>();
     for (const [path, authors] of authorsByPath.entries()) {
-      result.set(path, [...authors]);
+      result.set(path, [...authors].reverse());
     }
     for (const path of bulkInitPaths) {
       if (!result.has(path)) result.set(path, [UNCLAIMED_AUTHOR]);

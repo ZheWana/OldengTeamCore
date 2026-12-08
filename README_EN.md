@@ -70,9 +70,17 @@ If the Community Plugins directory is unavailable, download the matching `main.j
 
 ### AI collaboration and safety guardrails
 
-- **Local loopback MCP bridge (desktop-only, enabled by default)**: binds strictly to `127.0.0.1` with a random port and local bearer token, automatically maintaining `.mcp.json` and zero-dependency `mcp-stdio.mjs`. Exposes 18 tools for public/private note read/write, full-text search, folder listing, link-safe move/trash, author management, guarded sync, and content-addressed `import_attachment`.
+- **Local loopback MCP & Clipper bridge (desktop-only, enabled by default)**: binds strictly to `127.0.0.1` (preferring port `27124`), automatically maintaining `.mcp.json` and zero-dependency `mcp-stdio.mjs`. Exposes 18 MCP tools for public/private note read/write, full-text search, folder listing, link-safe move/trash, author management, guarded sync, and content-addressed `import_attachment`.
 - **Shared team AI rules**: edits `.team/agents-rules.md` in Settings and automatically synthesizes local-only `AGENTS.md` (git-ignored, preserving personal sections outside the managed block).
-- **Multi-layer hard guardrails**: installs `.git/hooks/{pre-commit, pre-push, reference-transaction}` to block external Git CLI mutations with actionable Agent guidance; enforces real-time image link validation, anti-truncation checks, and a 60s burst circuit breaker in MCP; and runs a Pre-Sync Gate blocking corrupted `.team/*.json`, private-link leaks, leaked credentials, raw images, junk files, and oversized binaries.
+- **Multi-layer hard guardrails**: installs `.git/hooks/{pre-commit, pre-push, reference-transaction}` to block external Git CLI mutations with actionable Agent guidance; enforces real-time image link validation, anti-truncation checks, and a 60s burst circuit breaker on public MCP writes (while letting private drafting and publishing flow freely); runs a Pre-Sync Gate blocking corrupted `.team/*.json`, private-link leaks, leaked credentials, raw images, junk files, and oversized binaries; and verifies admin permission before remote reset/init operations.
+
+### Browser Web Clipper Extension (Oldeng Team Core Clipper)
+
+Ships with a zero-dependency Chrome/Edge Manifest V3 extension ([`clipper-extension/`](./clipper-extension)), packaged as `oldeng-team-core-clipper-<version>.zip` on every [GitHub Release](https://github.com/ZheWana/OldengTeamCore/releases):
+
+1. Unzip the archive, open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, and click **Load unpacked** on the extracted folder.
+2. With desktop Obsidian open, click the blue crystal toolbar icon for **zero-config local connection** (auto-authenticated for browser extension origins while rejecting arbitrary websites).
+3. **Highlights**: live fuzzy-searchable public/private Vault folder tree; CORS-free background image localization into content-addressed `assets/tc-sha256-*`; **22 built-in site adapters** (WeChat, Zhihu Column/Answer, CSDN, Cnblogs, Juejin, SegmentFault, OSChina, Geekbang/InfoQ, Aliyun/Tencent Cloud, Bilibili Video/Column, YouTube, Xiaoheihe, Xiaohongshu, Sspai, Douban, GitHub, Stack Overflow, Medium/Substack, Dev.to, and WordPress/Hexo/Hugo/VitePress/MDX blogs); lossless extraction of 8 LaTeX math engines and `published_at` dates; embedded responsive `iframe` players for Bilibili and YouTube; and one-click insertion of the clipped note link into any Kanban column or note heading.
 
 ### Encrypted remote config and inbox pull
 
@@ -82,7 +90,7 @@ If the Community Plugins directory is unavailable, download the matching `main.j
 ### Knowledge base mindmap, outline mindmap writing, and Markdown Kanban
 
 - **Outline mindmap writing view (lossless Markdown)**: switch any `.md` note into a keyboard-first outline mindmap via the top-right header icon or file menu—ideal for drafting step-by-step tutorials by organizing headings and screenshots first, then switching back to Markdown to write prose. Supports XMind-style mouse-free controls (`Enter` sibling, `Tab` child, `Space` or direct typing with full CJK IME support, `Shift+Enter` body prose, `Ctrl+V` inline image paste that automatically derives visual image child cards, `Alt+Arrows` reorder/reparent, `/` anchored collapse/expand, `Ctrl+E` switch back to Markdown), a context-aware top-left shortcut HUD, and high-DPI SVG export.
-- **Knowledge base mindmap**: native SVG mindmap view with cursor-anchored zoom, smooth panning, live search & focus, right-click subfolder focus, a private-notes visibility toggle, a top-left shortcut HUD, and full keyboard navigation (`Arrows`, `Space`, `Enter`, `0`).
+- **Knowledge base mindmap**: native SVG mindmap view with cursor-anchored zoom, smooth panning, live search & focus, right-click subfolder focus, a private-notes visibility toggle, and full keyboard navigation (`Arrows`, `Space`, `Enter`, `0`).
 - **Markdown Kanban view**: pure Markdown-backed board view (compatible with `kanban-plugin:` and `team-core-board:` frontmatter) supporting **Board / List / Table** modes, draggable lane widths, and one-click switch to Markdown source. Includes cross-lane drag-and-drop, a native Obsidian Live Preview card editor modal (`Ctrl+N` quick add, guarded against external sync overwrites), `#tag` filtering, multi-note task/char progress trackers, archiving, direct inbox pulling, and one-click promotion of a card into a standalone note linked via `[[wikilink]]`.
 - **One-step `[[` creation & unified Git Diff**: typing `[[` with zero matches offers direct `Create & link` note creation, with second-`Tab` folder expansion; Local Changes and Commit History feature flicker-free in-place refresh and a GitHub-style unified Diff modal.
 

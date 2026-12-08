@@ -14,6 +14,16 @@ export interface FileAuthorHistory {
   exists(): Promise<boolean>;
   fileAuthors(filepath: string): Promise<string[]>;
   fileAuthorsIndex?(onProgress?: (current: number, total: number) => void): Promise<Map<string, string[]>>;
+  headMarkdownBlobPaths?(): Promise<Map<string, string[]>>;
+}
+
+async function computeGitBlobOid(bytes: Uint8Array): Promise<string> {
+  const header = new TextEncoder().encode(`blob ${bytes.byteLength}\0`);
+  const combined = new Uint8Array(header.byteLength + bytes.byteLength);
+  combined.set(header, 0);
+  combined.set(bytes, header.byteLength);
+  const digest = await crypto.subtle.digest("SHA-1", combined);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 export interface FileAuthorProgress {
@@ -131,6 +141,7 @@ export class FileAuthorService {
   private registryPromise: Promise<FileAuthorRegistry> | undefined;
   private repositoryExistsPromise: Promise<boolean> | undefined;
   private historyIndexPromise: Promise<Map<string, string[]>> | undefined;
+  private headBlobPathsPromise: Promise<Map<string, string[]>> | undefined;
   private readonly authorCache = new Map<string, Promise<string[]>>();
 
   constructor(
@@ -144,6 +155,7 @@ export class FileAuthorService {
     this.registryPromise = undefined;
     this.repositoryExistsPromise = undefined;
     this.historyIndexPromise = undefined;
+    this.headBlobPathsPromise = undefined;
     this.authorCache.clear();
   }
 
@@ -230,6 +242,21 @@ export class FileAuthorService {
     return registry;
   }
 
+  async migrateMovedPath(oldPath: string, newPath: string): Promise<boolean> {
+    const from = normalizeVaultPath(oldPath);
+    const to = normalizeVaultPath(newPath);
+    if (!from || !to || from === to || !isAuthorableFilePath(to)) return false;
+    const registry = await readFileAuthorRegistry(this.vault).catch(() => undefined);
+    if (!registry) return false;
+    const existing = registry.files[from];
+    if (!existing?.length) return false;
+    const files = { ...registry.files };
+    delete files[from];
+    if (!files[to]?.length) files[to] = existing;
+    await this.persistRegistry({ version: FILE_AUTHORS_VERSION, files });
+    return true;
+  }
+
   displayAuthors(authors: readonly string[]): string[] {
     return this.authorDisplay.displayMany(authors);
   }
@@ -239,7 +266,67 @@ export class FileAuthorService {
     const assigned = registry.files[path];
     if (assigned) return this.displayAuthors(assigned);
     if (!await this.repositoryExists()) return [];
+    if (this.history.fileAuthorsIndex) {
+      const historyIndex = await this.getHistoryIndex();
+      const historical = historyIndex.get(path);
+      if (historical?.length) return this.displayAuthors(historical);
+      const movedSource = await this.resolveUncommittedRenameSource(path, historyIndex, registry);
+      if (movedSource) {
+        const inherited = registry.files[movedSource] ?? historyIndex.get(movedSource) ?? [];
+        if (inherited.length) return this.displayAuthors(inherited);
+      }
+      return [];
+    }
     return this.displayAuthors(assignedOrHistoricalAuthors(registry, path, await this.history.fileAuthors(path)));
+  }
+
+  private async resolveUncommittedRenameSource(
+    path: string,
+    historyIndex: ReadonlyMap<string, string[]>,
+    registry: FileAuthorRegistry
+  ): Promise<string | undefined> {
+    if (!this.history.headMarkdownBlobPaths) return undefined;
+    const headBlobs = await this.getHeadBlobPaths().catch(() => undefined);
+    if (!headBlobs?.size) return undefined;
+
+    // 1. Exact Git blob OID match against a HEAD path that has been moved away on disk.
+    // Never match empty/whitespace-only notes by blob OID alone because every brand-new
+    // empty note shares the empty-blob SHA-1 (e69de29bb2d1d6434b8b29ae775ad8c2e48c5391).
+    const bytes = await this.vault.read(path).catch(() => undefined);
+    const hasNonEmptyContent = Boolean(bytes && bytes.byteLength > 0 && new TextDecoder().decode(bytes).trim().length > 0);
+    if (bytes && hasNonEmptyContent) {
+      const oid = await computeGitBlobOid(new Uint8Array(bytes)).catch(() => undefined);
+      if (oid) {
+        const candidates = headBlobs.get(oid) ?? [];
+        for (const candidate of candidates) {
+          if (candidate === path) continue;
+          if (!(await this.vault.exists(candidate))) return candidate;
+        }
+      }
+    }
+
+    // 2. Fallback: unique missing HEAD path with the exact same filename (e.g. moved + relative links updated).
+    const base = path.slice(path.lastIndexOf("/") + 1);
+    const missingSameName: string[] = [];
+    const seen = new Set<string>();
+    for (const candidate of [...Object.keys(registry.files), ...historyIndex.keys()]) {
+      if (candidate === path || seen.has(candidate)) continue;
+      seen.add(candidate);
+      if (candidate.slice(candidate.lastIndexOf("/") + 1) !== base) continue;
+      if (!(await this.vault.exists(candidate))) missingSameName.push(candidate);
+    }
+    return missingSameName.length === 1 ? missingSameName[0] : undefined;
+  }
+
+  private getHeadBlobPaths(): Promise<Map<string, string[]>> {
+    if (!this.headBlobPathsPromise) {
+      const request = this.history.headMarkdownBlobPaths!().catch((error: unknown) => {
+        if (this.headBlobPathsPromise === request) this.headBlobPathsPromise = undefined;
+        throw error;
+      });
+      this.headBlobPathsPromise = request;
+    }
+    return this.headBlobPathsPromise;
   }
 
   private repositoryExists(): Promise<boolean> {

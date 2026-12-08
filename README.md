@@ -70,9 +70,17 @@ Oldeng Team Core 使用 Git 同步 Markdown 笔记与团队插件配置，使用
 
 ### AI 协作与安全护栏
 
-- **本地 MCP 桥接（仅桌面端、默认开启）**：仅监听本机 `127.0.0.1` 随机端口，随机令牌保存在本机配置目录中，并自动维护 `.mcp.json` 与零依赖 `mcp-stdio.mjs`。提供 18 个工具，覆盖公共/私人笔记读写、正文全文检索、目录树、保双链移动、回收站删除、作者归属、受控同步与 `import_attachment` 内容寻址附件导入。
+- **本地 MCP 桥接与浏览器剪藏（仅桌面端、默认开启）**：优先监听本机 `127.0.0.1:27124`（冲突时顺延），随机令牌保存在本机配置目录中，并自动维护 `.mcp.json` 与零依赖 `mcp-stdio.mjs`。提供 18 个 MCP 工具覆盖公共/私人笔记读写、全文检索、目录树、保双链移动、回收站删除、作者归属、受控同步与 `import_attachment` 内容寻址附件导入。
 - **团队 AI 规范托管**：在设置页维护随团队同步的 `.team/agents-rules.md`，插件自动写入本机 `AGENTS.md` 托管区块（不进 Git、保留区块外个人规范）。
-- **多层硬护栏**：自动安装 `.git/hooks/{pre-commit, pre-push, reference-transaction}` 拦截外部 Git CLI 写入并输出改走 MCP/插件的指引；MCP 写入内置图片链接实时校验、防截断护栏与 60 秒 15 次防暴走熔断；同步前自动拦截损坏的 `.team/*.json`、跨区私链、凭据泄露、普通目录原始图片、临时垃圾与超大二进制文件。
+- **多层硬护栏**：自动安装 `.git/hooks/{pre-commit, pre-push, reference-transaction}` 拦截外部 Git CLI 写入并输出改走 MCP/插件的指引；公共区 MCP 写入内置图片链接实时校验、防截断护栏与 60 秒 15 次防暴走熔断（`私人笔记/` 起草与发布草稿免受熔断限制）；同步前自动拦截损坏的 `.team/*.json`、跨区私链、凭据泄露、普通目录原始图片、临时垃圾与超大二进制文件；远端重置/初始化操作前置校验管理员权限。
+
+### 浏览器网页剪藏扩展（Oldeng Team Core Clipper）
+
+仓库内置零依赖 Chrome / Edge 扩展（[`clipper-extension/`](./clipper-extension)），每个版本同时在 [GitHub Releases](https://github.com/ZheWana/OldengTeamCore/releases) 提供 `oldeng-team-core-clipper-<version>.zip` 直接下载：
+
+1. 解压 zip 后，在 Chrome / Edge 打开 `chrome://extensions`（或 `edge://extensions`），开启 **开发者模式**，点击 **加载已解压的扩展程序** 选择解压后的目录即可。
+2. 保持桌面端 Obsidian 打开，点击浏览器工具栏的蓝色黑曜石图标即可**零配置直连本机知识库**（无需复制配对码，同时拒绝普通网页跨站访问）。
+3. **核心能力**：实时模糊搜索知识库公共/私人目录树；后台无 CORS 直抓防盗链图片进内容寻址 `assets/tc-sha256-*`；内置 **22 套国内外站点适配器**（公众号、知乎专栏/回答、CSDN、博客园、掘金、思否、开源中国、极客时间、阿里云/腾讯云、B 站视频/专栏、YouTube、小黑盒、小红书、少数派、豆瓣、GitHub、Stack Overflow、Medium/Substack、Dev.to 与主流个人博客）；支持 8 种 LaTeX 数学公式无损还原、原文发布时间 `published_at` 提取、B 站/YouTube 响应式 `iframe` 嵌入式播放，以及**顺手将文章链接插入任意看板或笔记指定标题下**。
 
 ### 端到端加密配置与灵感拉取
 
@@ -82,7 +90,7 @@ Oldeng Team Core 使用 Git 同步 Markdown 笔记与团队插件配置，使用
 ### 知识库导图、大纲导图撰文与 Markdown 看板
 
 - **大纲导图撰文（Markdown 双向无损）**：任意 `.md` 笔记均可通过顶栏图标或右键菜单一键切入大纲思维导图视图，按「先搭标题大纲 + 挂截图排顺序 → 切回 Markdown 撰文」的流程高效写教程。支持 XMind 风格全键盘操作（`Enter` 同级、`Tab` 子级、`Space` / 直接打字含中文输入法原地编辑、`Shift+Enter` 写正文、`Ctrl+V` 光标处贴图并自动派生下级图片节点、`Alt+方向键` 调顺序与升降级、`/` 锚定折叠展开、`Ctrl+E` 切回 Markdown），内置左上角随状态切换的「搓招表」HUD 与高清 SVG 导出。
-- **知识库导图**：内置原生 SVG 思维导图视图，支持鼠标中心缩放、60fps 平移、实时搜索定位、右键聚焦任意专题目录分支、一键切换是否显示 `私人笔记/`，并内置左上角操作指引 HUD 与方向键/`Space`/`Enter` 键盘导航。
+- **知识库导图**：内置原生 SVG 思维导图视图，支持鼠标中心缩放、60fps 平移、实时搜索定位、右键聚焦任意专题目录分支、一键切换是否显示 `私人笔记/`，并支持方向键/`Space`/`Enter`/`0` 键盘导航。
 - **Markdown 看板视图**：基于纯 Markdown 文件（兼容 `kanban-plugin:` 与 `team-core-board:` frontmatter），支持 **看板（Board）/ 列表（List）/ 表格（Table）** 三种形态一键切换与「以 Markdown 原文打开」；内置跨列拖拽、可调列宽、原生 Obsidian Live Preview 卡片编辑弹窗（`Ctrl+N` 快速新建、防外部同步覆盖）、`#标签` 筛选、关联多篇笔记的任务/字数进度条、归档已完成卡片与一键转为独立笔记。
 - **单步 `[[` 新建与统一 Git Diff**：输入 `[[` 且当前库无匹配笔记时提供「新建并引用」一步建文，目录链接后二次按 `Tab` 可展开子目录路径；本地修改与提交历史视图支持无闪烁原地刷新与 GitHub 风格双栏行号统一 Diff 弹窗。
 

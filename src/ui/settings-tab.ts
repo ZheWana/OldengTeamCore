@@ -39,6 +39,7 @@ type TeamCorePluginHost = Plugin & {
   confirmRemoteOverwrite(): Promise<void>;
   getAiBridgeRuntimeInfo(): AiBridgeRuntimeInfo;
   generateAiWorkspaceConfig(): Promise<string[]>;
+  copyClipperPairingCode(): Promise<void>;
 };
 
 type TextSettingKey = "gitUrl" | "gitUsername" | "gitPassword" | "s3Endpoint" | "s3Region" | "s3Bucket" | "s3Prefix" | "s3AccessKey" | "s3SecretKey" | "attachmentWebdavUrl" | "attachmentWebdavUsername" | "attachmentWebdavPassword";
@@ -862,6 +863,21 @@ export class TeamCoreSettingTab extends PluginSettingTab {
         .setName("生成知识库 AI 规范与目录级配置")
         .setDesc("手动重新生成本机 AI 规范与接入配置文件（平时启动插件会自动维护）。")
     );
+    this.addCopyClipperPairingAction(
+      new Setting(container)
+        .setName("浏览器剪藏扩展配对")
+        .setDesc("复制一次性配对码粘贴到团队浏览器剪藏扩展，即可实时读取目录树、抓防盗链图并联动看板。")
+    );
+  }
+
+  private addCopyClipperPairingAction(setting: Setting): void {
+    setting.addButton((button) => {
+      button.setButtonText("复制配对码").setCta().onClick(async () => {
+        button.setDisabled(true);
+        try { await this.teamPlugin.copyClipperPairingCode(); }
+        finally { button.setDisabled(false); }
+      });
+    });
   }
 
   private addAiBridgeToggle(setting: Setting, key: "aiBridgeEnabled" | "aiBridgeAllowWrite" | "aiBridgeAllowPrivateNotes"): void {

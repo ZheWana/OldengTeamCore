@@ -5,6 +5,7 @@ import { createDesktopHookChmod, ensureGitCliGuardHooks } from "./git-guard";
 import { formatSyncGuardError, validatePublicChangesBeforeCommit } from "./sync-guard";
 import { sha256Hex } from "./crypto";
 import { GitRepository, type ConflictEditorSession, type ConflictResolution, type PublicWorktreeChange } from "./git";
+import { assertRemoteAdminPermission } from "./inbox-pull";
 import { PluginLogger } from "./logger";
 import { assetObjectId, createEmptyManifest, readManifest, removeManifestEntry, updateManifestEntry, validateManifest, writeManifest } from "./manifest";
 import { createAttachmentStore } from "./attachment-store";
@@ -1149,6 +1150,7 @@ export class SyncCoordinator {
     this.setState("syncing");
     try {
       const settings = this.settings();
+      await assertRemoteAdminPermission(settings, "初始化远端知识库");
       const vault = this.createVault();
       this.sharedPluginIds = await readSharedPluginIds(vault, this.app.vault.configDir);
       const git = this.createRepository(vault, settings);
@@ -1304,6 +1306,8 @@ export class SyncCoordinator {
       const attachmentStore = createAttachmentStore(this.settings(), this.logger);
       if (!attachmentStore.enabled()) throw new Error("公共附件对象存储配置不完整，未执行任何删除");
 
+      await assertRemoteAdminPermission(this.settings(), "清空远端测试数据");
+
       this.startProgress("检查远端清空范围", 2);
       const remote = await git.remoteInfo();
       this.advanceProgress("Git main");
@@ -1311,13 +1315,14 @@ export class SyncCoordinator {
       const remoteMainOid = remote.heads[DEFAULT_BRANCH];
       const remoteBranchExists = Boolean(remoteMainOid);
 
-      this.startProgress("删除远端附件", 1);
-      const deletedObjects = await attachmentStore.clearManagedObjects((key) => this.advanceProgress(key));
+      // Delete Git branch FIRST so server-side pre-receive admin gates abort before any S3 objects are removed.
       if (remoteMainOid) {
         this.startProgress("清空远端 Git", 1);
         await git.deleteRemoteBranch(remoteMainOid);
         this.advanceProgress(DEFAULT_BRANCH);
       }
+      this.startProgress("删除远端附件", 1);
+      const deletedObjects = await attachmentStore.clearManagedObjects((key) => this.advanceProgress(key));
 
       await writeManifest(vault, createEmptyManifest());
       if (await vault.exists(".git")) {

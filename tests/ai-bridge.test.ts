@@ -471,4 +471,46 @@ describe("AI workspace config & local MCP bridge", () => {
     });
     expect((okWrite?.result as { isError?: boolean }).isError).toBeUndefined();
   });
+
+  it("exempts private note drafts and publish_private_note from public burst and shrink guards", async () => {
+    const { ctx } = createMockAiContext({ aiBridgeAllowWrite: true, aiBridgeAllowPrivateNotes: true });
+
+    // 1. Overwrite a long private note with a short version -> allowed without allow_large_shrink
+    const longDraft = `# 长草稿\n\n${"这是一段私人草稿内容。".repeat(80)}\n`;
+    await handleAiMcpRequest(ctx, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "write_private_note", arguments: { path: "私人笔记/长草稿.md", content: longDraft } }
+    });
+    const shrinkRes = await handleAiMcpRequest(ctx, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "write_private_note", arguments: { path: "私人笔记/长草稿.md", content: "# 精简草稿\n" } }
+    });
+    expect((shrinkRes?.result as { isError?: boolean }).isError).toBeUndefined();
+
+    // 2. Performing 20 private writes + publish_private_note never trips the 15-call public burst breaker
+    for (let i = 0; i < 20; i++) {
+      const res = await handleAiMcpRequest(ctx, {
+        jsonrpc: "2.0",
+        id: 10 + i,
+        method: "tools/call",
+        params: { name: "write_private_note", arguments: { path: `私人笔记/draft-${i}.md`, content: `# Draft ${i}\n` } }
+      });
+      expect((res?.result as { isError?: boolean }).isError).toBeUndefined();
+    }
+
+    const publishRes = await handleAiMcpRequest(ctx, {
+      jsonrpc: "2.0",
+      id: 100,
+      method: "tools/call",
+      params: {
+        name: "publish_private_note",
+        arguments: { source_path: "私人笔记/draft-0.md", target_path: "技术笔记/已发布文章.md" }
+      }
+    });
+    expect((publishRes?.result as { isError?: boolean }).isError).toBeUndefined();
+  });
 });

@@ -202,7 +202,8 @@ export function mergeSettings(data: unknown): TeamCoreSettings {
       : DEFAULT_SETTINGS.inboxTargetNotePath,
     inboxTargetSection: typeof input.inboxTargetSection === "string" ? input.inboxTargetSection.trim() : DEFAULT_SETTINGS.inboxTargetSection,
     inboxFeedbackSection: typeof input.inboxFeedbackSection === "string" ? input.inboxFeedbackSection.trim() : DEFAULT_SETTINGS.inboxFeedbackSection,
-    kanbanPreferredModes: normalizeKanbanPreferredModes(input.kanbanPreferredModes)
+    kanbanPreferredModes: normalizeKanbanPreferredModes(input.kanbanPreferredModes),
+    clipperToken: typeof input.clipperToken === "string" ? input.clipperToken.trim() : DEFAULT_SETTINGS.clipperToken
   });
 }
 
@@ -322,7 +323,8 @@ function normalizeSettings(input: TeamCoreSettings): TeamCoreSettings {
       : DEFAULT_SETTINGS.inboxTargetNotePath,
     inboxTargetSection: typeof input.inboxTargetSection === "string" ? input.inboxTargetSection.trim() : "",
     inboxFeedbackSection: typeof input.inboxFeedbackSection === "string" ? input.inboxFeedbackSection.trim() : "",
-    kanbanPreferredModes: normalizeKanbanPreferredModes(input.kanbanPreferredModes)
+    kanbanPreferredModes: normalizeKanbanPreferredModes(input.kanbanPreferredModes),
+    clipperToken: typeof input.clipperToken === "string" ? input.clipperToken.trim() : ""
   };
   try {
     return { ...merged, authorDisplayMappings: normalizeAuthorDisplayMappings(input.authorDisplayMappings) };

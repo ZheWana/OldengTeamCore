@@ -97,6 +97,8 @@ export interface TeamCoreSettings {
   inboxFeedbackSection: string;
   /** Local-only remembered view mode ("kanban" | "markdown") per Kanban-formatted file path. */
   kanbanPreferredModes: Record<string, "kanban" | "markdown">;
+  /** Local-only persistent bearer token for browser Clipper extension pairing. */
+  clipperToken: string;
 }
 
 export const DEFAULT_SETTINGS: TeamCoreSettings = {
@@ -142,7 +144,8 @@ export const DEFAULT_SETTINGS: TeamCoreSettings = {
   inboxTargetNotePath: "私人笔记/灵感收件箱.md",
   inboxTargetSection: "",
   inboxFeedbackSection: "",
-  kanbanPreferredModes: {}
+  kanbanPreferredModes: {},
+  clipperToken: ""
 };
 
 export interface PendingPublicMove {

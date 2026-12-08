@@ -6,6 +6,7 @@ export default defineConfig(
   globalIgnores([
     "node_modules/",
     "dist/",
+    "clipper-extension/",
     "esbuild.config.mjs",
     "scripts/",
     "tests/",

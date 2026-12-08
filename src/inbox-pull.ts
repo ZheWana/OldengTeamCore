@@ -97,6 +97,56 @@ function encodeBasicAuth(username: string, password: string): string {
   return `Basic ${btoa(binary)}`;
 }
 
+/**
+ * Verifies against the companion server's `/api/whoami` endpoint that the
+ * configured Git account is a team administrator before destructive remote
+ * operations (`initializeEmptyRemote`, `clearRemoteData`).
+ *
+ * When a custom self-hosted Git remote does not expose the companion API
+ * (404 / non-JSON / unreachable), falls through cleanly so the Git server's
+ * `pre-receive` hook remains the authoritative gate.
+ */
+export async function assertRemoteAdminPermission(
+  settings: Pick<TeamCoreSettings, "gitUrl" | "gitUsername" | "gitPassword">,
+  actionLabel: string,
+  requestImpl?: typeof requestUrl
+): Promise<void> {
+  const baseUrl = deriveInboxApiBaseUrl(settings.gitUrl);
+  const username = settings.gitUsername.trim();
+  const password = settings.gitPassword;
+  if (!baseUrl || !username || !password) return;
+
+  const doRequest = requestImpl ?? requestUrl;
+  let res: { status: number; text: string };
+  try {
+    res = await doRequest({
+      url: `${baseUrl}/whoami`,
+      method: "GET",
+      headers: { Authorization: encodeBasicAuth(username, password), Accept: "application/json" },
+      throw: false
+    });
+  } catch {
+    return;
+  }
+
+  if (res.status === 401 || res.status === 403) {
+    throw new Error(`无权执行「${actionLabel}」：账号密码无效或没有管理员权限（HTTP ${res.status}）`);
+  }
+  if (res.status < 200 || res.status >= 300) {
+    return;
+  }
+  let parsed: { username?: unknown; isAdmin?: unknown };
+  try {
+    parsed = JSON.parse(res.text) as { username?: unknown; isAdmin?: unknown };
+  } catch {
+    return;
+  }
+  if (parsed.isAdmin === false) {
+    const account = typeof parsed.username === "string" && parsed.username.trim() ? parsed.username.trim() : username;
+    throw new Error(`仅管理员可执行「${actionLabel}」（当前账号：${account}），请联系管理员操作`);
+  }
+}
+
 function formatTimestamp(iso?: string): string {
   if (!iso) return "";
   const date = new Date(iso);

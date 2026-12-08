@@ -7,6 +7,13 @@ import type { PluginLogger } from "./logger";
 import type { LocalChangeSnapshot, SyncSnapshot, TeamCoreSettings } from "./types";
 import { assetPathForHash, isAssetPath, isConfigPath, isImageAttachmentPath, isManagedPath, isPrivatePath, normalizeVaultPath } from "./vault";
 import { aiBridgeStatePath, ensureAiBridgeShim, ensureProjectMcpConfig } from "./ai-workspace";
+import {
+  buildClipperContext,
+  CLIPPER_PREFERRED_PORT,
+  handleClipperSave,
+  MAX_CLIPPER_BODY_BYTES,
+  type ClipperSavePayload
+} from "./clipper-bridge";
 
 const SUPPORTED_PROTOCOLS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
 const SERVER_INFO = { name: "oldeng-team-core", version: "1.0.0" };
@@ -945,7 +952,6 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
     case "write_private_note": {
       requireWritePermission(settings);
       requirePrivatePermission(settings);
-      assertWithinMutationBurstBudget(ctx);
       const rawPath = typeof args.path === "string" ? args.path : "";
       const content = typeof args.content === "string" ? args.content : undefined;
       if (content === undefined) throw new Error("缺少必需参数：content");
@@ -960,7 +966,6 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
         if (mode === "append") {
           await ctx.app.vault.append(existing, content);
         } else {
-          await assertNoUnintendedTruncation(ctx.app, existing, content, args.allow_large_shrink === true);
           await ctx.app.vault.modify(existing, content);
         }
         return { path: targetPath, action: mode === "append" ? "appended" : "updated" };
@@ -975,7 +980,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
       requireWritePermission(settings);
       const scope = args.scope === "private" ? "private" : "public";
       if (scope === "private") requirePrivatePermission(settings);
-      assertWithinMutationBurstBudget(ctx);
+      else assertWithinMutationBurstBudget(ctx);
 
       const sourceFilePath = typeof args.source_file_path === "string" ? args.source_file_path.trim() : "";
       const base64Data = typeof args.base64_data === "string" ? args.base64_data.trim() : "";
@@ -1026,7 +1031,6 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
     case "publish_private_note": {
       requireWritePermission(settings);
       requirePrivatePermission(settings);
-      assertWithinMutationBurstBudget(ctx);
       const sourcePath = resolvePrivateMarkdownPath(typeof args.source_path === "string" ? args.source_path : "");
       const targetPath = resolvePublicMarkdownPath(typeof args.target_path === "string" ? args.target_path : "", ctx.app.vault.configDir);
       const sourceFile = ctx.app.vault.getAbstractFileByPath(sourcePath);
@@ -1165,13 +1169,13 @@ function generateToken(): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-function readHttpBody(req: NodeIncomingMessage): Promise<string> {
+function readHttpBody(req: NodeIncomingMessage, maxBytes = MAX_HTTP_BODY_BYTES): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Uint8Array[] = [];
     let total = 0;
     req.on("data", (chunk) => {
       total += chunk.byteLength;
-      if (total > MAX_HTTP_BODY_BYTES) {
+      if (total > maxBytes) {
         reject(new Error("Request body too large"));
         return;
       }
@@ -1214,14 +1218,36 @@ export class LocalAiBridgeServer {
     if (!http) return { running: false };
 
     this.token = generateToken();
-    const server = http.createServer((req, res) => {
-      void this.handleHttpRequest(req, res);
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      server.on("error", reject);
-      server.listen(0, "127.0.0.1", () => resolve());
-    });
+    const candidatePorts = [
+      ...Array.from({ length: 10 }, (_, idx) => CLIPPER_PREFERRED_PORT + idx),
+      0
+    ];
+    let boundServer: NodeHttpServer | undefined;
+    let lastError: unknown;
+    for (const candidatePort of candidatePorts) {
+      const attempt = http.createServer((req, res) => {
+        void this.handleHttpRequest(req, res);
+      });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          attempt.on("error", reject);
+          attempt.listen(candidatePort, "127.0.0.1", () => resolve());
+        });
+        boundServer = attempt;
+        break;
+      } catch (error) {
+        lastError = error;
+        try {
+          attempt.close();
+        } catch {
+          // Ignore close error on failed bind.
+        }
+      }
+    }
+    if (!boundServer) {
+      throw lastError instanceof Error ? lastError : new Error("无法分配本机回环监听端口");
+    }
+    const server = boundServer;
 
     const addr = server.address();
     const port = addr && typeof addr === "object" ? addr.port : 0;
@@ -1260,8 +1286,45 @@ export class LocalAiBridgeServer {
     }
   }
 
+  private isBrowserExtensionOrigin(origin?: string): boolean {
+    if (!origin) return false;
+    return /^(?:chrome-extension|extension|moz-extension):\/\/[a-z0-9_-]+$/i.test(origin.trim());
+  }
+
+  private isAuthorizedClipper(req: NodeIncomingMessage, authHeader?: string, origin?: string): boolean {
+    if (this.isBrowserExtensionOrigin(origin)) return true;
+    const clipperHeader = Array.isArray(req.headers["x-team-core-clipper"])
+      ? req.headers["x-team-core-clipper"][0]
+      : req.headers["x-team-core-clipper"];
+    // Chrome MV3 extensions with host_permissions may omit Origin on loopback fetch;
+    // web pages can NEVER send a custom header without the browser attaching Origin.
+    if (!origin && clipperHeader === "1") return true;
+    if (!authHeader) return false;
+    if (authHeader === `Bearer ${this.token}`) return true;
+    const clipperToken = this.ctx.getSettings().clipperToken?.trim();
+    return Boolean(clipperToken && authHeader === `Bearer ${clipperToken}`);
+  }
+
   private async handleHttpRequest(req: NodeIncomingMessage, res: NodeServerResponse): Promise<void> {
     const urlPath = (req.url || "").split("?")[0];
+    const isClipRoute = urlPath.startsWith("/clip/");
+    const originHeader = Array.isArray(req.headers.origin) ? req.headers.origin[0] : req.headers.origin;
+    const allowedOrigin = this.isBrowserExtensionOrigin(originHeader) ? originHeader!.trim() : "";
+    const corsHeaders: Record<string, string> = isClipRoute && allowedOrigin
+      ? {
+          "Access-Control-Allow-Origin": allowedOrigin,
+          "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+          "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Team-Core-Clipper",
+          "Vary": "Origin"
+        }
+      : {};
+
+    if (req.method === "OPTIONS" && isClipRoute) {
+      res.writeHead(allowedOrigin ? 204 : 403, corsHeaders);
+      res.end();
+      return;
+    }
+
     if (req.method === "GET" && urlPath === "/health") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, server: SERVER_INFO }));
@@ -1271,6 +1334,43 @@ export class LocalAiBridgeServer {
     const authHeader = Array.isArray(req.headers.authorization)
       ? req.headers.authorization[0]
       : req.headers.authorization;
+
+    if (isClipRoute) {
+      if (!this.isAuthorizedClipper(req, authHeader, originHeader)) {
+        res.writeHead(401, { "Content-Type": "application/json", ...corsHeaders });
+        res.end(JSON.stringify({ error: "Unauthorized: 仅允许已安装的浏览器剪藏扩展或授权令牌访问" }));
+        return;
+      }
+      const clipperDeps = {
+        app: this.ctx.app,
+        getSettings: this.ctx.getSettings,
+        getDisplayName: (username: string) => this.ctx.getAuthorDisplay().display(username),
+        onPublicAssetImported: this.ctx.onAttachmentImported
+      };
+      try {
+        if (req.method === "GET" && urlPath === "/clip/context") {
+          const context = await buildClipperContext(clipperDeps);
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...corsHeaders });
+          res.end(JSON.stringify(context));
+          return;
+        }
+        if (req.method === "POST" && urlPath === "/clip/save") {
+          const raw = await readHttpBody(req, MAX_CLIPPER_BODY_BYTES);
+          const payload = JSON.parse(raw) as ClipperSavePayload;
+          const saved = await handleClipperSave(clipperDeps, payload);
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...corsHeaders });
+          res.end(JSON.stringify(saved));
+          return;
+        }
+        res.writeHead(404, { "Content-Type": "application/json", ...corsHeaders });
+        res.end(JSON.stringify({ error: "Not Found" }));
+      } catch (error) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...corsHeaders });
+        res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }));
+      }
+      return;
+    }
+
     if (authHeader !== `Bearer ${this.token}`) {
       res.writeHead(401, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Unauthorized" }));

@@ -17,6 +17,7 @@ import { SerializedPluginData } from "./persistence";
 import { QuickAuthorModal } from "./quick-author-modal";
 import { LocalAiBridgeServer, type AiBridgeRuntimeInfo } from "./ai-bridge";
 import { AGENTS_MD_PATH, CLAUDE_MD_PATH, PROJECT_MCP_CONFIG_PATH, syncAiWorkspaceFiles } from "./ai-workspace";
+import { encodeClipperPairingCode, generateClipperToken } from "./clipper-bridge";
 import { pullRemoteInboxToPrivateNote } from "./inbox-pull";
 import { createDefaultKanbanMarkdown, isKanbanBoardFrontmatter } from "./kanban-parser";
 import { tryExpandWikiLinkToFolderOnTab, WikiLinkCreateSuggest } from "./wikilink-create-suggest";
@@ -225,11 +226,16 @@ export default class TeamCorePlugin extends Plugin {
     }));
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
       if (file instanceof TFile) {
-        this.authorService.invalidate();
         this.coordinator.markFileRenamed(file, oldPath);
+        void this.authorService.migrateMovedPath(oldPath, file.path).finally(() => {
+          this.authorService.invalidate();
+          void this.refreshNoteAuthors();
+        });
+      } else if (file instanceof TFolder) {
+        this.coordinator.markFolderRenamed(file, oldPath);
+        this.authorService.invalidate();
         void this.refreshNoteAuthors();
       }
-      else if (file instanceof TFolder) this.coordinator.markFolderRenamed(file, oldPath);
     }));
     this.registerEvent(this.app.vault.on("delete", (file) => {
       if (file instanceof TFile) {
@@ -317,6 +323,28 @@ export default class TeamCorePlugin extends Plugin {
     }
     new Notice(`已生成目录级 AI 配置：${written.join("、")}`);
     return written;
+  }
+
+  async copyClipperPairingCode(): Promise<void> {
+    if (!Platform.isDesktop) {
+      new Notice("浏览器剪藏配对仅支持桌面端");
+      return;
+    }
+    if (!this.teamCoreSettings.aiBridgeEnabled) {
+      this.teamCoreSettings.aiBridgeEnabled = true;
+    }
+    if (!this.teamCoreSettings.clipperToken) {
+      this.teamCoreSettings.clipperToken = generateClipperToken();
+    }
+    await this.saveSettings();
+    const info = this.getAiBridgeRuntimeInfo();
+    if (!info.running || !info.port) {
+      new Notice("本地接口服务未启动，请确认已开启本地桥接服务");
+      return;
+    }
+    const code = encodeClipperPairingCode(info.port, this.teamCoreSettings.clipperToken, this.app.vault.getName());
+    await navigator.clipboard.writeText(code);
+    new Notice("已复制浏览器剪藏配对码，粘贴到扩展弹窗即可连接");
   }
 
   private async confirmRemoteDeletions(groups: RemoteDeletionGroups): Promise<RemoteDeletionDecision> {

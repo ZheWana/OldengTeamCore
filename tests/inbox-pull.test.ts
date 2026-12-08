@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { App, RequestUrlParam, RequestUrlResponse, TFile } from "obsidian";
 import {
+  assertRemoteAdminPermission,
   DEFAULT_INBOX_NOTE_PATH,
   deriveInboxApiBaseUrl,
   extractNoteSections,
@@ -248,5 +249,41 @@ describe("Minimal QQ inbox pull (no Kanban UI)", () => {
     ]);
     expect(callout).toContain("> [!tip] 反馈 · bob");
     expect(callout).toContain("> 希望增加快捷反馈");
+  });
+
+  it("blocks destructive remote operations for non-admin accounts via /api/whoami while allowing admins and 404 fallthrough", async () => {
+    const baseSettings = {
+      gitUrl: "https://example.com/team-core-git/knowledge.git",
+      gitUsername: "alice",
+      gitPassword: "secret"
+    };
+
+    await expect(
+      assertRemoteAdminPermission(baseSettings, "清空远端测试数据", async () => ({
+        status: 200,
+        text: JSON.stringify({ username: "alice", isAdmin: false })
+      }) as never)
+    ).rejects.toThrow("仅管理员可执行「清空远端测试数据」（当前账号：alice）");
+
+    await expect(
+      assertRemoteAdminPermission(baseSettings, "清空远端测试数据", async () => ({
+        status: 403,
+        text: "Forbidden"
+      }) as never)
+    ).rejects.toThrow("无权执行「清空远端测试数据」");
+
+    await expect(
+      assertRemoteAdminPermission({ ...baseSettings, gitUsername: "wangzhe" }, "清空远端测试数据", async () => ({
+        status: 200,
+        text: JSON.stringify({ username: "wangzhe", isAdmin: true })
+      }) as never)
+    ).resolves.toBeUndefined();
+
+    await expect(
+      assertRemoteAdminPermission(baseSettings, "清空远端测试数据", async () => ({
+        status: 404,
+        text: "Not Found"
+      }) as never)
+    ).resolves.toBeUndefined();
   });
 });

@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>Oldeng Team Core Clipper</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <span class="dot" id="statusDot"></span>
+        <span class="brand-title">Oldeng Team Core Clipper</span>
+      </div>
+      <button type="button" class="link-btn" id="retryBtn" hidden>重新连接</button>
+    </header>
+
+    <div class="vault-bar" id="vaultBar" hidden></div>
+
+    <!-- Offline View -->
+    <section class="panel" id="offlinePanel" hidden>
+      <p class="hint">
+        未检测到运行中的 Obsidian。请确认已打开桌面端 Obsidian，并在 <strong>设置 → Oldeng Team Core → AI 协作与本地接口</strong> 中开启了本地桥接服务（默认已开启）。
+      </p>
+      <button type="button" class="primary-btn" id="reconnectBtn">重新连接 Obsidian</button>
+      <div class="msg" id="offlineMsg"></div>
+    </section>
+
+    <!-- Clipper Main View -->
+    <section class="panel" id="clipPanel" hidden>
+      <div class="field">
+        <label>保存区域</label>
+        <div class="segmented" id="scopeSwitch">
+          <button type="button" class="seg-btn is-active" data-scope="private">私人草稿（推荐）</button>
+          <button type="button" class="seg-btn" data-scope="public">公共专题</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="folderInput">目标目录（实时同步知识库目录树）</label>
+        <div class="folder-wrap">
+          <input id="folderInput" type="text" autocomplete="off" placeholder="输入关键词筛选或直接输入目录路径…" />
+          <div class="folder-list" id="folderList" hidden></div>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="titleInput">文章标题</label>
+        <input id="titleInput" type="text" placeholder="文章标题" />
+      </div>
+
+      <div class="field-row">
+        <div class="field grow">
+          <label for="tagsInput">标签（空格或逗号分隔）</label>
+          <input id="tagsInput" type="text" value="剪藏" placeholder="如：剪藏 电力电子" />
+        </div>
+        <div class="field mode-field">
+          <label for="modeSelect">范围</label>
+          <select id="modeSelect">
+            <option value="article">整篇正文</option>
+            <option value="selection">仅选中</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="checks">
+        <label class="check-row">
+          <input type="checkbox" id="downloadImagesChk" checked />
+          <span>图片转存为内容寻址附件（防公众号/知乎裂图）</span>
+        </label>
+        <label class="check-row">
+          <input type="checkbox" id="addToKanbanChk" />
+          <span id="kanbanLabel">顺手将链接插入指定笔记 / 看板</span>
+        </label>
+        <div class="link-target-box" id="linkTargetBox" hidden>
+          <div class="folder-wrap">
+            <input id="linkNoteInput" type="text" autocomplete="off" placeholder="搜索并选择目标笔记或看板…" />
+            <div class="folder-list" id="linkNoteList" hidden></div>
+          </div>
+          <select id="linkSectionSelect"></select>
+        </div>
+        <label class="check-row">
+          <input type="checkbox" id="openInObsidianChk" checked />
+          <span>剪藏完成后在 Obsidian 打开</span>
+        </label>
+      </div>
+
+      <button type="button" class="primary-btn" id="clipBtn">剪藏到 Obsidian</button>
+      <div class="msg" id="clipMsg"></div>
+    </section>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

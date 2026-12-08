@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.31 - 2026-12-08
+
+- **Oldeng Team Core Clipper (Local Bridge + Chrome/Edge Extension)**:
+  - Add `/clip/context` and `/clip/save` endpoints on the desktop loopback bridge (preferring port `27124` with zero-config extension-Origin authentication while blocking arbitrary web pages with `401`/`403`).
+  - Ship a zero-dependency Manifest V3 Chrome/Edge extension (`clipper-extension/`, also packaged as `oldeng-team-core-clipper-<version>.zip` in GitHub Releases) with real-time Vault folder tree search, CORS-free background image localization into content-addressed `assets/tc-sha256-*`, universal "also insert link into any Kanban board or note section" picker, and 22 built-in site adapters (WeChat, Zhihu Column/Answer, CSDN, Cnblogs, Juejin, SegmentFault, OSChina, Geekbang/InfoQ, Aliyun/Tencent Cloud, Bilibili Video/Column with embedded `iframe`, YouTube with embedded `iframe` & clickable chapter checklist, Xiaoheihe, Xiaohongshu, Sspai, Douban, GitHub, Stack Overflow, Medium/Substack, Dev.to/Hashnode, and generic WordPress/Hexo/Hugo/VitePress/MDX blogs) supporting 8 math LaTeX rendering engines and original `published_at` extraction.
+- **Lossless Author Tracking Across File Renames & Directory Reorganizations**:
+  - Upgrade `GitRepository.fileAuthorsIndex()` to track pure content moves chronologically by Git blob OID without attributing the mover, and clear deleted paths so recreated files start fresh.
+  - Resolve uncommitted moved files immediately via blob SHA-1 matching (excluding empty 0-byte files to prevent collisions on newly created untitled notes) and automatically migrate `.team/file-authors.json` entries on Obsidian rename events.
+- **Admin Permission Hardening for Remote Reset Operations**:
+  - Verify admin permission against companion `GET /api/whoami` before `initializeEmptyRemote` and `clearRemoteData`, and reorder `clearRemoteData` to delete the Git branch (hitting server `pre-receive` admin gates) before clearing S3 objects.
+- **AI Collaboration Private Draft Workflow**:
+  - Exempt `write_private_note`, `import_attachment(private)`, and `publish_private_note` from the public 60s burst circuit breaker and large-shrink guard while keeping full guardrails on public mutations.
+
 ## 0.1.30 - 2026-12-08
 
 - **Outline Mindmap Writing View**: Add a lossless, bidirectional Markdown Outline Mindmap view for writing structured notes and illustrated tutorials, mounted via the top-right view action button, file menu, and Command Palette (`Ctrl+E` quick switch back to Markdown).
