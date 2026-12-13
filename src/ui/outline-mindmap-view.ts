@@ -25,6 +25,7 @@ import {
   mountNativeMarkdownEditor,
   type MountedNativeEditor
 } from "./native-editor";
+import { isCurrentFileLoad } from "./outline-load-guard";
 
 export const OUTLINE_MINDMAP_VIEW_TYPE = "team-core-outline-mindmap";
 
@@ -189,6 +190,7 @@ export class OutlineMindmapView extends TextFileView {
   private redoStack: OutlineDocument[] = [];
   private isWritingSelf = false;
   private hasFittedOnce = false;
+  private exportLoadId = 0;
 
   // Viewport transform
   private tx = 48;
@@ -202,6 +204,7 @@ export class OutlineMindmapView extends TextFileView {
   private edgesSvgEl: SVGSVGElement | null = null;
   private nodesLayerEl: HTMLElement | null = null;
   private zoomLabelEl: HTMLElement | null = null;
+  private exportButton: HTMLButtonElement | null = null;
   private statsEl: HTMLElement | null = null;
   private hudEl: HTMLElement | null = null;
   private hudCollapsed = false;
@@ -282,7 +285,7 @@ export class OutlineMindmapView extends TextFileView {
   }
 
   setViewData(data: string, clear: boolean): void {
-    if (this.isWritingSelf) return;
+    if (this.isWritingSelf && !clear) return;
     this.doc = parseOutlineMarkdown(data);
     if (clear) {
       this.selectedId = OUTLINE_ROOT_ID;
@@ -305,6 +308,7 @@ export class OutlineMindmapView extends TextFileView {
   }
 
   clear(): void {
+    this.disableExport();
     this.doc = parseOutlineMarkdown("");
     this.selectedId = OUTLINE_ROOT_ID;
     this.editingId = null;
@@ -313,6 +317,45 @@ export class OutlineMindmapView extends TextFileView {
     this.redoStack = [];
     this.renderAll();
     this.ensureSelectedVisible();
+  }
+
+  async onLoadFile(file: TFile): Promise<void> {
+    this.disableExport();
+    const loadId = this.exportLoadId;
+    // Do not delegate this read to TextFileView.  Obsidian 1.15.1's base
+    // implementation calls setViewData after its await without checking that
+    // the view still owns the file it started reading.  A fast file switch or
+    // close can therefore paint the old result into the new/empty view.
+    const data = (file as TFile & { saving?: boolean }).saving
+      ? await this.app.vault.cachedRead(file)
+      : await this.app.vault.read(file);
+    if (!isCurrentFileLoad(this.file, file, this.exportLoadId, loadId)) return;
+
+    // Keep TextFileView's save bookkeeping in sync with the guarded read.
+    // These fields are private implementation details in Obsidian's runtime;
+    // the public API has no equivalent for initializing a loaded snapshot.
+    const textView = this as unknown as {
+      data: string;
+      lastSavedData: string | null;
+      dirty: boolean;
+    };
+    textView.data = data;
+    textView.lastSavedData = data;
+    textView.dirty = false;
+    this.setViewData(data, true);
+    if (this.exportButton && isCurrentFileLoad(this.file, file, this.exportLoadId, loadId)) {
+      this.exportButton.disabled = false;
+    }
+  }
+
+  async onUnloadFile(file: TFile): Promise<void> {
+    this.disableExport();
+    await super.onUnloadFile(file);
+  }
+
+  private disableExport(): void {
+    this.exportLoadId += 1;
+    if (this.exportButton) this.exportButton.disabled = true;
   }
 
   async onOpen(): Promise<void> {
@@ -328,6 +371,8 @@ export class OutlineMindmapView extends TextFileView {
   }
 
   async onClose(): Promise<void> {
+    this.disableExport();
+    this.exportButton = null;
     this.teardownInlineEditor();
     window.removeEventListener("paste", this.onWindowPaste, true);
     window.removeEventListener("pointermove", this.onWindowPointerMove);
@@ -540,7 +585,8 @@ export class OutlineMindmapView extends TextFileView {
     this.zoomLabelEl = rightGroup.createSpan({ cls: "team-core-om-zoom-label", text: "100%" });
     this.addToolbarButton(rightGroup, "zoom-in", "", "放大", () => this.zoomBy(1.18));
     this.addToolbarButton(rightGroup, "maximize-2", "适应", "适应画布", () => this.fitToView());
-    this.addToolbarButton(rightGroup, "download", "导出", "导出大纲导图为高清 SVG", () => this.exportOutlineSvg());
+    this.exportButton = this.addToolbarButton(rightGroup, "download", "导出", "导出大纲导图为高清 SVG", () => this.exportOutlineSvg());
+    this.exportButton.disabled = true;
 
     const switchBtn = rightGroup.createEl("button", { cls: "team-core-om-switch-btn mod-cta" });
     switchBtn.type = "button";
@@ -641,6 +687,7 @@ export class OutlineMindmapView extends TextFileView {
   }
 
   private exportOutlineSvg(): void {
+    if (!this.file || !this.exportButton || this.exportButton.disabled) return;
     const boxes = this.layoutTree();
     if (!boxes.length) return;
     let minX = Infinity;
@@ -684,7 +731,7 @@ export class OutlineMindmapView extends TextFileView {
       const fill = isRoot ? "#2d2648" : isImg ? "#202430" : "#25262b";
       const stroke = isRoot ? "#7c6af7" : "#4b5563";
       const rawLabel = isRoot
-        ? (this.file?.basename ?? "未命名笔记")
+        ? this.file.basename
         : (isImg ? `🖼 ${box.node!.title}` : `H${Math.max(1, Math.min(6, this.doc.baseHeadingLevel + box.depth - 1))}  ${box.node!.title}`);
       const label = rawLabel.length > 26 ? `${rawLabel.slice(0, 25)}…` : rawLabel;
       nodes.push(
@@ -705,7 +752,7 @@ export class OutlineMindmapView extends TextFileView {
     const url = URL.createObjectURL(blob);
     const link = createEl("a");
     link.href = url;
-    link.download = `${this.file?.basename ?? "outline"}-导图.svg`;
+    link.download = `${this.file.basename}-导图.svg`;
     link.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     new Notice("已导出高清 SVG 大纲图");

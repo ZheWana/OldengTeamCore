@@ -1,5 +1,7 @@
 import { requestUrl, TFile, type App } from "obsidian";
 import { PRIVATE_FOLDER } from "./constants";
+import { sha256Hex } from "./crypto";
+import { isKanbanBoardFrontmatter } from "./kanban-parser";
 import type { TeamCoreSettings } from "./types";
 import { isPrivatePath, normalizeVaultPath } from "./vault";
 
@@ -19,6 +21,7 @@ export interface RemoteInboxItem {
 export interface InboxPullResult {
   pulled: number;
   feedbackPulled: number;
+  acknowledged: number;
   notePath: string;
 }
 
@@ -40,10 +43,7 @@ export function resolveInboxTargetPath(rawPath?: string): string {
 }
 
 export function isKanbanMarkdown(content: string): boolean {
-  const normalized = content.replace(/\r\n?/g, "\n");
-  const fmMatch = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(normalized);
-  if (!fmMatch) return false;
-  return /^\s*kanban-plugin\s*:/m.test(fmMatch[1]);
+  return isKanbanBoardFrontmatter(content);
 }
 
 function stripFrontmatterAndSettings(content: string): string {
@@ -371,10 +371,49 @@ function isVaultFile(value: unknown): value is TFile {
   return typeof candidate.path === "string" && typeof candidate.basename === "string" && typeof candidate.stat === "object";
 }
 
+interface InboxReceiptState {
+  pending: string[];
+  confirmed: string[];
+}
+
+const MAX_CONFIRMED_RECEIPTS = 200;
+
+/** Local, target-independent delivery tracking. The plugin allows one pull at a time. */
+export class InboxReceipts {
+  private state: InboxReceiptState;
+
+  constructor(initial: unknown, private readonly save: (state: InboxReceiptState) => Promise<void>) {
+    const stored = initial && typeof initial === "object" ? initial as Partial<Record<keyof InboxReceiptState, unknown>> : {};
+    const hashes = (value: unknown): string[] => Array.isArray(value)
+      ? [...new Set(value.filter((item): item is string => typeof item === "string" && /^[0-9a-f]{64}$/.test(item)))] : [];
+    this.state = { pending: hashes(stored.pending), confirmed: hashes(stored.confirmed).slice(-MAX_CONFIRMED_RECEIPTS) };
+  }
+
+  known(): Set<string> {
+    return new Set([...this.state.pending, ...this.state.confirmed]);
+  }
+
+  async record(hashes: string[]): Promise<void> {
+    const next = { ...this.state, pending: [...new Set([...this.state.pending, ...hashes])] };
+    await this.save(next);
+    this.state = next;
+  }
+
+  async confirm(hashes: string[]): Promise<void> {
+    const confirmed = new Set(hashes);
+    const pending = this.state.pending.filter((hash) => !confirmed.has(hash));
+    if (pending.length === this.state.pending.length) return;
+    const recent = [...this.state.confirmed.filter((hash) => !confirmed.has(hash)), ...hashes];
+    const next = { pending, confirmed: recent.slice(-MAX_CONFIRMED_RECEIPTS) };
+    await this.save(next);
+    this.state = next;
+  }
+}
+
 export async function pullRemoteInboxToPrivateNote(
   app: App,
   settings: Pick<TeamCoreSettings, "gitUrl" | "gitUsername" | "gitPassword"> & Partial<Pick<TeamCoreSettings, "inboxTargetNotePath" | "inboxTargetSection" | "inboxFeedbackSection">>,
-  options: { notePath?: string; targetSection?: string; feedbackSection?: string; requestImpl?: typeof requestUrl } = {}
+  options: { receipts: InboxReceipts; notePath?: string; targetSection?: string; feedbackSection?: string; requestImpl?: typeof requestUrl; onReceiptCleanupError?: (error: unknown) => void }
 ): Promise<InboxPullResult> {
   const notePath = resolveInboxTargetPath(options.notePath ?? settings.inboxTargetNotePath);
   const targetSection = (options.targetSection ?? settings.inboxTargetSection ?? "").trim();
@@ -398,14 +437,14 @@ export async function pullRemoteInboxToPrivateNote(
     throw new Error(`拉取灵感失败（HTTP ${res.status}）`);
   }
 
-  let parsed: { items?: unknown };
+  let parsed: { items?: unknown } | null;
   try {
-    parsed = JSON.parse(res.text) as { items?: unknown };
+    parsed = JSON.parse(res.text) as { items?: unknown } | null;
   } catch {
     throw new Error("灵感服务器返回了无效的 JSON");
   }
 
-  const items: RemoteInboxItem[] = Array.isArray(parsed.items)
+  const items: RemoteInboxItem[] = Array.isArray(parsed?.items)
     ? parsed.items.filter((entry): entry is RemoteInboxItem => {
       if (!entry || typeof entry !== "object") return false;
       const item = entry as Partial<RemoteInboxItem>;
@@ -414,39 +453,66 @@ export async function pullRemoteInboxToPrivateNote(
     : [];
 
   if (!items.length) {
-    return { pulled: 0, feedbackPulled: 0, notePath };
+    return { pulled: 0, feedbackPulled: 0, acknowledged: 0, notePath };
   }
 
-  const feedbackPulled = items.filter((item) => isFeedbackInboxItem(item)).length;
-  const folder = notePath.includes("/") ? notePath.slice(0, notePath.lastIndexOf("/")) : "";
-  if (folder && !(await app.vault.adapter.exists(folder))) {
-    await app.vault.createFolder(folder).catch(async () => {
-      if (!(await app.vault.adapter.exists(folder))) await app.vault.adapter.mkdir(folder);
+  const uniqueItems = new Map<string, RemoteInboxItem>();
+  for (const item of items) {
+    if (!uniqueItems.has(item.id)) uniqueItems.set(item.id, item);
+  }
+  const deliveries = await Promise.all(Array.from(uniqueItems.values(), async (item) => ({
+    item,
+    receipt: await sha256Hex(JSON.stringify([baseUrl, username, item.id]))
+  })));
+  const knownReceipts = options.receipts.known();
+  const pending = deliveries.filter(({ receipt }) => !knownReceipts.has(receipt));
+  const inserted = pending.map(({ item }) => item);
+  if (inserted.length) {
+    const existing = app.vault.getAbstractFileByPath(notePath);
+    const applyDeliveries = (current: string): string => insertInboxItemsIntoMarkdown(current, inserted, targetSection, feedbackSection);
+    const folder = notePath.includes("/") ? notePath.slice(0, notePath.lastIndexOf("/")) : "";
+    if (folder && !(await app.vault.adapter.exists(folder))) {
+      await app.vault.createFolder(folder).catch(async () => {
+        if (!(await app.vault.adapter.exists(folder))) await app.vault.adapter.mkdir(folder);
+      });
+    }
+
+    if (isVaultFile(existing)) {
+      await app.vault.process(existing, applyDeliveries);
+    } else {
+      const base = targetSection ? `# 灵感收件箱\n\n## ${targetSection}\n` : "# 灵感收件箱\n";
+      await app.vault.create(notePath, applyDeliveries(base));
+    }
+    // These are separate disk writes: a failure between them may cause a
+    // duplicate on retry, but must never acknowledge an undurable receipt.
+    try {
+      await options.receipts.record(pending.map(({ receipt }) => receipt));
+    } catch {
+      throw new Error(`消息已保存在 ${notePath}，但本地回执保存失败，未确认服务器消息。重试时可能重复收录`);
+    }
+  }
+
+  const ackFailure = `消息已保存在 ${notePath}，但服务器确认失败。下次拉取会重试确认`;
+  let ackStatus: number;
+  try {
+    const ack = await doRequest({
+      url: `${baseUrl}/inbox/ack`,
+      method: "POST",
+      headers: {
+        Authorization: auth,
+        "Content-Type": "application/json",
+        Accept: "application/json"
+      },
+      body: JSON.stringify({ ids: [...uniqueItems.keys()] }),
+      throw: false
     });
+    ackStatus = ack.status;
+  } catch {
+    throw new Error(`${ackFailure}（网络请求失败）`);
   }
+  if (ackStatus < 200 || ackStatus >= 300) throw new Error(`${ackFailure}（HTTP ${ackStatus}）`);
+  await options.receipts.confirm(deliveries.map(({ receipt }) => receipt)).catch((error: unknown) => options.onReceiptCleanupError?.(error));
 
-  const existing = app.vault.getAbstractFileByPath(notePath);
-  if (isVaultFile(existing)) {
-    const current = await app.vault.read(existing);
-    const updated = insertInboxItemsIntoMarkdown(current, items, targetSection, feedbackSection);
-    await app.vault.modify(existing, updated);
-  } else {
-    const base = targetSection ? `# 灵感收件箱\n\n## ${targetSection}\n` : "# 灵感收件箱\n";
-    const created = insertInboxItemsIntoMarkdown(base, items, targetSection, feedbackSection);
-    await app.vault.create(notePath, created);
-  }
-
-  await doRequest({
-    url: `${baseUrl}/inbox/ack`,
-    method: "POST",
-    headers: {
-      Authorization: auth,
-      "Content-Type": "application/json",
-      Accept: "application/json"
-    },
-    body: JSON.stringify({ ids: items.map((item) => item.id) }),
-    throw: false
-  });
-
-  return { pulled: items.length, feedbackPulled, notePath };
+  const feedbackPulled = inserted.filter((item) => isFeedbackInboxItem(item)).length;
+  return { pulled: inserted.length, feedbackPulled, acknowledged: uniqueItems.size, notePath };
 }

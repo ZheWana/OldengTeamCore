@@ -6,6 +6,13 @@ interface RequestUrlInput {
 }
 
 export class TFile {}
+export class Modal {
+  open(): void { /* Stub for the native folder picker. */ }
+}
+export class TFolder {
+  path = "/";
+  isRoot(): boolean { return this.path === "/"; }
+}
 
 export async function requestUrl(input: RequestUrlInput) {
   const response = await fetch(input.url, {

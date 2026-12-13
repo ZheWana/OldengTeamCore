@@ -13,7 +13,7 @@ import { S3_CHUNKED_DOWNLOAD_THRESHOLD, S3HttpError, S3NotFoundError } from "./s
 import { PrivateNotesSynchronizer, type PrivateSyncResult } from "./private-sync";
 import { mimeFromPath } from "./mime";
 import type { AssetManifest, AssetManifestEntry, LocalChangeItem, LocalChangeSnapshot, LocalChangeStatus, Logger, PendingPublicMove, PrivateSyncState, PublicSyncTransaction, SyncProgress, SyncSnapshot, SyncState, TeamCoreSettings } from "./types";
-import { assetPathForHash, collectMarkdownReferences, createVaultAdapter, ensureAssetsExcluded, hashFromAssetPath, isAssetPath, isManagedPath, isPrivateAssetPath, isPrivatePath, isTrashPath, legacyHashFromAssetPath, listRemoteOverwriteFiles, normalizeVaultPath, pastedImageExtension, pastedImageTargetPath, planFastRemoteReset, pruneEmptyManagedFolders, readVaultInChunks, rewriteAssetReferences, VAULT_TRANSFER_CHUNK_SIZE, type BinaryVault } from "./vault";
+import { assetPathForHash, collectManifestAttachmentReferences, collectMarkdownReferences, createVaultAdapter, ensureAssetsExcluded, hashFromAssetPath, isAssetPath, isManagedPath, isPrivateAssetPath, isPrivatePath, isTrashPath, legacyHashFromAssetPath, listRemoteOverwriteFiles, normalizeVaultPath, pastedImageExtension, pastedImageTargetPath, planFastRemoteReset, pruneEmptyManagedFolders, readVaultInChunks, repairMovedAttachmentLinks, rewriteAssetReferences, VAULT_TRANSFER_CHUNK_SIZE, type BinaryVault } from "./vault";
 import { applySharedPluginState as applySharedPluginStateToVault, isCommunityPluginStatePath, readCommunityPluginIds, readSharedPluginIds, readSharedPluginState, SHARED_PLUGIN_STATE_PATH, writeSharedPluginIds, writeSharedPluginState } from "./shared-plugins";
 import {
   ATTACHMENT_UPLOAD_CONCURRENCY,
@@ -63,6 +63,7 @@ export {
   shouldTrackPrivateSyncEvent,
   shouldTrackVaultEvent,
   takePendingPaths,
+  runWithConcurrency,
   planPrivateDraftPublication,
   planPublicNotePrivatization,
   type MarkdownSnapshot,
@@ -133,6 +134,8 @@ interface AttachmentMaterializationOptions {
   retryDelaysMs?: readonly number[];
   /** Optional subset of manifest asset paths to materialize on demand. */
   targetPaths?: ReadonlySet<string>;
+  /** Moving a note must not treat a hash in the filename as proof of its contents. */
+  verifyLocalBytes?: boolean;
 }
 
 interface DeferredAttachmentDownload {
@@ -548,6 +551,14 @@ export class SyncCoordinator {
       this.pendingAssets.add(current);
       this.scheduleSync();
       return;
+    }
+    if (file.extension === "md" && this.settings().lazyAttachments
+      && previous.split("/").length !== current.split("/").length
+      && isManagedPath(previous, this.app.vault.configDir) && isManagedPath(current, this.app.vault.configDir)) {
+      const repair = this.runExclusive(() => this.repairPublicMove(file, previous, current, moveRevision));
+      this.publicStagePersistence = repair.catch((error: unknown) => {
+        this.logger.warn("Unable to repair moved attachment links", { path: current, error });
+      });
     }
     if (isManagedPath(previous, this.app.vault.configDir, this.sharedPluginIds) && !isPrivatePath(previous) && previous !== MANIFEST_PATH) {
       this.rememberPendingPublicMove(previous, current);
@@ -1872,7 +1883,7 @@ export class SyncCoordinator {
     const attachmentsStartedAt = Date.now();
     if (this.settings().lazyAttachments) {
       const active = this.app.workspace.getActiveFile();
-      if (active) await this.ensureAttachmentsForFile(active);
+      if (active?.extension === "md") await this.ensureActiveNoteAttachments(active);
     } else {
       await this.materializeRemoteAttachments(manifestBeforeRemote, manifestAfterRemote);
     }
@@ -2557,7 +2568,36 @@ export class SyncCoordinator {
     let noteUpdated = false;
     try {
       this.assertStableNoteMove(file, currentPath, moveRevision);
-      plan = await planPublicNotePrivatization(vault, originalMarkdown, originalPath, currentPath, snapshots);
+      const manifest = await readManifest(vault);
+      const resolveShort = (target: string, path: string) => {
+        if (/[\\/]/.test(target)) return undefined;
+        const cached = this.app.metadataCache?.getFirstLinkpathDest(target, path)?.path;
+        if (cached) return cached;
+        const asset = "assets/" + target;
+        return hashFromAssetPath(asset) && asset in manifest.files ? asset : undefined;
+      };
+      const collect = (text: string, path: string) => [...new Set([
+        ...collectMarkdownReferences(text, path),
+        ...collectManifestAttachmentReferences(text, path, (asset) => asset in manifest.files,
+          () => false, (target) => resolveShort(target, path))
+      ])];
+      const targets = new Set<string>();
+      for (const path of new Set([...collect(originalMarkdown, originalPath), ...collect(originalMarkdown, currentPath)])) {
+        const entry = manifest.files[path];
+        if (!entry) continue;
+        const stat = await vault.stat(path);
+        if (stat?.type !== "file" || stat.size !== entry.size || await this.hashLocalAttachment(vault, path, stat.size) !== entry.sha256) targets.add(path);
+      }
+      if (targets.size) {
+        await this.materializeRemoteAttachments(createEmptyManifest(), manifest, { targetPaths: targets, verifyLocalBytes: true });
+        for (const path of targets) {
+          const issue = this.remoteAttachmentIssues.get(path);
+          if (issue || (await vault.stat(path))?.type !== "file") throw new Error(`附件未下载完成：${issue ?? path}`);
+        }
+        this.assertStableNoteMove(file, currentPath, moveRevision);
+        if (await this.app.vault.read(currentFile) !== originalMarkdown) throw new Error("笔记在下载附件时被编辑，请重试");
+      }
+      plan = await planPublicNotePrivatization(vault, originalMarkdown, originalPath, currentPath, snapshots, collect, resolveShort);
       this.assertStableNoteMove(file, currentPath, moveRevision);
       const materialized = new Set<string>();
       for (const attachment of plan.attachments) {
@@ -2573,7 +2613,12 @@ export class SyncCoordinator {
         this.assertStableNoteMove(file, currentPath, moveRevision);
         this.internalMarkdownWrites.add(currentPath);
         try {
-          await this.app.vault.modify(currentFile, plan.markdown);
+          const updated = plan.markdown;
+          await this.app.vault.process(currentFile, (current) => {
+            this.assertStableNoteMove(file, currentPath, moveRevision);
+            if (current !== originalMarkdown) throw new Error("笔记在附件迁移期间被编辑，请重试");
+            return updated;
+          });
           noteUpdated = true;
         } finally {
           this.internalMarkdownWrites.delete(currentPath);
@@ -2742,46 +2787,63 @@ export class SyncCoordinator {
     return changed;
   }
 
-  async ensureAttachmentsForFile(file: TFile): Promise<void> {
-    if (file.extension !== "md") return;
+  private async repairPublicMove(file: TFile, from: string, to: string, revision: number): Promise<void> {
+    if (!this.isStableNoteMove(file, to, revision)) return;
     const vault = this.createVault();
     const manifest = await readManifest(vault);
-    const refs = new Set<string>();
-    const resolved = this.app.metadataCache?.resolvedLinks?.[file.path];
-    if (resolved) {
-      for (const target of Object.keys(resolved)) {
-        const normalized = normalizeVaultPath(target);
-        if (isAssetPath(normalized) && normalized in manifest.files) refs.add(normalized);
-      }
-    }
-    const content = await this.app.vault.cachedRead(file).catch(() => "");
-    for (const ref of collectMarkdownReferences(content, file.path)) {
-      const normalized = normalizeVaultPath(ref);
-      if (isAssetPath(normalized) && normalized in manifest.files) refs.add(normalized);
-    }
-    if (!refs.size) return;
+    const content = await this.app.vault.read(file);
+    const targets = collectMarkdownReferences(content, from).filter((path) => path in manifest.files);
+    const missing = new Set<string>();
+    for (const path of targets) if (!(await vault.exists(path))) missing.add(path);
+    if (!missing.size || !this.isStableNoteMove(file, to, revision) || repairMovedAttachmentLinks(content, from, to, missing) === content) return;
+    await this.app.vault.process(file, (current) => this.isStableNoteMove(file, to, revision)
+      ? repairMovedAttachmentLinks(current, from, to, missing) : current);
+  }
+
+  async ensureAttachmentsForFile(file: TFile): Promise<void> {
+    if (file.extension !== "md") return;
+    await this.runExclusive(() => this.ensureActiveNoteAttachments(file)).catch((error: unknown) => {
+      this.logger.warn("On-demand attachment download failed", { path: file.path, error: String(error) });
+    });
+  }
+
+  private async ensureActiveNoteAttachments(file: TFile): Promise<void> {
+    const vault = this.createVault();
+    const manifest = await readManifest(vault);
+    if (!Object.keys(manifest.files).length) return;
+    const sourcePath = file.path;
+    const content = await this.app.vault.cachedRead(file);
+    if (file.path !== sourcePath) return;
+    const resolve = (target: string) => this.app.metadataCache?.getFirstLinkpathDest?.(target, sourcePath)?.path;
+    const refs = collectManifestAttachmentReferences(content, sourcePath, (path) => path in manifest.files,
+      (target, path) => !resolve(target) || resolve(target) === path, resolve);
+    const needed = new Set<string>();
+    for (const path of refs) if ((await vault.stat(path))?.type !== "file") needed.add(path);
+    if (!needed.size) return;
     try {
-      await this.materializeRemoteAttachments(createEmptyManifest(), manifest, {
-        targetPaths: refs,
-        deferRetryableFailures: true
-      });
+      await this.materializeRemoteAttachments(createEmptyManifest(), manifest, { targetPaths: needed, deferRetryableFailures: true });
     } finally {
       this.progress = undefined;
       this.callbacks.onSnapshot(this.snapshot());
     }
   }
 
+  private hashLocalAttachment(vault: BinaryVault, path: string, size: number): Promise<string> {
+    return size > S3_CHUNKED_DOWNLOAD_THRESHOLD ? sha256VaultFile(vault, path, size) : vault.read(path).then(sha256Hex);
+  }
+
   async downloadAllAttachments(): Promise<void> {
-    const vault = this.createVault();
-    const manifest = await readManifest(vault);
-    try {
-      await this.materializeRemoteAttachments(createEmptyManifest(), manifest, {
-        deferRetryableFailures: true
-      });
-    } finally {
-      this.progress = undefined;
-      this.callbacks.onSnapshot(this.snapshot());
-    }
+    await this.runExclusive(async () => {
+      const manifest = await readManifest(this.createVault());
+      try {
+        await this.materializeRemoteAttachments(createEmptyManifest(), manifest, {
+          deferRetryableFailures: true
+        });
+      } finally {
+        this.progress = undefined;
+        this.callbacks.onSnapshot(this.snapshot());
+      }
+    });
   }
 
   private async materializeRemoteAttachments(before: AssetManifest, after: AssetManifest, options: AttachmentMaterializationOptions = {}): Promise<void> {
@@ -2823,10 +2885,10 @@ export class SyncCoordinator {
     const materializeOne = async (path: string, entry: AssetManifestEntry): Promise<void> => {
       const localStat = await vault.stat(path);
       const localHashNameMatches = hashFromAssetPath(path) === entry.sha256 && localStat?.type === "file" && localStat.size === entry.size;
-      let matches = localHashNameMatches;
-      if (!matches && localStat?.type === "file" && entry.size <= S3_CHUNKED_DOWNLOAD_THRESHOLD) {
-        const local = await vault.read(path);
-        matches = await sha256Hex(local) === entry.sha256;
+      let matches = !options.verifyLocalBytes && localHashNameMatches;
+      if (!matches && localStat?.type === "file" && localStat.size === entry.size
+        && (options.verifyLocalBytes || entry.size <= S3_CHUNKED_DOWNLOAD_THRESHOLD)) {
+        matches = await this.hashLocalAttachment(vault, path, localStat.size) === entry.sha256;
       }
       if (matches) {
         alreadyPresent += 1;
@@ -2839,6 +2901,13 @@ export class SyncCoordinator {
         this.logger.warn("Local attachment differs from same-user manifest entry", { path, hash: entry.sha256 });
         return;
       }
+      const verifyDestination = async () => {
+        if (!options.verifyLocalBytes) return;
+        const current = await vault.stat(path);
+        if (current?.type === "folder" || current?.type !== localStat?.type || current?.size !== localStat?.size || current?.mtime !== localStat?.mtime) {
+          throw new Error(`附件路径在下载期间发生变化：${path}，请重试。`);
+        }
+      };
       const downloadStartedAt = Date.now();
       this.logger.debug("Attachment download started", { path, hash: entry.sha256, expectedSize: entry.size });
       if (entry.size > S3_CHUNKED_DOWNLOAD_THRESHOLD) {
@@ -2848,7 +2917,26 @@ export class SyncCoordinator {
         try {
           await attachmentStore.downloadInChunks(entry.sha256, entry.size, (chunk) => vault.append(temporaryPath, chunk));
           this.logger.debug("Attachment Vault write started", { path, size: entry.size });
-          await vault.rename(temporaryPath, path);
+          // Unlike write(), rename() does not create parents. A cold vault may
+          // not have an assets directory yet when its first download is chunked.
+          await vault.mkdir(path.slice(0, path.lastIndexOf("/")));
+          await verifyDestination();
+          if (options.verifyLocalBytes && localStat?.type === "file") {
+            // Obsidian's adapter will not rename over an existing file. Keep
+            // the old bytes until the verified replacement is in place.
+            const backup = `${temporaryPath}.${crypto.randomUUID()}.backup`;
+            await vault.rename(path, backup);
+            this.internalAssetWrites.add(path);
+            try {
+              await vault.rename(temporaryPath, path);
+            } catch (error) {
+              try { await vault.rename(backup, path); } catch {
+                throw new Error(`附件替换失败，原文件保留在：${backup}；${String(error)}`);
+              }
+              throw error;
+            }
+            await vault.remove(backup);
+          } else await vault.rename(temporaryPath, path);
           this.rememberSettledRemoteAttachmentWrite(path, entry);
         } finally {
           this.internalAssetWrites.delete(path);
@@ -2859,6 +2947,7 @@ export class SyncCoordinator {
       } else {
         const data = await attachmentStore.download(entry.sha256);
         if (data.byteLength !== entry.size) throw new Error(`附件大小校验失败：${path}`);
+        await verifyDestination();
         this.logger.debug("Attachment Vault write started", { path, size: data.byteLength });
         this.internalAssetWrites.add(path);
         try {

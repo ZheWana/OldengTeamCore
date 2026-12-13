@@ -7,6 +7,7 @@ import {
   extractNoteSections,
   formatInboxItemsMarkdown,
   formatKanbanItemsMarkdown,
+  InboxReceipts,
   insertInboxItemsIntoMarkdown,
   isKanbanMarkdown,
   pullRemoteInboxToPrivateNote,
@@ -29,21 +30,28 @@ function createMockApp() {
       },
       createFolder: async () => {},
       getAbstractFileByPath: (p: string) => (files.has(p) ? makeFile(p) : null),
+      getMarkdownFiles: () => [...files.keys()].filter((p) => p.toLowerCase().endsWith(".md")).map(makeFile),
+      cachedRead: async (f: TFile) => files.get(f.path) ?? "",
       read: async (f: TFile) => files.get(f.path) ?? "",
+      process: async (f: TFile, update: (content: string) => string) => {
+        const content = update(files.get(f.path) ?? "");
+        files.set(f.path, content);
+        return content;
+      },
       create: async (p: string, content: string) => {
         files.set(p, content);
         return makeFile(p);
-      },
-      append: async (f: TFile, content: string) => {
-        files.set(f.path, `${files.get(f.path) ?? ""}${content}`);
-      },
-      modify: async (f: TFile, content: string) => {
-        files.set(f.path, content);
       }
     }
   } as unknown as App;
 
   return { app, files };
+}
+
+function receiptDisk() {
+  let state: unknown;
+  const save = vi.fn(async (next: unknown) => { state = structuredClone(next); });
+  return { load: () => new InboxReceipts(state, save), save };
 }
 
 describe("Minimal QQ inbox pull (no Kanban UI)", () => {
@@ -90,20 +98,96 @@ describe("Minimal QQ inbox pull (no Kanban UI)", () => {
     const res = await pullRemoteInboxToPrivateNote(
       app,
       { gitUrl: "https://zhewana.cn/git/knowledge.git", gitUsername: "wangzhe", gitPassword: "pw" },
-      { requestImpl: requestImpl as unknown as typeof import("obsidian").requestUrl }
+      { receipts: receiptDisk().load(), requestImpl }
     );
 
-    expect(res).toEqual({ pulled: 2, feedbackPulled: 0, notePath: DEFAULT_INBOX_NOTE_PATH });
+    expect(res).toEqual({ pulled: 2, feedbackPulled: 0, acknowledged: 2, notePath: DEFAULT_INBOX_NOTE_PATH });
     const content = files.get(DEFAULT_INBOX_NOTE_PATH) ?? "";
     expect(content).toContain("# 灵感收件箱");
     expect(content).toContain("记录一个时序想法");
     expect(content).toContain("#FPGA");
     expect(content).toContain("补写单元测试");
+    expect(content).not.toContain("<!--");
 
     expect(calls).toHaveLength(2);
     expect(calls[0].url).toBe("https://zhewana.cn/team-core-inbox/api/inbox");
     expect(calls[1].url).toBe("https://zhewana.cn/team-core-inbox/api/inbox/ack");
     expect(JSON.parse(String(calls[1].body))).toEqual({ ids: ["id-1", "id-2"] });
+  });
+
+  it.each([503, "disconnect"] as const)("retries ACK after %s using plugin-local receipts after restart", async (fault) => {
+    const { app, files } = createMockApp();
+    const disk = receiptDisk();
+    const settings = { gitUrl: "https://example.com/git/knowledge.git", gitUsername: "alice", gitPassword: "pw" };
+    const items = [
+      { id: "duplicate", text: "同一条正文" },
+      { id: "duplicate", text: "重复投递的正文不覆盖第一次" },
+      { id: "distinct", text: "同一条正文" }
+    ];
+    let fail = true;
+    const requestImpl = vi.fn(async (param: RequestUrlParam): Promise<RequestUrlResponse> => {
+      if (param.method === "GET") return { status: 200, text: JSON.stringify({ items }) } as RequestUrlResponse;
+      expect(JSON.parse(String(param.body))).toEqual({ ids: ["duplicate", "distinct"] });
+      expect(files.get(DEFAULT_INBOX_NOTE_PATH)?.match(/同一条正文/g)).toHaveLength(2);
+      if (fail && fault === "disconnect") throw new Error("socket closed");
+      return { status: fail ? fault : 204 } as RequestUrlResponse;
+    });
+
+    await expect(pullRemoteInboxToPrivateNote(app, settings, { receipts: disk.load(), requestImpl }))
+      .rejects.toThrow(fault === "disconnect" ? "服务器确认失败。下次拉取会重试确认（网络请求失败）" : "HTTP 503");
+    const saved = files.get(DEFAULT_INBOX_NOTE_PATH)!;
+    expect(saved).not.toContain("重复投递的正文不覆盖第一次");
+
+    const restarted = createMockApp();
+    restarted.files.set(DEFAULT_INBOX_NOTE_PATH, saved);
+    fail = false;
+    await expect(pullRemoteInboxToPrivateNote(restarted.app, settings, { receipts: disk.load(), requestImpl }))
+      .resolves.toEqual({ pulled: 0, feedbackPulled: 0, acknowledged: 2, notePath: DEFAULT_INBOX_NOTE_PATH });
+    expect(restarted.files.get(DEFAULT_INBOX_NOTE_PATH)).toBe(saved);
+    expect(requestImpl).toHaveBeenCalledTimes(4);
+  });
+
+  it("does not insert a persisted delivery into a newly selected target", async () => {
+    const first = createMockApp();
+    const second = createMockApp();
+    const disk = receiptDisk();
+    const settings = { gitUrl: "https://example.com/git/knowledge.git", gitUsername: "alice", gitPassword: "pw" };
+    const originalPath = "私人笔记/原收件箱.md";
+    const newPath = "私人笔记/新收件箱.md";
+    const item = { id: "moved-target", text: "只应落盘一次" };
+    let ackStatus = 503;
+    const requestImpl = vi.fn(async (param: RequestUrlParam): Promise<RequestUrlResponse> => {
+      if (param.method === "GET") return { status: 200, text: JSON.stringify({ items: [item] }) } as RequestUrlResponse;
+      return { status: ackStatus } as RequestUrlResponse;
+    });
+
+    await expect(pullRemoteInboxToPrivateNote(first.app, { ...settings, inboxTargetNotePath: originalPath }, { receipts: disk.load(), requestImpl }))
+      .rejects.toThrow("HTTP 503");
+    const saved = first.files.get(originalPath)!;
+    second.files.set(originalPath, saved);
+    ackStatus = 204;
+    await expect(pullRemoteInboxToPrivateNote(second.app, { ...settings, inboxTargetNotePath: newPath }, { receipts: disk.load(), requestImpl }))
+      .resolves.toEqual({ pulled: 0, feedbackPulled: 0, acknowledged: 1, notePath: newPath });
+    expect(second.files.get(originalPath)).toBe(saved);
+    expect(second.files.has(newPath)).toBe(false);
+    expect(saved.match(/只应落盘一次/g)).toHaveLength(1);
+  });
+
+  it.each(["create", "process"] as const)("does not ACK when the note cannot %s its new contents", async (operation) => {
+    const { app, files } = createMockApp();
+    const settings = { gitUrl: "https://example.com/git/knowledge.git", gitUsername: "alice", gitPassword: "pw" };
+    const existing = operation === "process" ? "# Existing note\n" : undefined;
+    if (existing !== undefined) files.set(DEFAULT_INBOX_NOTE_PATH, existing);
+    vi.spyOn(app.vault, operation).mockRejectedValueOnce(new Error("disk write failed"));
+    const requestImpl = vi.fn(async (): Promise<RequestUrlResponse> => ({
+      status: 200, text: JSON.stringify({ items: [{ id: "unsaved", text: "未保存" }] })
+    }) as RequestUrlResponse);
+
+    const disk = receiptDisk();
+    await expect(pullRemoteInboxToPrivateNote(app, settings, { receipts: disk.load(), requestImpl })).rejects.toThrow("disk write failed");
+    expect(disk.save).not.toHaveBeenCalled();
+    expect(requestImpl).toHaveBeenCalledTimes(1);
+    expect(files.get(DEFAULT_INBOX_NOTE_PATH)).toBe(existing);
   });
 
   it("does not write or ack when remote inbox is empty", async () => {
@@ -119,11 +203,54 @@ describe("Minimal QQ inbox pull (no Kanban UI)", () => {
     const res = await pullRemoteInboxToPrivateNote(
       app,
       { gitUrl: "https://zhewana.cn/git/knowledge.git", gitUsername: "wangzhe", gitPassword: "pw" },
-      { requestImpl: requestImpl as unknown as typeof import("obsidian").requestUrl }
+      { receipts: receiptDisk().load(), requestImpl }
     );
     expect(res.pulled).toBe(0);
     expect(files.size).toBe(0);
     expect(requestImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not ACK if saving the local receipt fails after writing the note", async () => {
+    const { app, files } = createMockApp();
+    const disk = receiptDisk();
+    disk.save.mockRejectedValueOnce(new Error("receipt disk write failed"));
+    const requestImpl = vi.fn(async (): Promise<RequestUrlResponse> => ({
+      status: 200, text: JSON.stringify({ items: [{ id: "receipt-failed", text: "正文已保存" }] })
+    }) as RequestUrlResponse);
+    await expect(pullRemoteInboxToPrivateNote(app, { gitUrl: "https://example.com/git/k.git", gitUsername: "alice", gitPassword: "pw" }, {
+      receipts: disk.load(), requestImpl
+    })).rejects.toThrow("本地回执保存失败");
+    expect(files.get(DEFAULT_INBOX_NOTE_PATH)).toContain("正文已保存");
+    expect(requestImpl).toHaveBeenCalledTimes(1);
+    expect(disk.load().known().size).toBe(0);
+  });
+
+  it("caps confirmed receipts without evicting unrelated unconfirmed ones", async () => {
+    const disk = receiptDisk();
+    const receipts = disk.load();
+    const confirmed = Array.from({ length: 201 }, (_, index) => index.toString(16).padStart(64, "0"));
+    const pending = Array.from({ length: 210 }, (_, index) => (1000 + index).toString(16).padStart(64, "0"));
+    await receipts.record([...confirmed, ...pending]);
+    await receipts.confirm(confirmed);
+    expect(disk.load().known()).toEqual(new Set([...pending, ...confirmed.slice(1)]));
+  });
+
+  it("scopes identical IDs to the service and account without scanning unrelated notes", async () => {
+    const disk = receiptDisk();
+    const { app, files } = createMockApp();
+    const scan = vi.spyOn(app.vault, "getMarkdownFiles");
+    const requestImpl = vi.fn(async (): Promise<RequestUrlResponse> => ({
+      status: 200, text: JSON.stringify({ items: [{ id: "same", text: "same delivery" }] })
+    }) as RequestUrlResponse);
+    const pull = (service: string, username: string) => pullRemoteInboxToPrivateNote(app, {
+      gitUrl: `https://${service}.invalid/k.git`, gitUsername: username, gitPassword: "pw"
+    }, { receipts: disk.load(), requestImpl });
+    await pull("one", "alice");
+    await pull("one", "bob");
+    await pull("two", "alice");
+    expect((await pull("one", "alice")).pulled).toBe(0);
+    expect(files.get(DEFAULT_INBOX_NOTE_PATH)?.match(/same delivery/g)).toHaveLength(3);
+    expect(scan).not.toHaveBeenCalled();
   });
 
   it("detects Kanban boards vs normal notes and scans columns or headings", () => {
@@ -151,6 +278,11 @@ describe("Minimal QQ inbox pull (no Kanban UI)", () => {
 
     expect(isKanbanMarkdown(kanban)).toBe(true);
     expect(extractNoteSections(kanban)).toEqual({ isKanban: true, sections: ["灵感", "在做", "放弃"] });
+
+    const nativeBoard = kanban.replace("kanban-plugin: board", "team-core-board: board");
+    expect(extractNoteSections(nativeBoard)).toEqual({ isKanban: true, sections: ["灵感", "在做", "放弃"] });
+    const updated = insertInboxItemsIntoMarkdown(nativeBoard, [{ id: "native", text: "原生看板卡片" }], "在做");
+    expect(updated).toMatch(/## 在做\s+- \[ \] 原生看板卡片\s+## 放弃/);
 
     const normal = "# 灵感记录\n\n## 硬件想法\n\n内容\n\n### 子主题\n\n## 软件想法\n";
     expect(isKanbanMarkdown(normal)).toBe(false);

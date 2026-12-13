@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.33 - 2026-12-13
+
+- **Lazy Attachments & Move Reliability**:
+  - Create parent `assets/` directories before finalizing chunked downloads (`> 8 MiB`) in cold vaults.
+  - Silently repair uncached manifest relative attachment links on public-to-public cross-depth moves without downloading remote bytes or blocking offline organization.
+  - Materialize and SHA-256 verify missing manifest attachments on demand before copying when privatizing a public note, guarding note updates with `vault.process` against concurrent edits.
+  - Handle literal `%` characters safely in `decodeURIComponent`, support Obsidian shortest-path manifest attachment references, and serialize on-demand / full attachment downloads under the sync lock.
+- **Inbox Pull Deduplication & Kanban Compatibility**:
+  - Unify Kanban detection via `isKanbanBoardFrontmatter` (supporting both `kanban-plugin:` and `team-core-board:`).
+  - Track persisted inbox deliveries locally in plugin data (`InboxReceipts`: unbounded pending retries + 200-item confirmed ring buffer) so ACK failures report clearly and retry without duplicating entries or polluting user Markdown files.
+- **Author Refresh & Outline Mindmap Load Guard**:
+  - Invalidate the author cache and refresh inline author badges when first entering `synced` state after remote initialization, and use `title.ownerDocument.createRange()` for popout window compatibility.
+  - Guard `OutlineMindmapView` against stale out-of-order file loads and disable SVG export until the current file finishes loading.
+- **Desktop E2E Regression Suite**:
+  - Add 7 isolated Windows Obsidian desktop E2E regression scripts (`npm run e2e:*`) and regression coverage docs (`docs/regression-0.1.28-0.1.32.md`).
+
 ## 0.1.32 - 2026-12-08
 
 - Fix private draft publication so the note body is staged for the same sync as its attachment manifest. Moving a public note back to the private folder likewise stages the old public path for removal. Manual sync waits for these local moves to finish staging.

@@ -18,7 +18,7 @@ import { QuickAuthorModal } from "./quick-author-modal";
 import { LocalAiBridgeServer, type AiBridgeRuntimeInfo } from "./ai-bridge";
 import { AGENTS_MD_PATH, CLAUDE_MD_PATH, PROJECT_MCP_CONFIG_PATH, syncAiWorkspaceFiles } from "./ai-workspace";
 import { encodeClipperPairingCode, generateClipperToken } from "./clipper-bridge";
-import { pullRemoteInboxToPrivateNote } from "./inbox-pull";
+import { InboxReceipts, pullRemoteInboxToPrivateNote } from "./inbox-pull";
 import { createDefaultKanbanMarkdown, isKanbanBoardFrontmatter } from "./kanban-parser";
 import { tryExpandWikiLinkToFolderOnTab, WikiLinkCreateSuggest } from "./wikilink-create-suggest";
 
@@ -46,12 +46,15 @@ export default class TeamCorePlugin extends Plugin {
   private persistentData!: SerializedPluginData;
   private restartRequiredModalOpen = false;
   private aiBridge!: LocalAiBridgeServer;
+  private inboxReceipts!: InboxReceipts;
   private pullingQqInbox = false;
   private lastQqInboxPullAt = 0;
 
   async onload(): Promise<void> {
     const storedData: unknown = await this.loadData() as unknown;
     this.persistentData = new SerializedPluginData(storedData, (data) => this.saveData(data));
+    const local = storedData && typeof storedData === "object" ? storedData as { inboxReceipts?: unknown; diagnosticLogs?: unknown } : {};
+    this.inboxReceipts = new InboxReceipts(local.inboxReceipts, (inboxReceipts) => this.persistentData.update({ inboxReceipts }));
     this.teamCoreSettings = mergeSettings(storedData);
     // Attachment retirement is shared through .team/assets-manifest.json.
     // Discard the former local-only queue rather than letting a device-specific
@@ -63,10 +66,7 @@ export default class TeamCorePlugin extends Plugin {
       this.teamCoreSettings.installationId = createInstallationId();
       await this.persistentData.update({ installationId: this.teamCoreSettings.installationId });
     }
-    const storedLogs = storedData && typeof storedData === "object" && !Array.isArray(storedData)
-      ? (storedData as { diagnosticLogs?: unknown }).diagnosticLogs
-      : undefined;
-    this.logger = new PluginLogger(() => false, parseLogEntries(storedLogs), (entries) => this.persistDiagnosticLogs(entries));
+    this.logger = new PluginLogger(() => false, parseLogEntries(local.diagnosticLogs), (entries) => this.persistDiagnosticLogs(entries));
     this.registerDomEvent(window, "error", (event) => {
       this.logger.error("未捕获运行时错误", { message: event.message, source: event.filename, line: event.lineno, column: event.colno });
     });
@@ -477,12 +477,12 @@ export default class TeamCorePlugin extends Plugin {
 
   private isPointerOverInlineAuthor(title: HTMLElement, clientX: number, clientY: number): boolean {
     if (!title.hasClass("team-core-inline-title-decorated")) return false;
-    const range = document.createRange();
+    const range = title.ownerDocument.createRange();
     range.selectNodeContents(title);
     const rects = range.getClientRects();
     if (!rects.length) return false;
     const lastRect = rects[rects.length - 1];
-    return clientX >= lastRect.right - 2 && clientY >= lastRect.top - 4 && clientY <= lastRect.bottom + 8;
+    return clientX >= lastRect.right && clientY >= lastRect.top - 4 && clientY <= lastRect.bottom + 8;
   }
 
   private async decorateNoteAuthors(view: MarkdownView): Promise<void> {
@@ -494,7 +494,6 @@ export default class TeamCorePlugin extends Plugin {
       return [];
     });
     if (view.file?.path !== file.path || !title.isConnected) return;
-    title.parentElement?.querySelector(".team-core-inline-author-badge")?.remove();
     if (!authors.length) {
       title.removeClass("team-core-inline-title-decorated");
       title.removeClass("team-core-inline-title-unclaimed");
@@ -510,7 +509,8 @@ export default class TeamCorePlugin extends Plugin {
     const isUnclaimed = authors.length === 1 && authors[0] === UNCLAIMED_AUTHOR;
     title.addClass("team-core-inline-title-decorated");
     title.toggleClass("team-core-inline-title-unclaimed", isUnclaimed);
-    title.setAttr("data-team-core-authors", isUnclaimed ? " - 待认领" : ` - ${authors.join("、")}`);
+    const authorLabel = isUnclaimed ? " - 待认领" : ` - ${authors.join("、")}`;
+    title.setAttr("data-team-core-authors", authorLabel);
     title.setAttr("aria-description", isUnclaimed ? "待认领（点击修改作者）" : `作者：${authors.join("、")}（点击修改）`);
 
     title.onmousemove = (event) => {
@@ -569,13 +569,13 @@ export default class TeamCorePlugin extends Plugin {
       title.onmouseleave = null;
       title.onmousedown = null;
     });
-    document.querySelectorAll<HTMLElement>(".team-core-inline-author-badge").forEach((badge) => badge.remove());
   }
 
   private updateSnapshot(snapshot: SyncSnapshot): void {
+    const enteredSyncedState = this.latestSnapshot.state !== "synced" && snapshot.state === "synced";
     this.latestSnapshot = snapshot;
     this.updateMobileSyncProgress(snapshot);
-    if (snapshot.state === "synced" && snapshot.lastSyncAt !== undefined && snapshot.lastSyncAt !== this.lastAuthorRefreshAt) {
+    if (snapshot.state === "synced" && (enteredSyncedState || snapshot.lastSyncAt !== undefined && snapshot.lastSyncAt !== this.lastAuthorRefreshAt)) {
       this.lastAuthorRefreshAt = snapshot.lastSyncAt;
       this.authorService.invalidate();
       void this.refreshNoteAuthors();
@@ -650,7 +650,10 @@ export default class TeamCorePlugin extends Plugin {
     this.pullingQqInbox = true;
     this.lastQqInboxPullAt = Date.now();
     try {
-      const result = await pullRemoteInboxToPrivateNote(this.app, this.teamCoreSettings);
+      const result = await pullRemoteInboxToPrivateNote(this.app, this.teamCoreSettings, {
+        receipts: this.inboxReceipts,
+        onReceiptCleanupError: (error) => this.logger.warn("Unable to compact confirmed inbox receipts", { error })
+      });
       if (result.pulled > 0) {
         if (result.feedbackPulled > 0 && result.feedbackPulled === result.pulled) {
           new Notice(`已拉取 ${result.feedbackPulled} 条用户反馈到 ${result.notePath}`);
@@ -660,7 +663,7 @@ export default class TeamCorePlugin extends Plugin {
           new Notice(`已拉取 ${result.pulled} 条灵感到 ${result.notePath}`);
         }
       } else if (interactive) {
-        new Notice("当前没有新的灵感");
+        new Notice(result.acknowledged > 0 ? `已向服务器确认 ${result.acknowledged} 条本地已有消息` : "当前没有新的灵感");
       }
     } catch (error) {
       if (interactive) {

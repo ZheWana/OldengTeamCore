@@ -194,10 +194,121 @@ describe("Git CLI write-guard hooks", () => {
       expect(noVerifyErr).toContain("[Oldeng Team Core]");
       expect(noVerifyErr).toContain("MCP");
 
-      // Cleanup instruction `git restore --staged .` succeeds without hitting reference-transaction
+      // Cleanup instruction `git restore --staged .` succeeds without hitting reference-transaction.
       gitExec("restore", "--staged", ".");
       const status = gitExec("status", "--short");
       expect(status).toContain("?? b.md");
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks native pre-push and reference-transaction writes through their dedicated hooks", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "tc-git-native-hooks-"));
+    const remoteDir = path.join(tmpDir, "remote.git");
+    const gitExec = (...args: string[]) => execFileSync("git", ["-C", tmpDir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const captureFailure = (operation: () => void): string => {
+      try {
+        operation();
+      } catch (error) {
+        return (error as { stderr?: string }).stderr ?? "";
+      }
+      return "";
+    };
+    const disableHook = async (name: string): Promise<void> => {
+      await rm(path.join(tmpDir, ".git", "hooks", name), { force: true });
+    };
+    try {
+      execFileSync("git", ["init", "-q", "--bare", "--initial-branch=main", remoteDir], { encoding: "utf8" });
+      gitExec("init", "-q", "--initial-branch=main");
+      gitExec("config", "user.name", "test");
+      gitExec("config", "user.email", "test@example.com");
+      await writeFile(path.join(tmpDir, "a.md"), "# Init\n", "utf8");
+      gitExec("add", "a.md");
+      gitExec("commit", "-q", "-m", "init");
+      gitExec("remote", "add", "origin", remoteDir);
+
+      const realVault = createRealFsVault(tmpDir);
+      await ensureGitCliGuardHooks(realVault, ".obsidian", async (hookPath) => {
+        await chmod(path.join(tmpDir, hookPath), 0o755);
+      });
+
+      // Isolate pre-push: the commit itself is allowed, but pushing the new
+      // ref must be rejected before the bare remote receives anything.
+      await disableHook("pre-commit");
+      await disableHook("reference-transaction");
+      await writeFile(path.join(tmpDir, "b.md"), "# Pre-push\n", "utf8");
+      gitExec("add", "b.md");
+      gitExec("commit", "-q", "-m", "pre-push fixture");
+      const pushErr = captureFailure(() => gitExec("push", "origin", "main"));
+      expect(pushErr).toContain("[Oldeng Team Core]");
+      expect(pushErr).toContain("外部 Git CLI 写入");
+      expect(() => execFileSync("git", ["--git-dir", remoteDir, "show-ref", "--verify", "refs/heads/main"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })).toThrow();
+
+      // Isolate reference-transaction: update-ref is a native ref write that
+      // never reaches pre-commit or pre-push, but must still be rejected.
+      await ensureGitCliGuardHooks(realVault, ".obsidian", async (hookPath) => {
+        await chmod(path.join(tmpDir, hookPath), 0o755);
+      });
+      await disableHook("pre-commit");
+      await disableHook("pre-push");
+      const refErr = captureFailure(() => gitExec("update-ref", "refs/heads/external-write", "HEAD"));
+      expect(refErr).toContain("[Oldeng Team Core]");
+      expect(refErr).toContain("git restore --staged .");
+      expect(() => gitExec("show-ref", "--verify", "refs/heads/external-write")).toThrow();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks native reset and merge ref updates while exposing reset worktree side effects", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "tc-git-ref-writes-"));
+    const gitExec = (...args: string[]) => execFileSync("git", ["-C", tmpDir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const captureFailure = (operation: () => void): string => {
+      try {
+        operation();
+      } catch (error) {
+        return (error as { stderr?: string }).stderr ?? "";
+      }
+      return "";
+    };
+    try {
+      gitExec("init", "-q", "--initial-branch=main");
+      gitExec("config", "user.name", "test");
+      gitExec("config", "user.email", "test@example.com");
+      await writeFile(path.join(tmpDir, "base.md"), "# Base\n", "utf8");
+      gitExec("add", "base.md");
+      gitExec("commit", "-q", "-m", "base");
+      gitExec("branch", "feature");
+      gitExec("checkout", "-q", "feature");
+      await writeFile(path.join(tmpDir, "feature.md"), "# Feature\n", "utf8");
+      gitExec("add", "feature.md");
+      gitExec("commit", "-q", "-m", "feature");
+      gitExec("checkout", "-q", "main");
+      await writeFile(path.join(tmpDir, "main.md"), "# Main\n", "utf8");
+      gitExec("add", "main.md");
+      gitExec("commit", "-q", "-m", "main");
+
+      const before = gitExec("rev-parse", "HEAD").trim();
+      const realVault = createRealFsVault(tmpDir);
+      await ensureGitCliGuardHooks(realVault, ".obsidian", async (hookPath) => {
+        await chmod(path.join(tmpDir, hookPath), 0o755);
+      });
+
+      const resetErr = captureFailure(() => gitExec("reset", "--hard", "HEAD~1"));
+      expect(resetErr).toContain("[Oldeng Team Core]");
+      expect(gitExec("rev-parse", "HEAD").trim()).toBe(before);
+      // Git updates the worktree before reference-transaction runs. The hook
+      // protects the branch pointer, but no Git hook can prevent this native
+      // reset-side effect; restore the fixture before the next assertion.
+      expect(gitExec("status", "--short")).toContain("D  main.md");
+      gitExec("restore", "--source", "HEAD", "--staged", "--worktree", ".");
+      expect(gitExec("status", "--short")).toBe("");
+
+      const mergeErr = captureFailure(() => gitExec("merge", "feature"));
+      expect(mergeErr).toContain("[Oldeng Team Core]");
+      expect(gitExec("rev-parse", "HEAD").trim()).toBe(before);
+      expect(gitExec("show", "--format=%s", "--no-patch", "HEAD").trim()).toBe("main");
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }

@@ -153,6 +153,7 @@ export interface PendingPublicMove {
   to: string;
 }
 
+
 export interface PublicSyncTransaction {
   version: 1;
   id: string;

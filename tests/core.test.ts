@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { TFile, type Vault } from "obsidian";
+import { TFile, TFolder, type App, type Vault } from "obsidian";
 import { mkdtemp, mkdir, open, readdir, readFile, rm, stat, rename, writeFile } from "node:fs/promises";
 import { execFile, spawn } from "node:child_process";
 import { createServer } from "node:http";
@@ -14,7 +14,7 @@ import { S3_CHUNKED_DOWNLOAD_THRESHOLD, S3_DOWNLOAD_CHUNK_SIZE, S3Transport } fr
 import { createAttachmentStore } from "../src/attachment-store";
 import { createPrivateRemote, PrivateNotesSynchronizer, type PrivateSyncRemote } from "../src/private-sync";
 import { classifyPrivateLocalChange, classifyPublicFolderDeletionPaths, classifyPublicLocalChange, groupRemoteDeletionPaths, isPublicPluginConfigurationPath, mergePendingPublicMove, planPrivateDraftPublication, planPublicNotePrivatization, pushWithNonFastForwardRetry, shouldCommitManagedChanges, shouldMaterializeRemoteAttachment, shouldNormalizeMovedAttachment, shouldProtectMismatchedLocalAttachment, shouldPublishPrivateDraftRename, shouldTrackPrivateSyncEvent, shouldTrackVaultEvent, SyncCoordinator, takePendingPaths, type RemoteDeletionGroups } from "../src/sync";
-import { assetPathForHash, collectMarkdownReferences, collectPrivateAttachmentReferences, ensureAssetsExcluded, hashFromAssetPath, isAssetPath, isConfigPath, isHiddenAssetsFolderPath, isImageAttachmentPath, isManagedPath, isPrivateAssetPath, isPrivatePath, isRootAssetsPath, isTrashPath, legacyHashFromAssetPath, listRemoteOverwriteFiles, normalizeVaultPath, pastedImageExtension, pastedImageTargetPath, planFastRemoteReset, pruneEmptyManagedFolders, rewriteAssetReferences } from "../src/vault";
+import { assetPathForHash, collectMarkdownReferences, collectPrivateAttachmentReferences, ensureAssetsExcluded, hashFromAssetPath, isAssetPath, isConfigPath, isHiddenAssetsFolderPath, isImageAttachmentPath, isManagedPath, isPrivateAssetPath, isPrivatePath, isRootAssetsPath, isTrashPath, legacyHashFromAssetPath, listRemoteOverwriteFiles, normalizeVaultPath, pastedImageExtension, pastedImageTargetPath, planFastRemoteReset, pruneEmptyManagedFolders, repairMovedAttachmentLinks, rewriteAssetReferences } from "../src/vault";
 import { applySharedPluginState, mergeSharedPluginIds, mergeSharedPluginState, parseSharedPluginState, readSharedPluginIdsFromGitignore, readSharedPluginState, serializeSharedPluginState, updateSharedPluginsInGitignore, writeSharedPluginState } from "../src/shared-plugins";
 import { DEFAULT_SETTINGS, type Logger, type TeamCoreSettings } from "../src/types";
 import type { BinaryVault } from "../src/vault";
@@ -207,6 +207,7 @@ function coordinatorTestApp(vault: NodeVault): App {
     vault: {
       adapter,
       configDir: ".obsidian",
+      read: async (file: TFile) => decode(await vault.read(file.path)),
       getAbstractFileByPath: () => null,
       getFiles: () => []
     }
@@ -2024,6 +2025,15 @@ describe("public WebDAV attachment storage", () => {
 });
 
 describe("remote attachment materialization", () => {
+  it("repairs only uncached relative embeds, preserving labels, code, local paths and URL suffixes", () => {
+    const missing = new Set(["assets/100% done.pdf", "assets/image.png"]);
+    const unchanged = ["![[../../assets/cached.png]]", "![[../assets/image.png]]", "![[assets/image.png]]", "![[image.png]]",
+      "`![[../../assets/image.png]]`", "```md", "![[../../assets/image.png]]", "```"].join("\n");
+    const input = `![[../../assets/image.png|700]]\n![name](../../assets/100%25%20done.pdf#page=2 "title")\n${unchanged}`;
+    expect(repairMovedAttachmentLinks(input, "one/two/n.md", "new/n.md", missing))
+      .toBe(`![[../assets/image.png|700]]\n![name](../assets/100%25%20done.pdf#page=2 "title")\n${unchanged}`);
+  });
+
   const entry = {
     sha256: "a".repeat(64),
     size: 10,
@@ -2031,6 +2041,42 @@ describe("remote attachment materialization", () => {
     uploadedAt: "2026-08-28T00:00:00.000Z",
     uploadedBy: "wangzhe"
   };
+
+  it("materializes a chunked attachment in a cold vault without an assets folder", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-cold-attachment-"));
+    const vault = new NodeVault(root);
+    const first = new Uint8Array(8 * 1024 * 1024).fill(37);
+    const last = new Uint8Array([42, 71]);
+    const data = new Uint8Array(first.length + last.length);
+    data.set(first);
+    data.set(last, first.length);
+    const hash = await sha256Hex(data.buffer);
+    const attachment = assetPathForHash(hash, "pdf");
+    const download = vi.spyOn(S3Transport.prototype, "downloadInChunks").mockImplementation(async (_hash, size, onChunk) => {
+      await onChunk(first.buffer, 0, size);
+      await onChunk(last.buffer, first.length, size);
+    });
+    try {
+      const manifest = createEmptyManifest();
+      manifest.files[attachment] = { ...entry, sha256: hash, size: data.byteLength, mime: "application/pdf" };
+      await vault.write(".team/assets-manifest.json", encode(serializeManifest(manifest)));
+      await vault.write("Start.md", encode(`![[${attachment}]]\n`));
+      expect(await vault.exists("assets")).toBe(false);
+      const file = Object.assign(new TFile(), { path: "Start.md", extension: "md" });
+      const app = coordinatorTestApp(vault);
+      const coordinator = new SyncCoordinator(app, () => settings({ lazyAttachments: true, autoSync: false }), {
+        onSnapshot() {}, onNotice() {}, onRestartRequired() {}, onPrivateSyncState() {}
+      }, logger);
+      Object.assign(app.vault, { cachedRead: app.vault.read });
+      await coordinator.ensureAttachmentsForFile(file);
+      expect(download).toHaveBeenCalledExactlyOnceWith(hash, data.byteLength, expect.any(Function));
+      expect(await sha256Hex(await vault.read(attachment))).toBe(hash);
+      expect(await vault.exists(`.obsidian/plugins/team-core/.downloads/${hash}.part`)).toBe(false);
+    } finally {
+      download.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 
   it("retries an unchanged manifest entry when the local attachment is missing", () => {
     expect(shouldMaterializeRemoteAttachment(entry, entry, false)).toBe(true);
@@ -2465,6 +2511,77 @@ describe("Git repository adapter", () => {
       expect(await reloaded.listPublicStagedChanges()).toEqual([{ path: "notes/local.md", status: "modified" }]);
       await reloaded.dropTeamCoreStash(transactionId, stashOid);
       await expect(reloaded.findTeamCoreStash(transactionId, stashOid)).resolves.toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers an interrupted multi-file pull-first replay and clears its checkpoint", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-pull-first-recovery-"));
+    try {
+      const vault = new NodeVault(root);
+      const baseSettings = settings({ gitUsername: "recovery-user" });
+      const repo = new GitRepository(vault, baseSettings, logger, ".obsidian");
+      await repo.init();
+      await vault.write("notes/local-a.md", encode("base a\n"));
+      await vault.write("notes/local-b.md", encode("base b\n"));
+      await vault.write("notes/remote.md", encode("base remote\n"));
+      await repo.commit("Base");
+      await git.branch({ fs: repo.fs, dir: "", ref: "remote" });
+
+      await git.checkout({ fs: repo.fs, dir: "", ref: "remote" });
+      await vault.write("notes/remote.md", encode("remote update\n"));
+      const remoteCommit = await repo.commit("Remote update");
+      if (!remoteCommit) throw new Error("Expected remote commit");
+
+      await git.checkout({ fs: repo.fs, dir: "", ref: "main" });
+      await vault.write("notes/local-a.md", encode("local a update\n"));
+      await vault.write("notes/local-b.md", encode("local b update\n"));
+      await repo.stageManagedEventPath("notes/local-a.md");
+      await repo.stageManagedEventPath("notes/local-b.md");
+      await git.writeRef({ fs: repo.fs, dir: "", ref: "refs/remotes/origin/main", value: remoteCommit, force: true });
+
+      const transactionId = "d123456789abcdef01234567";
+      const stashOid = await repo.createTeamCoreStash(transactionId);
+      expect(await repo.mergeRemote()).toEqual({ merged: true, conflicts: [] });
+      const replay = await repo.planTeamCoreStashReplay(transactionId, stashOid);
+      expect(replay.conflicts).toEqual([]);
+      expect(replay.mergedOid).toMatch(/^[0-9a-f]{40}$/);
+      expect(decode(await vault.read("notes/remote.md"))).toBe("remote update\n");
+
+      const interrupted = settings({
+        gitUsername: "recovery-user",
+        publicSyncTransaction: {
+          version: 1,
+          id: transactionId,
+          baseOid: await repo.headOid() as string,
+          phase: "restoring",
+          startedAt: "2026-12-10T00:00:00.000Z",
+          stashOid,
+          remoteOid: await repo.headOid() as string,
+          mergedOid: replay.mergedOid
+        }
+      });
+      const notices: string[] = [];
+      const coordinator = new SyncCoordinator(coordinatorTestApp(vault), () => interrupted, {
+        onSnapshot() {},
+        onNotice: (message) => notices.push(message),
+        onRestartRequired() {},
+        onPrivateSyncState() {}
+      }, logger);
+
+      await coordinator.recoverPublicSyncTransaction();
+
+      expect(interrupted.publicSyncTransaction).toBeUndefined();
+      expect(await repo.findTeamCoreStash(transactionId, stashOid)).toBeUndefined();
+      expect(decode(await vault.read("notes/local-a.md"))).toBe("local a update\n");
+      expect(decode(await vault.read("notes/local-b.md"))).toBe("local b update\n");
+      expect(decode(await vault.read("notes/remote.md"))).toBe("remote update\n");
+      expect(await repo.listPublicStagedChanges()).toEqual([
+        { path: "notes/local-a.md", status: "modified" },
+        { path: "notes/local-b.md", status: "modified" }
+      ]);
+      expect(notices).toContain("已继续完成上次中断的远端合并，并恢复本地待同步修改。");
     } finally {
       await rm(root, { recursive: true, force: true });
     }

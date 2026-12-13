@@ -3,7 +3,7 @@ import type { App } from "obsidian";
 import { DEFAULT_SETTINGS } from "../src/types";
 import { mergeSettings } from "../src/config";
 import { GitRepository } from "../src/git";
-import { SyncCoordinator } from "../src/sync";
+import { runWithConcurrency, SyncCoordinator } from "../src/sync";
 import { createEmptyManifest, writeManifest } from "../src/manifest";
 import { normalizeVaultPath, type BinaryVault } from "../src/vault";
 
@@ -111,6 +111,34 @@ function createTrackedVault() {
 }
 
 describe("Performance pruning and lazyAttachments settings", () => {
+  it("keeps attachment worker concurrency bounded and handles empty or invalid limits", async () => {
+    const started: Array<number | "invalid-limit"> = [];
+    const completed: number[] = [];
+    let active = 0;
+    let maximumActive = 0;
+    await runWithConcurrency([], 4, async () => {
+      throw new Error("empty input must not start a worker");
+    });
+    for (const limit of [0, -3]) {
+      await runWithConcurrency(["invalid-limit"], limit, async (item) => {
+        started.push(item);
+      });
+    }
+    await runWithConcurrency(Array.from({ length: 9 }, (_, index) => index), 4, async (item) => {
+      active += 1;
+      maximumActive = Math.max(maximumActive, active);
+      started.push(item);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      completed.push(item);
+      active -= 1;
+    });
+
+    expect(maximumActive).toBeLessThanOrEqual(4);
+    expect(started.filter((item): item is number => typeof item === "number")).toHaveLength(9);
+    expect(completed).toEqual(expect.arrayContaining(Array.from({ length: 9 }, (_, index) => index)));
+    expect(new Set(completed).size).toBe(9);
+  });
+
   it("persists lazyAttachments while defaulting new/legacy configs to true", () => {
     expect(mergeSettings({ gitUsername: "wangzhe" }).lazyAttachments).toBe(true);
     expect(mergeSettings({ lazyAttachments: false }).lazyAttachments).toBe(false);

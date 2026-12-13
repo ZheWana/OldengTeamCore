@@ -346,7 +346,9 @@ export function createVaultAdapter(adapter: DataAdapter): BinaryVault {
 }
 
 function resolveReferencePath(value: string, sourcePath: string): string {
-  const cleaned = decodeURIComponent(value.trim().split(/[?#|]/, 1)[0]);
+  const raw = value.trim().split(/[?#|]/, 1)[0];
+  let cleaned = raw;
+  try { cleaned = decodeURIComponent(raw); } catch { /* A literal percent sign is valid in a wikilink. */ }
   const normalized = normalizeVaultPath(cleaned);
   if (normalized.startsWith(ASSETS_PREFIX) || normalized.startsWith(PRIVATE_ASSETS_PREFIX)) return normalized;
   const parent = normalizeVaultPath(sourcePath).split("/").slice(0, -1).join("/");
@@ -363,13 +365,19 @@ function parseMarkdownDestination(body: string): { prefix: string; target: strin
   return { prefix: "", target: title?.[1] ?? body };
 }
 
-function collectReferences(markdown: string, sourcePath: string, accepts: (path: string) => boolean): string[] {
+function collectReferences(markdown: string, sourcePath: string, accepts: (path: string) => boolean, shortPath?: (target: string) => string | undefined): string[] {
   const found = new Set<string>();
   const add = (value: string) => {
     const cleaned = value.trim().split(/[?#|]/, 1)[0];
     if (!cleaned || cleaned.startsWith("http://") || cleaned.startsWith("https://")) return;
     const resolved = resolveReferencePath(cleaned, sourcePath);
     if (accepts(resolved)) found.add(resolved);
+    else {
+      let target = cleaned;
+      try { target = decodeURIComponent(cleaned); } catch { /* Not a percent-encoded destination. */ }
+      const fallback = shortPath?.(target);
+      if (fallback && accepts(fallback)) found.add(fallback);
+    }
   };
   for (const match of maskMarkdownCode(markdown).matchAll(MARKDOWN_LINK)) {
     add(match[2] ?? parseMarkdownDestination(match[4]).target);
@@ -379,6 +387,17 @@ function collectReferences(markdown: string, sourcePath: string, accepts: (path:
 
 export function collectMarkdownReferences(markdown: string, sourcePath: string): string[] {
   return collectReferences(markdown, sourcePath, isAssetPath);
+}
+
+/** Obsidian's shortest links may omit assets/ even when the image is not cached. */
+export function collectManifestAttachmentReferences(markdown: string, sourcePath: string, hasAsset: (path: string) => boolean, canUseShortLink: (target: string, path: string) => boolean, resolveCached?: (target: string) => string | undefined): string[] {
+  return collectReferences(markdown, sourcePath, (path) => isAssetPath(path) && hasAsset(path), (target) => {
+    const cached = resolveCached?.(target);
+    if (cached) return normalizeVaultPath(cached);
+    if (/[\\/]/.test(target) || !CONTENT_ADDRESSED_ASSET_PATTERN.test(target)) return undefined;
+    const path = `${ASSETS_PREFIX}${target}`;
+    return canUseShortLink(target, path) ? path : undefined;
+  });
 }
 
 export function collectPrivateAttachmentReferences(markdown: string, sourcePath: string): string[] {
@@ -402,6 +421,7 @@ function relativePath(sourcePath: string, destinationPath: string): string {
 
 function replacementPath(original: string, sourcePath: string, destinationPath: string): string {
   if (original.startsWith("/")) return `/${destinationPath}`;
+  if (isPrivateAssetPath(destinationPath)) return destinationPath;
   return original.startsWith(ASSETS_PREFIX) ? destinationPath : relativePath(sourcePath, destinationPath);
 }
 
@@ -409,8 +429,17 @@ function replacementPath(original: string, sourcePath: string, destinationPath: 
  * Rewrites only links that resolve to oldPath. This complements FileManager.renameFile
  * when a vault has disabled Obsidian's automatic link-update preference.
  */
-export function rewriteAssetReferences(markdown: string, sourcePath: string, oldPath: string, newPath: string, referenceSourcePath = sourcePath): string {
+export function rewriteAssetReferences(markdown: string, sourcePath: string, oldPath: string, newPath: string, referenceSourcePath = sourcePath,
+  resolveShort?: (target: string, sourcePath: string) => string | undefined
+): string {
   const expected = normalizeVaultPath(oldPath);
+  return rewriteLinkPaths(markdown, (path) => {
+    if (resolveReferencePath(path, referenceSourcePath) !== expected && resolveShort?.(path, referenceSourcePath) !== expected) return;
+    return replacementPath(path, sourcePath, newPath);
+  });
+}
+
+function rewriteLinkPaths(markdown: string, replace: (path: string) => string | undefined): string {
   const chunks: string[] = [];
   let offset = 0;
   for (const match of maskMarkdownCode(markdown).matchAll(MARKDOWN_LINK)) {
@@ -423,11 +452,24 @@ export function rewriteAssetReferences(markdown: string, sourcePath: string, old
     const { path } = splitPathSuffix(destination.target);
     const pathStart = bodyStart + destination.prefix.length;
     // Don't replace a destination partially masked as code. The label and suffix are left intact.
-    if (markdown.slice(pathStart, pathStart + path.length) !== path || resolveReferencePath(path, referenceSourcePath) !== expected) continue;
-    chunks.push(markdown.slice(offset, pathStart), replacementPath(path, sourcePath, newPath));
+    if (markdown.slice(pathStart, pathStart + path.length) !== path) continue;
+    const replacement = replace(path);
+    if (!replacement || replacement === path) continue;
+    chunks.push(markdown.slice(offset, pathStart), wiki ? replacement : replacement.replace(/[% ()]/g, (char) => `%${char.charCodeAt(0).toString(16)}`));
     offset = pathStart + path.length;
   }
   return chunks.length ? chunks.join("") + markdown.slice(offset) : markdown;
+}
+
+export function repairMovedAttachmentLinks(markdown: string, from: string, to: string, missing: ReadonlySet<string>): string {
+  const parent = from.split("/").slice(0, -1).join("/");
+  return rewriteLinkPaths(markdown, (path) => {
+    if (!/^\.\.?\//.test(path)) return;
+    let decoded = path;
+    try { decoded = decodeURIComponent(path); } catch { /* Literal percent in a filename. */ }
+    const original = normalizeVaultPath(`${parent}/${decoded}`);
+    return missing.has(original) ? relativePath(to, original) : undefined;
+  });
 }
 
 export async function scanReferences(vault: Vault): Promise<Map<string, string[]>> {

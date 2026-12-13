@@ -41,7 +41,8 @@ async function planAttachmentTransfer(
   collectReferences: AttachmentReferenceCollector,
   targetForHash: (hash: string, extension?: string) => string,
   sourceLabel: string,
-  targetLabel: string
+  targetLabel: string,
+  resolveShort?: (target: string, sourcePath: string) => string | undefined
 ): Promise<PrivateDraftPublicationPlan> {
   const referenced = new Set([
     ...collectReferences(markdown, originalPath),
@@ -74,8 +75,8 @@ async function planAttachmentTransfer(
       createTarget = false;
     }
     attachments.push({ sourcePath, targetPath, data, createTarget, removeSource: !shared.has(sourcePath) });
-    rewritten = rewriteAssetReferences(rewritten, currentPath, sourcePath, targetPath, originalPath);
-    rewritten = rewriteAssetReferences(rewritten, currentPath, sourcePath, targetPath, currentPath);
+    rewritten = rewriteAssetReferences(rewritten, currentPath, sourcePath, targetPath, originalPath, resolveShort);
+    rewritten = rewriteAssetReferences(rewritten, currentPath, sourcePath, targetPath, currentPath, resolveShort);
   }
 
   const remaining = new Set([
@@ -118,7 +119,9 @@ export async function planPublicNotePrivatization(
   markdown: string,
   originalPath: string,
   currentPath: string,
-  otherPublicNotes: readonly MarkdownSnapshot[]
+  otherPublicNotes: readonly MarkdownSnapshot[],
+  collectReferences = collectMarkdownReferences,
+  resolveShort?: (target: string, sourcePath: string) => string | undefined
 ): Promise<PrivateDraftPublicationPlan> {
   return planAttachmentTransfer(
     vault,
@@ -126,9 +129,10 @@ export async function planPublicNotePrivatization(
     originalPath,
     currentPath,
     otherPublicNotes,
-    collectMarkdownReferences,
+    collectReferences,
     (hash, extension) => `${PRIVATE_FOLDER}/${assetPathForHash(hash, extension)}`,
     "公共",
-    "私人"
+    "私人",
+    resolveShort
   );
 }
