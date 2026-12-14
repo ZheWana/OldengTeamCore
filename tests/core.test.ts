@@ -839,7 +839,7 @@ describe("private-note synchronization", () => {
         active++;
         peak[kind] = Math.max(peak[kind], active);
         try {
-          await new Promise<void>(resolve => setImmediate(resolve));
+          await new Promise<void>(resolve => setTimeout(resolve, 15));
           return await run();
         } finally {
           active--;
