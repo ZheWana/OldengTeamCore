@@ -1,12 +1,11 @@
-const LAST_FOLDERS_KEY = "teamCoreClipperLastFolders";
 const LAST_LINK_TARGET_KEY = "teamCoreClipperLastLinkTarget";
-const CANDIDATE_PORTS = [27124, 27125, 27126, 27127, 27128];
 
 let activePort = null;
 let vaultContext = null;
 let currentScope = "private";
 let currentTab = null;
 let selectedLinkTargetPath = "";
+let bookMeta = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -25,34 +24,13 @@ function setMsg(elId, text, type = "") {
   if (type === "err") el.classList.add("is-err");
 }
 
-async function discoverAndFetchContext() {
-  for (const port of CANDIDATE_PORTS) {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 1200);
-      const res = await fetch(`http://127.0.0.1:${port}/clip/context`, {
-        method: "GET",
-        headers: { "X-Team-Core-Clipper": "1" },
-        signal: controller.signal
-      });
-      clearTimeout(timer);
-      if (res.ok) {
-        const ctx = await res.json();
-        return { port, ctx };
-      }
-    } catch {
-      // Try next candidate port.
-    }
-  }
-  throw new Error("未找到运行中的 Obsidian 本地服务（端口 27124-27128）");
-}
-
 function foldersForScope() {
   if (!vaultContext) return [];
   return currentScope === "private" ? vaultContext.privateFolders : vaultContext.publicFolders;
 }
 
 function renderFolderDropdown(filterText = "") {
+  if (bookMeta) return;
   const listEl = $("folderList");
   const all = foldersForScope();
   const q = filterText.trim().toLowerCase();
@@ -77,25 +55,37 @@ function renderFolderDropdown(filterText = "") {
   listEl.hidden = false;
 }
 
-async function applyScope(scope) {
+function showScope(scope) {
   currentScope = scope;
   for (const btn of document.querySelectorAll("#scopeSwitch .seg-btn")) {
     btn.classList.toggle("is-active", btn.dataset.scope === scope);
+    btn.setAttribute("aria-pressed", String(btn.dataset.scope === scope));
+  }
+}
+
+async function applyScope(scope) {
+  showScope(scope);
+  if (bookMeta) {
+    $("folderInput").value = preferredFolder(scope, vaultContext, null, bookMeta);
+    $("folderList").hidden = true;
+    $("linkNoteList").hidden = true;
+    if (scope === "private" && !selectedLinkTargetPath.startsWith("私人笔记/")) {
+      const target = linkTargets()[0];
+      selectedLinkTargetPath = target?.path || "";
+      $("linkNoteInput").value = target?.label || "";
+      renderLinkSectionSelect(selectedLinkTargetPath);
+    }
+    return;
   }
   const stored = await chrome.storage.local.get(LAST_FOLDERS_KEY);
-  const lastMap = stored[LAST_FOLDERS_KEY] || {};
-  const candidates = foldersForScope();
-  const preferred = lastMap[scope] || (scope === "private" ? vaultContext?.defaultPrivateFolder : candidates[0]) || "";
-  $("folderInput").value = preferred;
+  if (currentScope !== scope || bookMeta) return;
+  $("folderInput").value = preferredFolder(scope, vaultContext, stored[LAST_FOLDERS_KEY], null);
   $("folderList").hidden = true;
 }
 
-async function ensureContentScript(tabId) {
-  try {
-    await chrome.scripting.executeScript({ target: { tabId }, files: ["site-adapters.js", "content.js"] });
-  } catch {
-    // Restricted pages (chrome://, edge://) cannot inject scripts.
-  }
+function linkTargets() {
+  const targets = vaultContext?.linkTargets || [];
+  return bookMeta && currentScope === "private" ? targets.filter(t => t.path.startsWith("私人笔记/")) : targets;
 }
 
 async function loadPageMeta() {
@@ -103,12 +93,16 @@ async function loadPageMeta() {
   currentTab = tab || null;
   if (!tab?.id) return;
   $("titleInput").value = tab.title || "";
-  await ensureContentScript(tab.id);
   try {
-    const reply = await chrome.tabs.sendMessage(tab.id, { type: "TEAM_CORE_GET_META" });
+    await ensureContentScript(tab.id);
+    const reply = await chrome.tabs.sendMessage(tab.id, { type: "TEAM_CORE_GET_META" }, { frameId: 0 });
     if (reply?.ok && reply.meta) {
       if (reply.meta.title) $("titleInput").value = reply.meta.title;
-      if (reply.meta.hasSelection) $("modeSelect").value = "selection";
+      $("modeSelect").value = reply.meta.hasSelection ? "selection" : "article";
+      if (reply.meta.bookMeta) {
+        bookMeta = reply.meta.bookMeta;
+        $("titleInput").value = bookMeta.title;
+      }
     }
   } catch {
     // Keep tab.title fallback.
@@ -118,7 +112,7 @@ async function loadPageMeta() {
 function renderLinkSectionSelect(targetPath, preferredSection = "") {
   const selectEl = $("linkSectionSelect");
   selectEl.innerHTML = "";
-  const targets = vaultContext?.linkTargets || [];
+  const targets = linkTargets();
   const found = targets.find((t) => t.path === targetPath || t.label === targetPath);
   if (found?.isKanban) {
     if (!found.sections.length) {
@@ -152,7 +146,7 @@ function renderLinkSectionSelect(targetPath, preferredSection = "") {
 
 function renderLinkNoteDropdown(filterText = "") {
   const listEl = $("linkNoteList");
-  const all = vaultContext?.linkTargets || [];
+  const all = linkTargets();
   const q = filterText.trim().toLowerCase();
   const matched = q ? all.filter((t) => t.label.toLowerCase().includes(q) || t.path.toLowerCase().includes(q)) : all;
   listEl.innerHTML = "";
@@ -183,7 +177,7 @@ function renderLinkNoteDropdown(filterText = "") {
 }
 
 async function initLinkTargetPicker() {
-  const targets = vaultContext?.linkTargets || [];
+  const targets = linkTargets();
   const stored = (await chrome.storage.local.get(LAST_LINK_TARGET_KEY))[LAST_LINK_TARGET_KEY] || null;
   const fallbackPath = vaultContext?.inboxTargetNotePath || targets[0]?.path || "";
   const initialTarget = targets.find((t) => t.path === stored?.path)
@@ -202,6 +196,8 @@ async function initLinkTargetPicker() {
 }
 
 async function connectAndRender() {
+  bookMeta = null;
+  $("clipBtn").disabled = true;
   setStatusDot("");
   $("offlinePanel").hidden = true;
   $("clipPanel").hidden = false;
@@ -217,9 +213,16 @@ async function connectAndRender() {
     $("vaultBar").textContent = `已直连：${vaultContext.vaultName} · ${userLabel}`;
     $("vaultBar").hidden = false;
 
-    await initLinkTargetPicker();
-    await applyScope("private");
     await loadPageMeta();
+    const prefs = await chrome.storage.local.get(ARTICLE_PREFS_KEY);
+    $("downloadImagesChk").checked = prefs[ARTICLE_PREFS_KEY]?.downloadImages !== false;
+    $("clipPanel").classList.toggle("is-book", Boolean(bookMeta));
+    $("folderInput").readOnly = Boolean(bookMeta);
+    document.querySelector('label[for="titleInput"]').textContent = $("titleInput").placeholder = bookMeta ? "书名" : "文章标题";
+    $("clipBtn").textContent = bookMeta ? "创建书籍卡" : "剪藏到 Obsidian";
+    await applyScope("private");
+    await initLinkTargetPicker();
+    $("clipBtn").disabled = false;
     setMsg("clipMsg", "");
   } catch (error) {
     activePort = null;
@@ -234,6 +237,8 @@ async function connectAndRender() {
 
 async function handleClip() {
   if (!activePort || !currentTab?.id) return;
+  const book = bookMeta;
+  const scope = currentScope;
   const folder = $("folderInput").value.trim();
   if (!folder) {
     setMsg("clipMsg", "请先选择或输入目标目录", "err");
@@ -242,76 +247,61 @@ async function handleClip() {
 
   const clipBtn = $("clipBtn");
   clipBtn.disabled = true;
+  for (const btn of document.querySelectorAll("#scopeSwitch button")) btn.disabled = true;
   setMsg("clipMsg", "正在提取网页正文与图片…");
 
   try {
     await ensureContentScript(currentTab.id);
-    const mode = $("modeSelect").value;
-    const downloadImages = $("downloadImagesChk").checked;
-    const extractReply = await chrome.tabs.sendMessage(currentTab.id, {
-      type: "TEAM_CORE_EXTRACT",
-      mode,
-      downloadImages
-    });
-    if (!extractReply?.ok) {
-      throw new Error(extractReply?.error || "当前页面不支持脚本提取（如浏览器内置页面）");
-    }
-
-    const extracted = extractReply.data;
+    const mode = book ? "article" : $("modeSelect").value;
+    const downloadImages = Boolean(book) || $("downloadImagesChk").checked;
+    const extracted = await extractPage(currentTab.id, 0, mode, book, downloadImages);
     const tags = $("tagsInput").value
       .split(/[\s,，]+/)
       .map((t) => t.trim().replace(/^#/, ""))
       .filter(Boolean);
 
     setMsg("clipMsg", `正在保存到 Obsidian（${extracted.images.length} 张图片）…`);
-    const saveRes = await fetch(`http://127.0.0.1:${activePort}/clip/save`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Team-Core-Clipper": "1"
-      },
-      body: JSON.stringify({
-        title: $("titleInput").value.trim() || extracted.title,
-        url: extracted.url,
-        siteName: extracted.siteName,
-        author: extracted.author,
-        publishedAt: extracted.publishedAt,
-        scope: currentScope,
-        folder,
-        tags,
-        markdown: extracted.markdown,
-        images: extracted.images,
-        addToKanban: $("addToKanbanChk").checked,
-        linkTargetNotePath: $("addToKanbanChk").checked ? (selectedLinkTargetPath || $("linkNoteInput").value.trim()) : "",
-        linkTargetSection: $("addToKanbanChk").checked ? $("linkSectionSelect").value : "",
-        openInObsidian: $("openInObsidianChk").checked
-      })
+    const saved = await saveClip(activePort, extracted, book, {
+      title: $("titleInput").value.trim() || book?.title || extracted.title,
+      scope, folder, tags,
+      addToKanban: $("addToKanbanChk").checked,
+      linkTargetNotePath: $("addToKanbanChk").checked ? (selectedLinkTargetPath || $("linkNoteInput").value.trim()) : "",
+      linkTargetSection: $("addToKanbanChk").checked ? $("linkSectionSelect").value : "",
+      openInObsidian: $("openInObsidianChk").checked
     });
-    const saved = await saveRes.json().catch(() => ({}));
-    if (!saveRes.ok || !saved.ok) {
-      throw new Error(saved.error || `保存失败（HTTP ${saveRes.status}）`);
+    if (book) {
+      await chrome.storage.local.set({ [BOOK_SCOPE_KEY]: scope });
+    } else {
+      const prev = (await chrome.storage.local.get(LAST_FOLDERS_KEY))[LAST_FOLDERS_KEY] || {};
+      prev[scope] = folder;
+      await chrome.storage.local.set({ [LAST_FOLDERS_KEY]: prev, [ARTICLE_PREFS_KEY]: { scope, downloadImages } });
     }
-
-    const prev = (await chrome.storage.local.get(LAST_FOLDERS_KEY))[LAST_FOLDERS_KEY] || {};
-    prev[currentScope] = folder;
-    await chrome.storage.local.set({ [LAST_FOLDERS_KEY]: prev });
     if ($("addToKanbanChk").checked && selectedLinkTargetPath) {
       await chrome.storage.local.set({
         [LAST_LINK_TARGET_KEY]: { path: selectedLinkTargetPath, section: $("linkSectionSelect").value }
       });
     }
 
-    const imgNote = saved.importedImages > 0 ? `，本地化 ${saved.importedImages} 张图` : "";
+    const imgNote = extracted.coverSkipped ? `，${COVER_SKIPPED}` : saved.importedImages > 0 ? `，本地化 ${saved.importedImages} 张图` : "";
     const kanbanNote = saved.addedToKanban ? "，已插入链接" : "";
     setMsg("clipMsg", `✅ 已保存：${saved.path}${imgNote}${kanbanNote}`, "ok");
   } catch (error) {
-    setMsg("clipMsg", `❌ ${error instanceof Error ? error.message : String(error)}`, "err");
+    setMsg("clipMsg", `❌ ${clipErrorMessage(error)}`, "err");
   } finally {
     clipBtn.disabled = false;
+    for (const btn of document.querySelectorAll("#scopeSwitch button")) btn.disabled = false;
   }
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  void chrome.storage.session.get(MENU_STATUS_KEY).then(async stored => {
+    const status = stored[MENU_STATUS_KEY];
+    if (!status) return;
+    setMsg("menuError", status.saved ? `上次右键剪藏已保存，${status.message}` : `上次右键剪藏失败：${clipErrorMessage(status.message)}`, status.saved ? "ok" : "err");
+    $("menuError").hidden = false;
+    await chrome.storage.session.remove(MENU_STATUS_KEY);
+    if (!status.saved) await chrome.action.setBadgeText({ tabId: status.tabId, text: "" }).catch(() => {});
+  });
   $("retryBtn").addEventListener("click", () => void connectAndRender());
   $("reconnectBtn").addEventListener("click", () => void connectAndRender());
 
@@ -336,7 +326,7 @@ document.addEventListener("DOMContentLoaded", () => {
   linkNoteInput.addEventListener("focus", () => renderLinkNoteDropdown(linkNoteInput.value));
   linkNoteInput.addEventListener("input", () => {
     const val = linkNoteInput.value.trim();
-    const exact = (vaultContext?.linkTargets || []).find((t) => t.label === val || t.path === val);
+    const exact = linkTargets().find((t) => t.label === val || t.path === val);
     selectedLinkTargetPath = exact ? exact.path : val;
     renderLinkNoteDropdown(val);
     if (exact) renderLinkSectionSelect(exact.path);

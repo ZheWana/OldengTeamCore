@@ -151,9 +151,25 @@ export class S3Transport {
     await this.ensureObjectUploadedFromChunks(key, hash, size, mime, source);
   }
 
+  private async probeMultipartTarget(key: string): Promise<S3Response> {
+    try {
+      return await this.request("HEAD", key);
+    } catch (error) {
+      // Android requestUrl can throw on a bodyless HEAD 404. A transport
+      // error alone never proves absence: require an explicit S3 response.
+      if (!/\bIOException:? Stream closed\b/i.test(String(error))) throw error;
+      const probe = await this.request("GET", key, undefined, undefined, {}, { range: "bytes=0-0" }, ["range"]);
+      if (probe.status === 404) return probe;
+      if (probe.status < 200 || probe.status >= 300) throw await this.httpError("GET", key, probe);
+      const match = /^bytes 0-0\/([1-9]\d*)$/.exec(probe.headers["content-range"] ?? "");
+      if (probe.status !== 206 || !match || probe.arrayBuffer.byteLength !== 1) throw error;
+      return { ...probe, headers: { ...probe.headers, "content-length": match[1] } };
+    }
+  }
+
   private async ensureObjectUploadedFromChunks(key: string, expectedHash: string, size: number, mime: string, source: ChunkUploadSource): Promise<void> {
     if (!Number.isSafeInteger(size) || size < 0 || !/^[0-9a-f]{64}$/i.test(expectedHash)) throw new S3PermanentError(`Invalid multipart upload metadata for ${key}`);
-    const existing = await this.request("HEAD", key);
+    const existing = await this.probeMultipartTarget(key);
     if (existing.status >= 200 && existing.status < 300) {
       const existingSize = Number(existing.headers["content-length"] ?? 0);
       if (existingSize !== size) throw new S3PermanentError(`S3 object size mismatch for ${key}`);

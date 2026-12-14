@@ -201,18 +201,62 @@ function manifestData(entries: Record<string, PrivateSyncEntry>): ArrayBuffer {
   return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
 }
 
+const PRIVATE_FILE_CONCURRENCY = 4;
+
+// Stop claiming work on the first failure, but never leave a worker writing
+// to staging or the remote after this synchronization attempt returns.
+async function runPool<T>(items: readonly T[], work: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  let failure: { error: unknown } | undefined;
+  const worker = async (): Promise<void> => {
+    while (!failure && next < items.length) {
+      try {
+        await work(items[next++]);
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(items.length, PRIVATE_FILE_CONCURRENCY) }, worker));
+  if (failure) throw failure.error;
+}
+
+// Large files have exclusive use of the transfer buffers, even on desktop.
+async function transferFiles<T extends { entry: PrivateSyncEntry }>(items: readonly T[], work: (item: T) => Promise<void>): Promise<void> {
+  const small: T[] = [], large: T[] = [];
+  for (const item of items) {
+    if ((item.entry.size ?? 0) > VAULT_TRANSFER_CHUNK_SIZE) large.push(item);
+    else small.push(item);
+  }
+  await runPool(small, work);
+  for (const item of large) await work(item);
+}
+
+async function scanPaths(vault: BinaryVault, paths: readonly string[]): Promise<Map<string, LocalSnapshot | undefined>> {
+  // Missing pending paths must remain explicit so reconciliation sees deletions.
+  const files = new Map<string, LocalSnapshot | undefined>();
+  const large: string[] = [];
+  await runPool(paths, async path => {
+    const fullPath = `${PRIVATE_FOLDER}/${privateRelativePath(path)}`;
+    const stat = await vault.stat(fullPath);
+    if (!stat || stat.type !== "file") files.set(path, undefined);
+    else if (stat.size > VAULT_TRANSFER_CHUNK_SIZE) large.push(path);
+    else files.set(path, { path, sha256: await hashPrivateFile(vault, fullPath, stat.size), size: stat.size, updatedAt: stat.mtime });
+  });
+  for (const path of large) files.set(path, await readPrivateFile(vault, path));
+  return files;
+}
+
 async function scanPrivateFiles(vault: BinaryVault): Promise<Map<string, LocalSnapshot>> {
   const files = new Map<string, LocalSnapshot>();
   const visit = async (folder: string): Promise<void> => {
     const listed = await vault.list(folder).catch(() => undefined);
     if (!listed) return;
-    for (const path of (listed.files ?? []).map(normalizeVaultPath)) {
-      const relative = privateRelativePath(path.slice(`${PRIVATE_FOLDER}/`.length));
-      const stat = await vault.stat(path);
-      if (!stat || stat.type !== "file") continue;
-      // A baseline is allowed to inspect every file, but it must never retain
-      // every file body in the JavaScript heap at the same time.
-      files.set(relative, { path: relative, sha256: await hashPrivateFile(vault, path, stat.size), size: stat.size, updatedAt: stat.mtime });
+    const paths = (listed.files ?? []).map(path => privateRelativePath(normalizeVaultPath(path).slice(PRIVATE_FOLDER.length + 1)));
+    const snapshots = await scanPaths(vault, paths);
+    for (const path of paths) {
+      const snapshot = snapshots.get(path);
+      if (snapshot) files.set(path, snapshot);
     }
     for (const path of (listed.folders ?? []).map(normalizeVaultPath)) await visit(path);
   };
@@ -368,10 +412,7 @@ export class PrivateNotesSynchronizer {
     const useFullScan = fullScan || state.baselineEstablished !== true;
     const [remoteIndex, local] = await Promise.all([
       this.remote.readIndex(),
-      useFullScan
-        ? scanPrivateFiles(vault)
-        : Promise.all(pendingPaths.map(async (path) => [path, await readPrivateFile(vault, path)] as const))
-          .then((entries) => new Map<string, LocalSnapshot | undefined>(entries))
+      useFullScan ? scanPrivateFiles(vault) : scanPaths(vault, pendingPaths)
     ]);
     const parsedManifest = parseManifest(remoteIndex.data);
     const remoteEntries = { ...(parsedManifest?.entries ?? {}) };
@@ -379,35 +420,40 @@ export class PrivateNotesSynchronizer {
     ensureRemoteContinuity(remoteEntries, previous);
     const plan = planPrivateSync(remoteEntries, local, previous, this.logger, useFullScan);
     let current = 0;
-    const total = Math.max(plan.remoteUploads.length + plan.localApplications.length + 1, 1);
+    const publish = !sameManifestEntries(plan.nextEntries, remoteEntries);
+    const downloads = plan.localApplications.filter(op => op.kind === "download").length;
+    const total = Math.max(plan.remoteUploads.length + plan.localApplications.length + downloads + Number(publish), 1);
     const advance = (path: string): void => { current += 1; onProgress?.(current, total, path); };
     let uploaded = 0;
     // Validate all required remote bytes before publishing the index or
     // changing local files. This makes a corrupt object fail as a no-op.
-    await this.downloadAndStage(vault, plan.localApplications);
+    await this.downloadAndStage(vault, plan.localApplications, advance);
     // Phase 1: immutable object writes. These are harmless if a subsequent
     // index CAS loses a race and can be re-used by any future manifest.
-    for (const upload of plan.remoteUploads) {
-      const current = await readPrivateFile(vault, upload.path);
-      if (!current || !sameLocalSnapshot(current, upload.entry)) {
+    await transferFiles(plan.remoteUploads, async upload => {
+      const fullPath = `${PRIVATE_FOLDER}/${upload.path}`;
+      const stat = await vault.stat(fullPath);
+      const current = upload.entry;
+      if (!stat || stat.type !== "file" || stat.size !== current.size) {
         throw new Error(`私人笔记在上传期间已被修改：${upload.path}；已停止同步以保护本地内容，请重新同步`);
       }
       if (current.size > VAULT_TRANSFER_CHUNK_SIZE) {
         if (!this.remote.writeFromChunks) throw new Error(`当前私人同步服务不支持大文件上传：${upload.path}`);
+        if (await hashPrivateFile(vault, fullPath, stat.size) !== current.sha256) throw new Error(`私人笔记在上传期间已被修改：${upload.path}`);
         await this.remote.writeFromChunks(upload.objectKey, current.sha256, current.size, mimeFromPath(upload.path), (onChunk) =>
-          readVaultInChunks(vault, `${PRIVATE_FOLDER}/${upload.path}`, current.size, onChunk)
+          readVaultInChunks(vault, fullPath, current.size, onChunk)
         );
       } else {
-        const data = await vault.read(`${PRIVATE_FOLDER}/${upload.path}`);
+        const data = await vault.read(fullPath);
         if (data.byteLength !== current.size || await sha256Hex(data) !== current.sha256) throw new Error(`私人笔记在上传期间已被修改：${upload.path}`);
         await this.remote.write(upload.objectKey, data, mimeFromPath(upload.path));
       }
       uploaded += 1;
       advance(upload.path);
-    }
+    });
     // Phase 2: publish the complete index atomically. No local file has been
     // changed yet, so a conflict retry always sees the user's original state.
-    if (!sameManifestEntries(plan.nextEntries, remoteEntries)) {
+    if (publish) {
       const indexWrite = await this.remote.writeIndex(manifestData(plan.nextEntries), remoteIndex.version);
       if (indexWrite === "conflict") return undefined;
       advance("私人笔记同步清单");
@@ -458,10 +504,12 @@ export class PrivateNotesSynchronizer {
     return staged;
   }
 
-  private async downloadAndStage(vault: BinaryVault, operations: readonly PrivateLocalApplication[]): Promise<void> {
+  private async downloadAndStage(vault: BinaryVault, operations: readonly PrivateLocalApplication[], advance?: (path: string) => void): Promise<void> {
     await vault.rmdir(this.transactionStageRoot(), true).catch(() => undefined);
-    for (const operation of operations) {
-      if (operation.kind !== "download") continue;
+    const downloads = operations.filter(operation => operation.kind === "download");
+    if (!downloads.length) return;
+    await vault.mkdir(`${this.transactionStageRoot()}/target`);
+    await transferFiles(downloads, async operation => {
       const targetPath = this.stagedPath("target", operation.path);
       const expectedSize = operation.entry.size;
       const expectedHash = operation.entry.sha256;
@@ -479,15 +527,15 @@ export class PrivateNotesSynchronizer {
           nextOffset += chunk.byteLength;
         });
         if (nextOffset !== expectedSize || hasher.digest() !== expectedHash) throw new Error(`私人笔记远端文件校验失败：${operation.path}`);
-        continue;
-      }
-      if (expectedSize > VAULT_TRANSFER_CHUNK_SIZE) {
+      } else if (expectedSize > VAULT_TRANSFER_CHUNK_SIZE) {
         throw new Error(`当前私人同步服务不支持安全分片下载：${operation.path}；请改用支持 Range 的 WebDAV/S3 服务`);
+      } else {
+        const data = await this.remote.read(entryRemoteFilePath(operation.path, operation.entry));
+        if (!data || data.byteLength !== expectedSize || await sha256Hex(data) !== expectedHash) throw new Error(`私人笔记远端文件校验失败：${operation.path}`);
+        await vault.write(targetPath, data);
       }
-      const data = await this.remote.read(entryRemoteFilePath(operation.path, operation.entry));
-      if (!data || await sha256Hex(data) !== expectedHash || data.byteLength !== expectedSize) throw new Error(`私人笔记远端文件校验失败：${operation.path}`);
-      await vault.write(targetPath, data);
-    }
+      advance?.(`下载暂存：${operation.path}`);
+    });
   }
 
   private async stagedTarget(vault: BinaryVault, path: string, entry: PrivateSyncEntry): Promise<PrivateStagedFile> {
@@ -693,12 +741,12 @@ export class PrivateNotesSynchronizer {
     }
 
     let current = 0;
-    const total = Math.max(operations.length, 1);
+    const total = Math.max(operations.length + operations.filter(op => op.kind === "download").length, 1);
     const advance = (path: string): void => { current += 1; onProgress?.(current, total, path); };
     // Fetch and validate every remote byte before applying any destructive
     // local change. A reset must not empty the Vault merely because one later
     // remote object is unavailable or corrupt.
-    await this.downloadAndStage(vault, operations);
+    await this.downloadAndStage(vault, operations, advance);
     const applied = await this.applyLocalTransaction(vault, operations, advance, "导入");
     if (!operations.length) onProgress?.(1, 1, "私人笔记已是最新");
     return {

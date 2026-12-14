@@ -16,6 +16,7 @@
     </header>
 
     <div class="vault-bar" id="vaultBar" hidden></div>
+    <div class="msg is-err" id="menuError" role="status" hidden></div>
 
     <!-- Offline View -->
     <section class="panel" id="offlinePanel" hidden>
@@ -31,13 +32,13 @@
       <div class="field">
         <label>保存区域</label>
         <div class="segmented" id="scopeSwitch">
-          <button type="button" class="seg-btn is-active" data-scope="private">私人草稿（推荐）</button>
-          <button type="button" class="seg-btn" data-scope="public">公共专题</button>
+          <button type="button" class="seg-btn is-active" data-scope="private">私人（推荐）</button>
+          <button type="button" class="seg-btn" data-scope="public">公共</button>
         </div>
       </div>
 
       <div class="field">
-        <label for="folderInput">目标目录（实时同步知识库目录树）</label>
+        <label for="folderInput">目标目录</label>
         <div class="folder-wrap">
           <input id="folderInput" type="text" autocomplete="off" placeholder="输入关键词筛选或直接输入目录路径…" />
           <div class="folder-list" id="folderList" hidden></div>
@@ -89,6 +90,7 @@
       <div class="msg" id="clipMsg"></div>
     </section>
   </div>
+  <script src="clip-client.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

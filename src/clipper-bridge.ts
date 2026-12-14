@@ -18,6 +18,16 @@ export interface ClipperImageInput {
 }
 
 export interface ClipperSavePayload {
+  bookMeta?: {
+    title: string;
+    authors?: string[];
+    categories?: string[];
+    coverUrl?: string;
+    publisher?: string;
+    isbn?: string;
+    rating?: number;
+    sourceUrl: string;
+  };
   title?: string;
   url?: string;
   siteName?: string;
@@ -264,7 +274,20 @@ export async function handleClipperSave(
 ): Promise<ClipperSaveResponse> {
   const settings = deps.getSettings();
   const scope: "private" | "public" = payload.scope === "public" ? "public" : "private";
-  const rawFolder = normalizeVaultPath(payload.folder ?? "");
+  const book = payload.bookMeta;
+  if (book && (typeof book.title !== "string" || !book.title.trim() ||
+    typeof book.sourceUrl !== "string" || !/^https?:\/\/book\.douban\.com\/subject\/\d+\/?(?:[?#].*)?$/i.test(book.sourceUrl))) {
+    throw new Error("请在豆瓣图书详情页确认书名");
+  }
+  const requestedLinkTarget = normalizeVaultPath(payload.linkTargetNotePath ?? "");
+  const targetNotePath = requestedLinkTarget
+    ? (requestedLinkTarget.toLowerCase().endsWith(".md") ? requestedLinkTarget : `${requestedLinkTarget}.md`)
+    : resolveInboxTargetPath(settings.inboxTargetNotePath);
+  const addLink = payload.addToKanban || requestedLinkTarget;
+  if (book && scope === "private" && addLink && (!isPrivatePath(targetNotePath) || targetNotePath.split("/").includes(".."))) {
+    throw new Error("私人书籍卡只能关联私人看板或笔记，请更换关联目标");
+  }
+  const rawFolder = book ? "书库" : normalizeVaultPath(payload.folder ?? "");
   let targetFolder: string;
   if (scope === "private") {
     if (!rawFolder) targetFolder = `${PRIVATE_FOLDER}/剪藏`;
@@ -276,13 +299,14 @@ export async function handleClipperSave(
     targetFolder = rawFolder;
   }
 
-  const rawTitle = (payload.title ?? "").trim();
-  const baseName = sanitizeClipFilename(rawTitle);
+  const rawTitle = book ? book.title.trim().replace(/^《(.+)》$/, "$1").trim() : (payload.title ?? "").trim();
+  const baseName = book ? `《${sanitizeClipFilename(rawTitle.replace(/[#^[\]]/g, " "))}》` : sanitizeClipFilename(rawTitle);
   await ensureFolderExists(deps.app, targetFolder);
 
   let notePath = `${targetFolder}/${baseName}.md`;
   let suffix = 2;
   while (deps.app.vault.getAbstractFileByPath(notePath) || await deps.app.vault.adapter.exists(notePath)) {
+    if (book) throw new Error(`同名书籍卡已存在：${notePath}，未覆盖原书卡及电子书绑定`);
     notePath = `${targetFolder}/${baseName}-${suffix}.md`;
     suffix += 1;
   }
@@ -291,11 +315,13 @@ export async function handleClipperSave(
   const assetDir = scope === "private" ? `${PRIVATE_FOLDER}/assets` : "assets";
   let importedImages = 0;
   let failedImages = 0;
+  let cover: string | undefined;
 
   if (Array.isArray(payload.images) && payload.images.length > 0) {
     await ensureFolderExists(deps.app, assetDir);
     for (const img of payload.images) {
       if (!img?.placeholder || !img?.base64) continue;
+      if (book && (img.placeholder !== "book-cover" || cover)) continue;
       try {
         const bytes = decodeBase64ToBytes(img.base64);
         if (!bytes.byteLength || bytes.byteLength > MAX_CLIPPER_IMAGE_BYTES) {
@@ -311,6 +337,11 @@ export async function handleClipperSave(
         }
         if (scope === "public") {
           deps.onPublicAssetImported?.(assetPath);
+        }
+        if (book) {
+          cover = `[[${assetPath}]]`;
+          importedImages += 1;
+          continue;
         }
         const escapedPlaceholder = img.placeholder.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         body = body.replace(new RegExp(`!\\[\\[${escapedPlaceholder}\\]\\]`, "g"), `![[${assetPath}]]`);
@@ -329,11 +360,24 @@ export async function handleClipperSave(
   if (!cleanTags.includes("剪藏")) cleanTags.push("剪藏");
 
   const fmLines = ["---"];
-  if (payload.url?.trim()) fmLines.push(`source: ${escapeYamlString(payload.url.trim())}`);
-  if (payload.siteName?.trim()) fmLines.push(`site: ${escapeYamlString(payload.siteName.trim())}`);
-  if (payload.author?.trim()) fmLines.push(`clip_author: ${escapeYamlString(payload.author.trim())}`);
-  if (payload.publishedAt?.trim()) fmLines.push(`published_at: ${escapeYamlString(payload.publishedAt.trim())}`);
-  fmLines.push(`clipped_at: ${escapeYamlString(formatLocalIsoTimestamp())}`);
+  if (book) {
+    if ((book.coverUrl || failedImages) && !cover) throw new Error("封面本地化失败，未创建书籍卡，请重试");
+    const list = (values?: string[]) => [...new Set((Array.isArray(values) ? values : [])
+      .filter((s): s is string => typeof s === "string").map(s => s.trim()).filter(Boolean))];
+    fmLines.push("type: book", `title: ${escapeYamlString(rawTitle)}`, `author: ${JSON.stringify(list(book.authors))}`,
+      `category: ${JSON.stringify(list(book.categories))}`, 'status: "想读"', `source_url: ${escapeYamlString(book.sourceUrl)}`,
+      `recommended_by: ${escapeYamlString(settings.gitUsername.trim())}`);
+    if (cover) fmLines.push(`cover: ${escapeYamlString(cover)}`);
+    if (typeof book.isbn === "string" && book.isbn.trim()) fmLines.push(`isbn: ${escapeYamlString(book.isbn.trim())}`);
+    if (typeof book.rating === "number" && book.rating > 0 && book.rating <= 10) fmLines.push(`rating: ${book.rating}`);
+    if (typeof book.publisher === "string" && book.publisher.trim()) fmLines.push(`publisher: ${escapeYamlString(book.publisher.trim())}`);
+  } else {
+    if (payload.url?.trim()) fmLines.push(`source: ${escapeYamlString(payload.url.trim())}`);
+    if (payload.siteName?.trim()) fmLines.push(`site: ${escapeYamlString(payload.siteName.trim())}`);
+    if (payload.author?.trim()) fmLines.push(`clip_author: ${escapeYamlString(payload.author.trim())}`);
+    if (payload.publishedAt?.trim()) fmLines.push(`published_at: ${escapeYamlString(payload.publishedAt.trim())}`);
+    fmLines.push(`clipped_at: ${escapeYamlString(formatLocalIsoTimestamp())}`);
+  }
   fmLines.push("tags:");
   for (const tag of cleanTags) fmLines.push(`  - ${escapeYamlString(tag)}`);
   fmLines.push("---", "");
@@ -344,18 +388,14 @@ export async function handleClipperSave(
     const m = /^#\s+(.+)$/.exec(line.trim());
     return Boolean(m && m[1].trim().toLowerCase() === headingTitle.trim().toLowerCase());
   });
-  const fullMarkdown = hasMatchingH1
+  const fullMarkdown = book || hasMatchingH1
     ? `${fmLines.join("\n")}${body}\n`
     : `${fmLines.join("\n")}# ${headingTitle}\n\n${body}\n`;
 
   const createdFile = await deps.app.vault.create(notePath, fullMarkdown);
 
   let addedToKanban = false;
-  const requestedLinkTarget = normalizeVaultPath(payload.linkTargetNotePath ?? "");
-  if (payload.addToKanban || requestedLinkTarget) {
-    const targetNotePath = requestedLinkTarget
-      ? (requestedLinkTarget.toLowerCase().endsWith(".md") ? requestedLinkTarget : `${requestedLinkTarget}.md`)
-      : resolveInboxTargetPath(settings.inboxTargetNotePath);
+  if (addLink) {
     const targetSection = payload.linkTargetSection !== undefined
       ? payload.linkTargetSection.trim()
       : (settings.inboxTargetSection ?? "").trim();

@@ -1,9 +1,12 @@
 import { FuzzySuggestModal, MarkdownRenderer, Menu, Modal, Notice, Scope, TFile, TextFileView, WorkspaceLeaf, setIcon, setTooltip, type App, type FuzzyMatch } from "obsidian";
 import { PRIVATE_FOLDER } from "../constants";
+import { linkedBookProgress, parseBookCard } from "../book-index";
+import type { ReadingState } from "../reading-state";
 import { isNativeSuggestOpen, mountNativeMarkdownEditor, type MountedNativeEditor } from "./native-editor";
 import {
   archiveCompletedCards,
   createKanbanCard,
+  deleteKanbanLane,
   moveKanbanCard,
   moveKanbanLane,
   parseKanbanMarkdown,
@@ -30,6 +33,7 @@ const LANE_ACCENTS = [
 ] as const;
 
 export interface KanbanViewCallbacks {
+  reading: ReadingState;
   onOpenAsMarkdown: (leaf: WorkspaceLeaf) => Promise<void>;
   onPullInbox: () => Promise<void>;
 }
@@ -318,6 +322,7 @@ export class TeamCoreKanbanView extends TextFileView {
   private searchQuery = "";
   private activeTag = "";
   private dragSource: { laneIdx: number; cardIdx: number } | null = null;
+  private cancelCardSort?: () => void;
 
   private bodyEl: HTMLElement | null = null;
   private tagBarEl: HTMLElement | null = null;
@@ -383,6 +388,9 @@ export class TeamCoreKanbanView extends TextFileView {
       this.openCreateCardModal(0);
     }, true);
     this.buildShell();
+    this.register(this.callbacks.reading.subscribe(() => this.refreshBookProgress()));
+    this.registerEvent(this.app.metadataCache.on("changed", file => this.refreshBookProgress(file.path)));
+    this.register(() => this.cancelCardSort?.());
   }
 
   private activeCardModals = 0;
@@ -406,6 +414,7 @@ export class TeamCoreKanbanView extends TextFileView {
   }
 
   clear(): void {
+    this.cancelCardSort?.();
     this.board = parseKanbanMarkdown("");
   }
 
@@ -511,7 +520,9 @@ export class TeamCoreKanbanView extends TextFileView {
   }
 
   private renderBoard(): void {
+    this.cancelCardSort?.();
     if (!this.bodyEl) return;
+    this.dragSource = null;
     this.renderTagFilterBar();
     this.bodyEl.empty();
     this.bodyEl.removeClass("mode-board", "mode-list", "mode-table");
@@ -537,8 +548,9 @@ export class TeamCoreKanbanView extends TextFileView {
 
   private renderLanesMode(container: HTMLElement): void {
     const track = container.createDiv({ cls: "team-core-kanban-lanes" });
+    const isBoard = this.board.viewMode === "board";
     this.board.lanes.forEach((lane, laneIdx) => {
-      const accent = LANE_ACCENTS[laneIdx % LANE_ACCENTS.length];
+      const accent = lane.color ?? LANE_ACCENTS[laneIdx % LANE_ACCENTS.length];
       const laneEl = track.createDiv({ cls: `team-core-kanban-lane${lane.collapsed ? " is-collapsed" : ""}${lane.width && !lane.collapsed ? " has-custom-width" : ""}` });
       laneEl.style.setProperty("--lane-accent", accent);
       if (lane.width && !lane.collapsed && this.board.viewMode === "board") {
@@ -554,7 +566,8 @@ export class TeamCoreKanbanView extends TextFileView {
         lane.collapsed = !lane.collapsed;
         this.commitBoardChange();
       });
-      titleGroup.createSpan({ cls: "team-core-kanban-lane-dot" });
+      if (isBoard) this.addLaneColorPicker(titleGroup, laneEl, lane, accent);
+      else titleGroup.createSpan({ cls: "team-core-kanban-lane-dot" });
       titleGroup.createSpan({ cls: "team-core-kanban-lane-title", text: lane.title });
       const visibleCards = lane.cards
         .map((card, cardIdx) => ({ card, cardIdx }))
@@ -580,6 +593,7 @@ export class TeamCoreKanbanView extends TextFileView {
       if (lane.collapsed) return;
 
       const cardsWrap = laneEl.createDiv({ cls: "team-core-kanban-cards" });
+      cardsWrap.dataset.laneIdx = String(laneIdx);
       this.bindLaneDropZone(cardsWrap, laneIdx, lane.cards.length);
 
       for (const { card, cardIdx } of visibleCards) {
@@ -600,6 +614,204 @@ export class TeamCoreKanbanView extends TextFileView {
         setTooltip(resizer, "拖动调整列宽（双击恢复自适应）", { placement: "top" });
         this.bindLaneResizer(resizer, laneEl, lane);
       }
+    });
+    if (isBoard && this.board.lanes.length > 1) this.bindLaneSorting(track);
+  }
+
+  private bindLaneSorting(track: HTMLElement): void {
+    const laneEls = Array.from(track.children).filter((el): el is HTMLElement =>
+      el.classList.contains("team-core-kanban-lane")
+    );
+    const scroller = track.parentElement ?? track;
+
+    laneEls.forEach((laneEl, fromIdx) => {
+      const header = laneEl.querySelector<HTMLElement>(".team-core-kanban-lane-header");
+      if (!header) return;
+      header.addClass("is-lane-sortable");
+
+      header.addEventListener("pointerdown", (startEvent: PointerEvent) => {
+        if (startEvent.button !== 0) return;
+        if ((startEvent.target as HTMLElement | null)?.closest("button, input, a, .team-core-kanban-lane-resizer")) {
+          return;
+        }
+
+        const win = laneEl.ownerDocument.defaultView ?? window;
+        const startX = startEvent.clientX;
+        const startY = startEvent.clientY;
+        let dragging = false;
+        let currentIdx = fromIdx;
+        let startRect: DOMRect | null = null;
+        let placeholder: HTMLElement | null = null;
+        const siblings = laneEls.filter((el) => el !== laneEl);
+
+        const movePlaceholderWithFlip = (targetIdx: number): void => {
+          if (!placeholder || targetIdx === currentIdx) return;
+          const before = new Map<HTMLElement, number>();
+          for (const sib of siblings) {
+            before.set(sib, sib.getBoundingClientRect().left);
+          }
+
+          const refNode = siblings[targetIdx] ?? null;
+          if (refNode) track.insertBefore(placeholder, refNode);
+          else track.appendChild(placeholder);
+          currentIdx = targetIdx;
+
+          for (const sib of siblings) {
+            const oldLeft = before.get(sib);
+            if (oldLeft === undefined) continue;
+            const deltaX = oldLeft - sib.getBoundingClientRect().left;
+            if (Math.abs(deltaX) < 1) continue;
+            sib.removeClass("is-lane-flip-animating");
+            sib.setCssProps({ transform: `translate3d(${deltaX}px, 0, 0)` });
+          }
+          void track.offsetWidth;
+          for (const sib of siblings) {
+            if (!sib.style.transform) continue;
+            sib.addClass("is-lane-flip-animating");
+            sib.setCssProps({ transform: "" });
+          }
+        };
+
+        const cleanup = (commit: boolean): void => {
+          win.removeEventListener("pointermove", onPointerMove);
+          win.removeEventListener("pointerup", onPointerUp);
+          win.removeEventListener("pointercancel", onPointerCancel);
+          win.removeEventListener("keydown", onKeyDown);
+          if (!dragging) return;
+
+          laneEl.removeClass("is-lane-floating");
+          laneEl.setCssProps({ left: "", top: "", width: "", height: "", transform: "" });
+          for (const sib of siblings) {
+            sib.removeClass("is-lane-flip-animating");
+            sib.setCssProps({ transform: "" });
+          }
+          if (placeholder) {
+            if (placeholder.parentElement === track) {
+              track.insertBefore(laneEl, placeholder);
+            }
+            placeholder.remove();
+            placeholder = null;
+          }
+          track.removeClass("is-lane-sorting");
+
+          if (commit && currentIdx !== fromIdx && moveKanbanLane(this.board, fromIdx, currentIdx)) {
+            this.commitBoardChange();
+          }
+        };
+
+        const onPointerMove = (moveEvent: PointerEvent): void => {
+          const dx = moveEvent.clientX - startX;
+          const dy = moveEvent.clientY - startY;
+          if (!dragging) {
+            if (Math.hypot(dx, dy) < 6) return;
+            dragging = true;
+            startRect = laneEl.getBoundingClientRect();
+            placeholder = createDiv({ cls: "team-core-kanban-lane-placeholder" });
+            placeholder.setCssProps({
+              "--ph-width": `${startRect.width}px`,
+              "--ph-height": `${startRect.height}px`
+            });
+            track.insertBefore(placeholder, laneEl);
+            track.addClass("is-lane-sorting");
+
+            laneEl.addClass("is-lane-floating");
+            // Mount onto body during drag so ancestor transform/contain rules in Obsidian
+            // never shift `position: fixed` away from viewport coordinates.
+            laneEl.ownerDocument.body.appendChild(laneEl);
+            laneEl.setCssProps({
+              left: `${startRect.left}px`,
+              top: `${startRect.top}px`,
+              width: `${startRect.width}px`,
+              height: `${startRect.height}px`
+            });
+          }
+
+          moveEvent.preventDefault();
+          if (!startRect) return;
+          laneEl.setCssProps({ transform: `translate3d(${dx}px, ${dy * 0.25}px, 0) rotate(1deg)` });
+
+          // Gentle edge auto-scroll when dragging near left/right edges.
+          const scrollerRect = scroller.getBoundingClientRect();
+          if (moveEvent.clientX < scrollerRect.left + 48) {
+            scroller.scrollLeft -= 14;
+          } else if (moveEvent.clientX > scrollerRect.right - 48) {
+            scroller.scrollLeft += 14;
+          }
+
+          const centerX = startRect.left + dx + startRect.width / 2;
+          let targetIdx = siblings.length;
+          for (let i = 0; i < siblings.length; i += 1) {
+            const rect = siblings[i].getBoundingClientRect();
+            if (centerX < rect.left + rect.width / 2) {
+              targetIdx = i;
+              break;
+            }
+          }
+          movePlaceholderWithFlip(targetIdx);
+        };
+
+        const onPointerUp = () => cleanup(true);
+        const onPointerCancel = () => cleanup(false);
+        const onKeyDown = (keyEvent: KeyboardEvent) => {
+          if (keyEvent.key === "Escape") cleanup(false);
+        };
+
+        win.addEventListener("pointermove", onPointerMove);
+        win.addEventListener("pointerup", onPointerUp);
+        win.addEventListener("pointercancel", onPointerCancel);
+        win.addEventListener("keydown", onKeyDown);
+      });
+    });
+  }
+
+  private addLaneColorPicker(group: HTMLElement, laneEl: HTMLElement, lane: KanbanLane, accent: string): void {
+    const button = group.createEl("button", {
+      cls: "clickable-icon team-core-kanban-color-button",
+      attr: { type: "button", "aria-label": `设置列颜色：${lane.title}` }
+    });
+    button.createSpan({ cls: "team-core-kanban-lane-dot" });
+    setTooltip(button, "设置列颜色");
+    // Native popovers escape lane overflow and handle outside clicks and Escape.
+    const picker = laneEl.createDiv({
+      cls: "team-core-kanban-color-picker",
+      attr: { popover: "auto", role: "group", "aria-label": "列颜色" }
+    });
+    button.popoverTargetElement = picker;
+    const stripe = laneEl.createEl("button", { cls: "team-core-kanban-color-stripe", attr: { type: "button", "aria-label": `调整色带：${lane.title}` } });
+    stripe.popoverTargetElement = picker;
+    setTooltip(stripe, "设置列颜色");
+    const selectColor = (color?: string) => {
+      picker.hidePopover();
+      if (lane.color === color) return;
+      lane.color = color;
+      this.commitBoardChange();
+    };
+    const swatches = picker.createDiv({ cls: "team-core-kanban-swatches" });
+    for (const color of LANE_ACCENTS) {
+      const swatch = swatches.createEl("button", {
+        cls: "team-core-kanban-swatch",
+        attr: { type: "button", "aria-label": color, "aria-pressed": String(color === accent.toLowerCase()) }
+      });
+      swatch.style.setProperty("--swatch-color", color);
+      swatch.addEventListener("click", () => selectColor(color));
+    }
+    const actions = picker.createDiv({ cls: "team-core-kanban-color-actions" });
+    const label = actions.createEl("label", { text: "自定义" });
+    const input = label.createEl("input", { type: "color" });
+    input.value = accent;
+    input.addEventListener("input", () => laneEl.style.setProperty("--lane-accent", input.value));
+    input.addEventListener("change", () => selectColor(input.value));
+    const reset = actions.createEl("button", { text: "恢复默认", attr: { type: "button" } });
+    reset.addEventListener("click", () => selectColor());
+    picker.addEventListener("beforetoggle", (event) => {
+      if (event.newState === "closed") {
+        input.value = accent;
+        laneEl.style.setProperty("--lane-accent", accent);
+        return;
+      }
+      const rect = button.getBoundingClientRect();
+      picker.style.setProperty("--picker-x", `${rect.left}px`);
+      picker.style.setProperty("--picker-y", `${rect.bottom + 6}px`);
     });
   }
 
@@ -729,10 +941,142 @@ export class TeamCoreKanbanView extends TextFileView {
     }).open();
   }
 
+  private startCardSort(start: PointerEvent, card: HTMLElement, fromLane: number, fromCard: number): void {
+    if (start.button !== 0 || !start.isPrimary || this.cancelCardSort ||
+      (start.target as Element).closest("a, button, input, .team-core-kanban-note-tracker, .team-core-kanban-tag")) return;
+    const doc = card.ownerDocument;
+    const win = doc.defaultView ?? window;
+    const track = card.closest<HTMLElement>(".team-core-kanban-lanes");
+    const scroller = track?.parentElement;
+    const source = card.parentElement;
+    if (!track || !scroller || !source || track.hasClass("is-lane-sorting")) return;
+
+    const next = card.nextElementSibling;
+    const lists = Array.from(track.querySelectorAll<HTMLElement>(".team-core-kanban-cards"));
+    const controller = new AbortController();
+    const options = { signal: controller.signal, capture: true };
+    const animations = new Map<HTMLElement, Animation>();
+    const slot = createDiv({ cls: "team-core-kanban-card-placeholder" });
+    let frame = 0;
+    let x = start.clientX;
+    let y = start.clientY;
+
+    const place = (list: HTMLElement): void => {
+      // Measure layout positions, not the in-flight FLIP transforms.
+      const localY = y - list.getBoundingClientRect().top + list.scrollTop;
+      const cards = (parent: HTMLElement) => Array.from(parent.querySelectorAll<HTMLElement>(":scope > .team-core-kanban-card"));
+      const siblings = cards(list);
+      const before = siblings.find(el => localY < el.offsetTop + el.offsetHeight / 2) ?? null;
+      const old = slot.parentElement;
+      if (!old || (old === list && slot.nextElementSibling === before)) return;
+      if (old !== list) siblings.push(...cards(old));
+      const tops = siblings.map(el => el.getBoundingClientRect().top);
+      for (const el of siblings) animations.get(el)?.cancel();
+      list.insertBefore(slot, before);
+      const deltas = siblings.map((el, i) => tops[i] - el.getBoundingClientRect().top);
+      siblings.forEach((el, i) => {
+        const delta = deltas[i];
+        if (Math.abs(delta) < 1) return;
+        animations.set(el, el.animate([{ transform: `translateY(${delta}px)` }, { transform: "translateY(0)" }],
+          { duration: 200, easing: "cubic-bezier(0.2, 0, 0, 1)" }));
+      });
+    };
+
+    const edgeSpeed = (p: number, low: number, high: number): number => {
+      const edge = Math.min(44, (high - low) / 2);
+      if (edge <= 0) return 0;
+      const distance = Math.min(p - low, high - p);
+      return distance >= edge ? 0 : Math.sign(p - (low + high) / 2) * Math.ceil(10 * (1 - Math.max(0, distance) / edge));
+    };
+    const update = (): void => {
+      frame = 0;
+      const bounds = scroller.getBoundingClientRect();
+      const left = scroller.scrollLeft;
+      const top = scroller.scrollTop;
+      scroller.scrollLeft += edgeSpeed(x, bounds.left, bounds.right);
+      const list = lists.find(el => {
+        const r = el.parentElement!.getBoundingClientRect();
+        return x >= r.left && x <= r.right && (this.board.viewMode === "board" || (y >= r.top && y <= r.bottom));
+      });
+      const previous = list?.scrollTop;
+      if (list && list.scrollHeight > list.clientHeight) {
+        const r = list.getBoundingClientRect();
+        list.scrollTop += edgeSpeed(y, Math.max(r.top, bounds.top), Math.min(r.bottom, bounds.bottom));
+      }
+      if (previous === list?.scrollTop) scroller.scrollTop += edgeSpeed(y, bounds.top, bounds.bottom);
+      if (list) place(list);
+      if (left !== scroller.scrollLeft || top !== scroller.scrollTop || previous !== list?.scrollTop) {
+        frame = win.requestAnimationFrame(update);
+      }
+    };
+
+    const finish = (commit: boolean): void => {
+      controller.abort();
+      this.cancelCardSort = undefined;
+      win.cancelAnimationFrame(frame);
+      const destination = slot.parentElement;
+      if (!destination) return;
+      if (track.hasPointerCapture(start.pointerId)) track.releasePointerCapture(start.pointerId);
+      for (const animation of animations.values()) animation.cancel();
+      const toLane = Number(destination.dataset.laneIdx);
+      const ref = slot.nextElementSibling as HTMLElement | null;
+      // Filters hide some cards, so DOM child numbers are not Markdown indices.
+      const changed = destination !== source || ref !== next;
+      const offsets = lists.map(list => list.scrollTop);
+      slot.remove();
+      track.removeClass("is-card-sorting");
+      card.removeClass("is-card-floating");
+      card.setCssProps({ left: "", top: "", width: "", height: "", transform: "" });
+      source.insertBefore(card, next);
+      if (!commit || !changed) return;
+      const gap = ref ? Number(ref.dataset.cardIdx) : this.board.lanes[toLane].cards.length;
+      if (moveKanbanCard(this.board, fromLane, fromCard, toLane, gap)) {
+        this.commitBoardChange();
+        scroller.querySelectorAll<HTMLElement>(".team-core-kanban-cards").forEach((list, i) => { list.scrollTop = offsets[i]; });
+      }
+    };
+
+    const cancel = () => finish(false);
+    this.cancelCardSort = cancel;
+    win.addEventListener("pointermove", event => {
+      if (event.pointerId !== start.pointerId) return;
+      x = event.clientX;
+      y = event.clientY;
+      const dx = x - start.clientX;
+      const dy = y - start.clientY;
+      if (!slot.parentElement) {
+        if (Math.hypot(dx, dy) < 6) return;
+        const r = card.getBoundingClientRect();
+        slot.setCssProps({ "--ph-height": `${r.height}px` });
+        track.addClass("is-card-sorting");
+        source.insertBefore(slot, card);
+        card.addClass("is-card-floating");
+        doc.body.appendChild(card);
+        card.setCssProps({ left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` });
+        if (event.isTrusted) track.setPointerCapture(start.pointerId);
+      }
+      event.preventDefault();
+      card.setCssProps({ transform: `translate3d(${dx}px, ${dy}px, 0)` });
+      if (!frame) update();
+    }, options);
+    win.addEventListener("pointerup", event => {
+      if (event.pointerId !== start.pointerId) return;
+      if (frame) {
+        win.cancelAnimationFrame(frame);
+        update();
+      }
+      finish(true);
+    }, options);
+    win.addEventListener("pointercancel", event => { if (event.pointerId === start.pointerId) cancel(); }, options);
+    win.addEventListener("blur", cancel, { signal: controller.signal });
+    win.addEventListener("keydown", event => { if (event.key === "Escape") cancel(); }, options);
+  }
+
   private renderCard(parent: HTMLElement, card: KanbanCard, laneIdx: number, cardIdx: number): void {
     const key = `${laneIdx}:${cardIdx}`;
     const cardEl = parent.createDiv({ cls: `team-core-kanban-card${card.done ? " is-done" : ""}` });
-    cardEl.draggable = true;
+    cardEl.dataset.cardIdx = String(cardIdx);
+    cardEl.addEventListener("pointerdown", event => this.startCardSort(event, cardEl, laneIdx, cardIdx));
     cardEl.addEventListener("dblclick", (event) => {
       const target = event.target as HTMLElement | null;
       if (target?.closest("a, button, input, .team-core-kanban-note-tracker")) return;
@@ -839,6 +1183,36 @@ export class TeamCoreKanbanView extends TextFileView {
     });
   }
 
+  private refreshBookProgress(changed?: string): void {
+    this.bodyEl?.querySelectorAll<HTMLElement>(".team-core-kanban-note-tracker").forEach(tracker => {
+      const path = tracker.dataset.note;
+      if (path && (!changed || changed === path)) this.bookProgress(tracker, path);
+    });
+  }
+
+  private setProgress(tracker: HTMLElement, percent: number | undefined, label: string): void {
+    const existing = tracker.querySelector<HTMLElement>(".team-core-kanban-progress-bar");
+    if (percent === undefined) { existing?.remove(); return; }
+    const bar = existing ?? tracker.createDiv({ cls: "team-core-kanban-progress-bar" });
+    bar.setAttrs({ role: "progressbar", "aria-label": label, "aria-valuenow": String(percent) });
+    const fill = bar.querySelector<HTMLElement>(".team-core-kanban-progress-fill") ?? bar.createDiv({ cls: "team-core-kanban-progress-fill" });
+    fill.style.width = `${percent}%`;
+    fill.toggleClass("is-complete", percent === 100);
+  }
+
+  private bookProgress(tracker: HTMLElement, path: string): void {
+    const cache = this.app.metadataCache;
+    const file = this.app.vault.getFileByPath(path);
+    const card = file && parseBookCard(path, cache.getFileCache(file)?.frontmatter, (target, source) => cache.getFirstLinkpathDest(target, source)?.path);
+    const stats = tracker.querySelector<HTMLElement>(".team-core-kanban-note-tracker-stats");
+    if (!stats || (!card && !tracker.hasClass("is-book"))) return;
+    tracker.toggleClass("is-book", !!card);
+    const progress = linkedBookProgress(card ?? undefined, this.callbacks.reading);
+    stats.toggleClass("tc-kanban-reading", !!progress);
+    stats.setText(progress?.label ?? (card ? "书籍卡" : ""));
+    this.setProgress(tracker, progress?.percent, "阅读进度");
+  }
+
   private renderLinkedNoteTracker(container: HTMLElement, card: KanbanCard, sourcePath: string): void {
     const targets = extractMarkdownWikiLinks(this.app, card.rawText, sourcePath);
     if (!targets.length) return;
@@ -846,11 +1220,13 @@ export class TeamCoreKanbanView extends TextFileView {
     const listWrap = container.createDiv({ cls: "team-core-kanban-note-trackers" });
     for (const target of targets) {
       const tracker = listWrap.createDiv({ cls: "team-core-kanban-note-tracker" });
+      tracker.dataset.note = target.path;
       const topRow = tracker.createDiv({ cls: "team-core-kanban-note-tracker-row" });
       const iconSpan = topRow.createSpan({ cls: "team-core-kanban-note-tracker-icon" });
       setIcon(iconSpan, "file-text");
       topRow.createSpan({ cls: "team-core-kanban-note-tracker-title", text: target.basename });
       const statsSpan = topRow.createSpan({ cls: "team-core-kanban-note-tracker-stats", text: "…" });
+      this.bookProgress(tracker, target.path);
 
       tracker.addEventListener("click", (event) => {
         event.preventDefault();
@@ -860,15 +1236,13 @@ export class TeamCoreKanbanView extends TextFileView {
       setTooltip(tracker, `${target.path}（点击打开追踪文章）`, { placement: "bottom" });
 
       void this.app.vault.cachedRead(target).then((content) => {
+        if (this.app.metadataCache.getFileCache(target)?.frontmatter?.type === "book") return;
         const { totalTasks, doneTasks, chars } = countNoteStats(content);
         const timeText = formatShortMtime(target.stat.mtime);
         if (totalTasks > 0) {
           const pct = Math.round((doneTasks / totalTasks) * 100);
           statsSpan.setText(`${doneTasks}/${totalTasks} (${pct}%) · ${timeText}`);
-          const bar = tracker.createDiv({ cls: "team-core-kanban-progress-bar" });
-          const fill = bar.createDiv({ cls: "team-core-kanban-progress-fill" });
-          fill.style.width = `${pct}%`;
-          if (pct === 100) fill.addClass("is-complete");
+          this.setProgress(tracker, pct, "任务进度");
         } else {
           statsSpan.setText(`${chars > 0 ? `${chars} 字` : "空白草稿"} · ${timeText}`);
         }
@@ -1009,8 +1383,7 @@ export class TeamCoreKanbanView extends TextFileView {
     }
     menu.addSeparator();
     menu.addItem((mi) => mi.setTitle("删除此列").setIcon("trash-2").onClick(() => {
-      this.board.lanes.splice(laneIdx, 1);
-      this.commitBoardChange();
+      if (deleteKanbanLane(this.board, laneIdx)) this.commitBoardChange();
     }));
     menu.showAtMouseEvent(event);
   }

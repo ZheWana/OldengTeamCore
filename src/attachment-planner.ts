@@ -1,7 +1,7 @@
 import { createSHA256 } from "hash-wasm";
 import { PRIVATE_FOLDER } from "./constants";
 import { sha256Hex } from "./crypto";
-import { assetPathForHash, collectMarkdownReferences, collectPrivateAttachmentReferences, readVaultInChunks, rewriteAssetReferences, type BinaryVault } from "./vault";
+import { assetPathForHash, collectMarkdownReferences, collectPrivateAttachmentReferences, PRIVATE_CLIPS, readVaultInChunks, rewriteAssetReferences, type BinaryVault } from "./vault";
 
 export interface MarkdownSnapshot {
   path: string;
@@ -130,7 +130,8 @@ export async function planPublicNotePrivatization(
     currentPath,
     otherPublicNotes,
     collectReferences,
-    (hash, extension) => `${PRIVATE_FOLDER}/${assetPathForHash(hash, extension)}`,
+    (hash, extension) => currentPath.startsWith(`${PRIVATE_FOLDER}/读书批注/`) && extension === "png"
+      ? `${PRIVATE_CLIPS}${hash}.png` : `${PRIVATE_FOLDER}/${assetPathForHash(hash, extension)}`,
     "公共",
     "私人",
     resolveShort

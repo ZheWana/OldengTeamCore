@@ -6,6 +6,7 @@ const MIME_BY_EXTENSION: Record<string, string> = {
   webp: "image/webp",
   svg: "image/svg+xml",
   pdf: "application/pdf",
+  epub: "application/epub+zip",
   txt: "text/plain",
   md: "text/markdown",
   json: "application/json",

@@ -29,7 +29,9 @@ try {
   desktop.put(emptyOutline, '正文没有标题。\n');
   desktop.put(publicPath, '# Public node\n');
   desktop.put(privatePath, '# Private node\n');
-  const { evaluate, send } = await desktop.start({ aiBridgeEnabled: false });
+  desktop.put('Books/航海.md','---\ntype: book\nebook: "[[assets/sea.epub]]"\n---\n');
+  desktop.put('Reading.md','---\nkanban-plugin: board\n---\n\n## 在读\n\n- [ ] [[Books/航海]]\n- [ ] [[Outline]]\n\n## 读完\n');
+  const { evaluate, send } = await desktop.start({ aiBridgeEnabled: false,readingProgress:{'assets/sea.epub':{spineIndex:1,spineCount:4,ratio:.52,updatedAt:1}} });
   const q = selector => `document.querySelector(${JSON.stringify(selector)})`;
   const visible = (selector, label = selector) => until(() => evaluate(`Boolean(${q(selector)}?.getClientRects().length)`), label);
   const click = async selector => {
@@ -115,6 +117,89 @@ try {
     assert.equal(await evaluate(`document.querySelectorAll('.team-core-kanban-lane:nth-child(2) .team-core-kanban-card').length`), 2);
   }, evidence(board));
 
+  const list = lane => `.team-core-kanban-lane:nth-child(${lane}) .team-core-kanban-cards`;
+  const point = (selector, fx = 0.4, fy = 0.5) => evaluate(`(()=>{const r=${q(selector)}.getBoundingClientRect();return {x:r.left+r.width*${fx},y:r.top+r.height*${fy}}})()`);
+  const mouse = (type, point) => send('Input.dispatchMouseEvent', { type, ...point, button:'left', buttons:type==='mouseReleased'?0:1, clickCount:1 });
+  const slot = '.team-core-kanban-card-placeholder';
+  const floating = 'body > .team-core-kanban-card.is-card-floating';
+  await report.test('kanban-pointer-threshold-flip-escape-and-drop-at-end', async () => {
+    const before = read(board);
+    const start = await point(`${list(2)} > :first-child`);
+    const end = await point(`${list(2)} > :last-child`, 0.4, 0.9);
+    await mouse('mousePressed',start);
+    await mouse('mouseMoved',{x:start.x+4,y:start.y});
+    assert.equal(await evaluate(`!!${q(floating)}`),false);
+    await mouse('mouseMoved',end);
+    await visible(floating);
+    await visible(`${list(2)} > ${slot}:last-child`);
+    assert.equal(await evaluate(`${q(list(2)+' > :first-child')}.getAnimations().some(a=>a.effect.getTiming().duration===200)`),true);
+    await escape();
+    await mouse('mouseReleased',end);
+    assert.equal(await evaluate(`!!${q(floating+','+slot)}`),false);
+    assert.equal(await evaluate(`${q(list(2)+' > :first-child')}.textContent.includes('保留卡片')`),true);
+    assert.equal(read(board),before);
+    await mouse('mousePressed',start);
+    await mouse('mouseMoved',end);
+    await mouse('mouseReleased',end);
+    await until(()=>/## 完成\s+- \[ \] 原始卡片已编辑\s+- \[x\] 保留卡片/.test(read(board)), 'pointer drop into final gap');
+  },evidence(board));
+  await report.test('kanban-pointer-cross-lane-into-empty-column', async () => {
+    const start = await point(`${list(2)} > :first-child`);
+    const end = await point(list(1));
+    await mouse('mousePressed',start);
+    await mouse('mouseMoved',end);
+    await visible(`${list(1)} > ${slot}`);
+    await mouse('mouseReleased',end);
+    await until(()=>/## 待办\s+- \[ \] 原始卡片已编辑\s+## 完成\s+- \[x\] 保留卡片/.test(read(board)), 'pointer cross-lane persisted');
+    assert.equal(await evaluate(`!!${q(floating+','+slot)}`),false);
+  },evidence(board));
+  await report.test('kanban-pointer-autoscroll-while-held-at-edges', async () => {
+    const rows = Array.from({length:30},(_,i)=>`- [ ] 任务 ${i}`).join('\n');
+    const content = '---\nkanban-plugin: board\n---\n\n'+Array.from({length:6},(_,i)=>`## 列${i}\n\n${rows}\n`).join('\n');
+    await evaluate(`app.vault.create('Scroll.md',${JSON.stringify(content)}).then(()=>null)`);
+    await openNote('Scroll.md',null);
+    await command('open-kanban');
+    await visible(`${list(1)} > :nth-child(30)`);
+    const body = '.team-core-kanban-body.mode-board';
+    const start = await point(`${list(1)} > :first-child`);
+    const bottom = await point(list(1),0.4,0.98);
+    const right = await point(body,0.99);
+    await mouse('mousePressed',start);
+    try {
+      await mouse('mouseMoved',bottom);
+      await until(()=>evaluate(`${q(list(1))}.scrollTop>35`),'vertical autoscroll');
+      await mouse('mouseMoved',right);
+      await until(()=>evaluate(`${q(body)}.scrollLeft>35`),'horizontal autoscroll');
+    } finally {
+      await escape();
+      await mouse('mouseReleased',right);
+    }
+    assert.equal(read('Scroll.md'),content);
+  });
+
+  await report.test('kanban-book-progress-and-stripe-dot-color-picker', async () => {
+    await openNote('Reading.md',null);
+    await command('open-kanban');
+    await visible('.tc-kanban-reading');
+    assert.deepEqual(await evaluate(`[...document.querySelectorAll('.tc-kanban-reading')].map(el=>el.textContent)`),['📖 38%']);
+    const readingBar='.team-core-kanban-note-tracker.is-book .team-core-kanban-progress-bar';
+    await visible(readingBar);
+    const bar=await evaluate(`(()=>{const b=${q(readingBar)},f=b.querySelector('.team-core-kanban-progress-fill');return {width:b.getBoundingClientRect().width,fill:f.getBoundingClientRect().width,percent:b.getAttribute('aria-valuenow')}})()`);
+    assert.equal(bar.percent,'38');
+    assert.ok(bar.width>0 && Math.abs(bar.fill/bar.width-.38)<.005,JSON.stringify(bar));
+    await desktop.screenshot('v020-kanban-book-progress');
+    await desktop.screenshot('m5-kanban');
+    for (const [selector,color] of [['.team-core-kanban-color-stripe','#3b82f6'],['.team-core-kanban-color-button','#ec4899']]) {
+      const p=await point(selector);
+      await mouse('mousePressed',p);await mouse('mouseReleased',p);
+      await click(`.team-core-kanban-color-picker:popover-open [aria-label="${color}"]`);
+      await until(()=>read('Reading.md').includes(color),'persist lane color');
+      assert.equal(await evaluate(`!!document.querySelector('.is-lane-floating')`),false);
+      assert.ok(read('Reading.md').includes('[[Books/航海]]'));
+      assert.doesNotMatch(read('Reading.md'),/38%/);
+    }
+  },evidence('Reading.md'));
+
   await report.test('vault-mindmap-search-and-private-visibility', async () => {
     await command('open-mindmap');
     const input = '.team-core-mindmap-search';
@@ -156,7 +241,7 @@ try {
     const expectedHeadings = ['标题甲', '子标题', '标题乙'];
     await until(async () => (await headings()).join('\n') === expectedHeadings.join('\n'), 'outline headings rendered');
     await click(switcher);
-    const markdown = () => until(() => evaluate(`app.workspace.activeLeaf?.view.getViewType()==='markdown' && app.workspace.getActiveFile()?.path===${JSON.stringify(outline)}`), 'outline switched back to Markdown');
+    const markdown = () => until(() => evaluate(`app.workspace.activeLeaf?.view.getViewType()==='markdown' && app.workspace.activeLeaf.view.file?.path===${JSON.stringify(outline)} && app.workspace.activeLeaf.view.editor?.getValue().includes('相邻节点正文。') && !${q(switcher)}`), 'outline switched back to Markdown');
     await markdown();
     assert.equal(read(outline), outlineText);
     await command('toggle-outline-mindmap');
@@ -362,6 +447,7 @@ try {
     assert.equal(closedState.document, read(emptyOutline));
     assert.equal(closedState.currentFile, null);
   }, () => ({ closed: closedState, files: { [outline]: read(outline), [emptyOutline]: read(emptyOutline) } }));
+  assert.deepEqual(desktop.consoleMessages, []);
 } catch (error) {
   report.error(error);
 } finally {

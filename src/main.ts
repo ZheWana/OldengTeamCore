@@ -20,7 +20,14 @@ import { AGENTS_MD_PATH, CLAUDE_MD_PATH, PROJECT_MCP_CONFIG_PATH, syncAiWorkspac
 import { encodeClipperPairingCode, generateClipperToken } from "./clipper-bridge";
 import { InboxReceipts, pullRemoteInboxToPrivateNote } from "./inbox-pull";
 import { createDefaultKanbanMarkdown, isKanbanBoardFrontmatter } from "./kanban-parser";
+import { trackMobileKeyboard } from "./ui/mobile-keyboard";
 import { tryExpandWikiLinkToFolderOnTab, WikiLinkCreateSuggest } from "./wikilink-create-suggest";
+import { BookLibrary } from "./book-library";
+import { annotationPreview } from "./ui/annotation-preview";
+import { ReadingState } from "./reading-state";
+import { BookCardBanners } from "./ui/book-card-banner";
+import { blurAndroidEditor, BookReaderView, READER_VIEW_TYPE, openBookReader } from "./ui/book-reader-view";
+import { BOOKSHELF_VIEW_TYPE, BookNoteModal, BookshelfView } from "./ui/bookshelf-view";
 
 function createInstallationId(): string {
   const bytes = new Uint8Array(24);
@@ -47,10 +54,12 @@ export default class TeamCorePlugin extends Plugin {
   private restartRequiredModalOpen = false;
   private aiBridge!: LocalAiBridgeServer;
   private inboxReceipts!: InboxReceipts;
+  private books!: BookLibrary;
   private pullingQqInbox = false;
   private lastQqInboxPullAt = 0;
 
   async onload(): Promise<void> {
+    if (Platform.isMobile) trackMobileKeyboard(this,window);
     const storedData: unknown = await this.loadData() as unknown;
     this.persistentData = new SerializedPluginData(storedData, (data) => this.saveData(data));
     const local = storedData && typeof storedData === "object" ? storedData as { inboxReceipts?: unknown; diagnosticLogs?: unknown } : {};
@@ -142,7 +151,14 @@ export default class TeamCorePlugin extends Plugin {
       (path) => this.readHeadText(path)
     ));
     this.registerView(MINDMAP_VIEW_TYPE, (leaf) => new TeamCoreMindmapView(leaf));
+    const reading = new ReadingState(storedData, this.persistentData);
+    this.books = new BookLibrary(this.app, () => this.teamCoreSettings.gitUsername, (path) => this.coordinator.ensurePublicAsset(path),()=>this.coordinator.awaitStaging(),reading);
+    this.registerView(BOOKSHELF_VIEW_TYPE, (leaf) => new BookshelfView(leaf, this.books));
+    this.addChild(new BookCardBanners(this.app, this.books, reading));
+    annotationPreview(this,this.books.annotations);
+    this.registerView(READER_VIEW_TYPE, (leaf) => new BookReaderView(leaf, this.books, reading));
     this.registerView(KANBAN_VIEW_TYPE, (leaf) => new TeamCoreKanbanView(leaf, {
+      reading,
       onOpenAsMarkdown: async (targetLeaf) => this.openKanbanLeafAsMarkdown(targetLeaf),
       onPullInbox: async () => this.pullQqInbox(true)
     }));
@@ -175,6 +191,16 @@ export default class TeamCorePlugin extends Plugin {
     }, true);
     this.addRibbonIcon("git-fork", "打开知识库导图", () => void this.openMindmap());
     this.addRibbonIcon("kanban", "打开看板", () => void this.openKanban());
+    this.addRibbonIcon("library", "打开书架", () => void this.openBookshelf());
+    this.addCommand({ id: "open-bookshelf", name: "打开书架", callback: () => void this.openBookshelf() });
+    this.addCommand({ id: "jump-to-book-annotation", name: "跳转到批注原文", editorCallback: (editor, ctx) => {
+      if (!ctx.file) return;
+      try {
+        const { book, note } = this.books.annotations.atCursor(ctx.file, editor.getValue(), editor.posToOffset(editor.getCursor()));
+        void openBookReader(this.app, book, note).catch(() => new Notice("无法打开批注原文"));
+      } catch (error) { new Notice(error instanceof Error ? error.message : "无法定位批注"); }
+    } });
+    this.addCommand({ id: "new-book-card", name: "新建书籍卡", callback: () => new BookNoteModal(this.app, this.books).open() });
     this.addCommand({ id: "sync-now", name: "立即同步", callback: () => void this.handleSyncAction() });
     this.addCommand({ id: "clone-remote", name: "从远端知识库导入", callback: () => void this.confirmClone() });
     this.addCommand({ id: "pull-qq-inbox", name: "拉取灵感收件箱", callback: () => void this.pullQqInbox(true) });
@@ -712,6 +738,8 @@ export default class TeamCorePlugin extends Plugin {
 
   openToolsMenu(): void {
     const items: TeamCoreToolItem[] = [
+      { category: "视图与看板", label: "打开书架", description: "浏览私人和公共书架、共读批注与关联长文", keywords: "bookshelf library", run: () => void this.openBookshelf() },
+      { category: "视图与看板", label: "新建书籍卡", description: "添加书名、封面与电子书", keywords: "new book", run: () => new BookNoteModal(this.app, this.books).open() },
       { category: "冲突与恢复", label: "解决同步冲突", description: "和队友改到同一段话时，点这里并排对比选择保留哪个版本", keywords: "conflict", run: () => void this.openConflictEditor() },
       { category: "视图与看板", label: "将当前笔记转为看板视图", description: "为当前打开的任意 Markdown 笔记启用看板视图（可随时切回原文）", keywords: "kanban convert board", run: () => void this.convertActiveNoteToKanban() },
       { category: "视图与看板", label: "新建空白看板", description: "在私人笔记目录新建一个包含灵感/在做/维护/放弃四列的看板", keywords: "kanban board new", run: () => void this.createNewKanbanBoard() },
@@ -1015,6 +1043,13 @@ export default class TeamCorePlugin extends Plugin {
     // Re-check preference after async read in case user switched to markdown in the meantime
     if (this.teamCoreSettings.kanbanPreferredModes[file.path] === "markdown") return;
     await targetLeaf.setViewState({ type: KANBAN_VIEW_TYPE, active: true, state: { file: file.path } });
+  }
+
+  async openBookshelf(): Promise<void> {
+    blurAndroidEditor(activeDocument);
+    const leaf = this.app.workspace.getLeavesOfType(BOOKSHELF_VIEW_TYPE)[0] ?? this.app.workspace.getLeaf("tab");
+    await leaf.setViewState({ type: BOOKSHELF_VIEW_TYPE, active: true });
+    await this.app.workspace.revealLeaf(leaf);
   }
 
   async openMindmap(): Promise<void> {

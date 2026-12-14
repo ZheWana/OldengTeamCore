@@ -69,6 +69,90 @@ function createClipperTestApp() {
 }
 
 describe("Clipper bridge", () => {
+  const bookMeta = { title: "潮汐", authors: ["林一", "林二"], categories: ["自然", "随笔"],
+    coverUrl: "https://example.org/cover.jpg", isbn: "0123456789", rating: 8.6, publisher: "海岸出版社",
+    sourceUrl: "https://book.douban.com/subject/123456/" };
+  const bookPayload = { bookMeta, scope: "public" as const, markdown: "关于海的简介。",
+    images: [{ placeholder: "book-cover", base64: btoa("cover"), mime: "image/jpeg" }] };
+
+  it("creates an indexed public book with a quoted content-addressed cover and concise introduction", async () => {
+    const { app, textFiles, binaryFiles, openedFiles } = createClipperTestApp();
+    const onPublicAssetImported = vi.fn();
+    const saved = await handleClipperSave({app, getSettings: () => ({...DEFAULT_SETTINGS,gitUsername:"Reader"}),
+      getDisplayName: () => "Alias", onPublicAssetImported}, bookPayload);
+    expect(saved).toMatchObject({path:"书库/《潮汐》.md",scope:"public",importedImages:1,failedImages:0});
+    const asset = [...binaryFiles.keys()][0];
+    expect(asset).toMatch(/^assets\/tc-sha256-[a-f0-9]{64}\.jpg$/);
+    expect(new TextDecoder().decode(binaryFiles.get(asset))).toBe("cover");
+    expect(onPublicAssetImported).toHaveBeenCalledExactlyOnceWith(asset);
+    const content = textFiles.get(saved.path)!.content;
+    for (const field of ['type: book','title: "潮汐"','author: ["林一","林二"]','category: ["自然","随笔"]',
+      'status: "想读"','recommended_by: "Reader"','isbn: "0123456789"','rating: 8.6','publisher: "海岸出版社"',
+      `source_url: "${bookMeta.sourceUrl}"`, `cover: "[[${asset}]]"`]) expect(content.split("\n")).toContain(field);
+    expect(content.split("\n---\n")[1]).toBe("关于海的简介。\n");
+    expect(openedFiles).toEqual([saved.path]);
+  });
+
+  it("refuses a duplicate before importing the image or touching an existing ebook binding", async () => {
+    const { app, textFiles, binaryFiles, openedFiles } = createClipperTestApp();
+    const path = "书库/《潮汐》.md";
+    const original = '---\ntype: book\nebook: "[[assets/original.epub]]"\n---\n';
+    textFiles.set(path,{file:makeTFile(path),content:original});
+    await expect(handleClipperSave({app,getSettings:()=>DEFAULT_SETTINGS,getDisplayName:()=>""},bookPayload)).rejects.toThrow("同名书籍卡已存在");
+    expect(textFiles.get(path)?.content).toBe(original);
+    expect(textFiles.has("书库/《潮汐》-2.md")).toBe(false);
+    expect(binaryFiles.size).toBe(0);
+    expect(openedFiles).toEqual([]);
+  });
+
+  it("defaults books to private even if an old public folder is supplied and separates identical covers", async () => {
+    const {app,textFiles,binaryFiles} = createClipperTestApp();
+    const onPublicAssetImported = vi.fn();
+    const deps = {app,getSettings:()=>DEFAULT_SETTINGS,getDisplayName:()=>"",onPublicAssetImported};
+    const saved = await handleClipperSave(deps,{...bookPayload,scope:undefined,folder:"书库"});
+    expect(saved.path).toBe("私人笔记/书库/《潮汐》.md");
+    const [privateAsset] = binaryFiles.keys();
+    expect(privateAsset).toMatch(/^私人笔记\/assets\/tc-sha256-[a-f0-9]{64}\.jpg$/);
+    expect(binaryFiles.size).toBe(1);
+    expect(textFiles.get(saved.path)?.content).toContain(`cover: "[[${privateAsset}]]"`);
+    expect(onPublicAssetImported).not.toHaveBeenCalled();
+    const shared = await handleClipperSave(deps,{...bookPayload,folder:"私人笔记/剪藏"});
+    expect(shared.path).toBe("书库/《潮汐》.md");
+    expect(textFiles.get(shared.path)?.content).not.toContain("私人笔记/");
+    expect(binaryFiles.size).toBe(2);
+    expect(onPublicAssetImported).toHaveBeenCalledExactlyOnceWith(privateAsset.slice("私人笔记/".length));
+  });
+
+  it("prevents private book links in public notes before writing anything", async () => {
+    const {app,textFiles,binaryFiles} = createClipperTestApp();
+    const deps = {app,getSettings:()=>DEFAULT_SETTINGS,getDisplayName:()=>""};
+    await expect(handleClipperSave(deps,{...bookPayload,scope:"private",linkTargetNotePath:"公开看板.md"})).rejects.toThrow("私人书籍卡");
+    expect(textFiles.has("私人笔记/书库/《潮汐》.md")).toBe(false);
+    expect(binaryFiles.size).toBe(0);
+  });
+
+  it.each(["private", "public"] as const)("saves metadata without image side effects when the extension skips a failed %s cover", async scope => {
+    const {app,textFiles,binaryFiles} = createClipperTestApp();
+    const onPublicAssetImported = vi.fn();
+    const saved = await handleClipperSave({app,getSettings:()=>DEFAULT_SETTINGS,getDisplayName:()=>"",onPublicAssetImported},
+      {...bookPayload,scope,bookMeta:{...bookMeta,coverUrl:undefined},images:[]});
+    expect(saved.path).toBe(`${scope === "private" ? "私人笔记/" : ""}书库/《潮汐》.md`);
+    const content = textFiles.get(saved.path)!.content;
+    for (const field of ['title: "潮汐"','author: ["林一","林二"]','isbn: "0123456789"','rating: 8.6','关于海的简介。']) expect(content).toContain(field);
+    expect(content).not.toMatch(/^cover:/m);
+    expect(binaryFiles.size).toBe(0);
+    expect(onPublicAssetImported).not.toHaveBeenCalled();
+  });
+
+  it("prevents partial cards on missing cover data", async () => {
+    const {app,textFiles,binaryFiles} = createClipperTestApp();
+    const deps = {app,getSettings:()=>DEFAULT_SETTINGS,getDisplayName:()=>""};
+    await expect(handleClipperSave(deps,{...bookPayload,scope:"private",images:[]})).rejects.toThrow("封面本地化失败");
+    await expect(handleClipperSave(deps,{...bookPayload,images:[]})).rejects.toThrow("封面本地化失败");
+    expect(textFiles.has("书库/《潮汐》.md")).toBe(false);
+    expect(binaryFiles.size).toBe(0);
+  });
+
   it("encodes pairing code and sanitizes Windows-illegal filenames", () => {
     const code = encodeClipperPairingCode(27124, "secret-token", "OldengVault");
     expect(code.startsWith("tcclip1.")).toBe(true);

@@ -16,6 +16,7 @@ export interface KanbanLane {
   title: string;
   collapsed: boolean;
   width?: number;
+  color?: string;
   cards: KanbanCard[];
   /** Preserved non-card prose lines inside this section so converting normal notes never loses content. */
   extraLines?: string[];
@@ -33,12 +34,17 @@ export interface KanbanBoard {
 }
 
 const KANBAN_SETTINGS_START = "%% kanban:settings";
+const LANE_COLORS_KEY = "team-core-lane-colors";
 const ARCHIVE_HEADING_RE = /^##\s+Archive\s*$/i;
 let nextUid = 1;
 
 function uid(prefix: string): string {
   nextUid += 1;
   return `${prefix}-${nextUid}`;
+}
+
+function laneColor(value: unknown): string | undefined {
+  return typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value) ? value : undefined;
 }
 
 export function isKanbanBoardFrontmatter(content: string): boolean {
@@ -143,6 +149,7 @@ export function parseKanbanMarkdown(content: string): KanbanBoard {
   const collapseFlags = Array.isArray(settingsJson["list-collapse"])
     ? settingsJson["list-collapse"].map((v) => Boolean(v))
     : [];
+  const colors = Array.isArray(settingsJson[LANE_COLORS_KEY]) ? settingsJson[LANE_COLORS_KEY] : [];
   const rawWidths = settingsJson["lane-widths"] && typeof settingsJson["lane-widths"] === "object" && !Array.isArray(settingsJson["lane-widths"])
     ? (settingsJson["lane-widths"] as Record<string, unknown>)
     : {};
@@ -164,7 +171,8 @@ export function parseKanbanMarkdown(content: string): KanbanBoard {
     currentCardDone = false;
   };
 
-  for (const line of body.split("\n")) {
+  const lines = body.split("\n");
+  for (const [index, line] of lines.entries()) {
     if (/^\s*(```|~~~)/.test(line)) {
       inFence = !inFence;
       if (inArchive) archiveLines.push(line);
@@ -184,6 +192,8 @@ export function parseKanbanMarkdown(content: string): KanbanBoard {
       continue;
     }
 
+    // The serializer's archive separator belongs to the archive, not the last movable lane.
+    if (!inArchive && line === "***" && lines[index + 1] === "" && ARCHIVE_HEADING_RE.test(lines[index + 2])) continue;
     if (ARCHIVE_HEADING_RE.test(line)) {
       flushCard();
       currentLane = null;
@@ -208,6 +218,7 @@ export function parseKanbanMarkdown(content: string): KanbanBoard {
         id: uid("lane"),
         title: laneTitle,
         collapsed: collapseFlags[laneIndex] ?? false,
+        color: laneColor(colors[laneIndex]),
         width: savedWidth && savedWidth >= 180 && savedWidth <= 1200 ? savedWidth : undefined,
         cards: []
       };
@@ -283,6 +294,18 @@ function serializeCard(card: KanbanCard): string {
   return `${checkbox} ${lines.map((l) => l.trim()).filter(Boolean).join("<br>")}`;
 }
 
+// Like list-collapse, colors follow lane objects rather than (possibly duplicate) titles.
+function laneSettings(board: KanbanBoard): Record<string, unknown> {
+  const settings: Record<string, unknown> = {
+    ...board.settingsJson,
+    "list-collapse": board.lanes.map((lane) => Boolean(lane.collapsed))
+  };
+  const colors = board.lanes.map((lane) => laneColor(lane.color) ?? null);
+  if (colors.some(Boolean)) settings[LANE_COLORS_KEY] = colors;
+  else delete settings[LANE_COLORS_KEY];
+  return settings;
+}
+
 export function serializeKanbanMarkdown(board: KanbanBoard): string {
   const fmLines = [
     "---",
@@ -321,11 +344,8 @@ export function serializeKanbanMarkdown(board: KanbanBoard): string {
       laneWidths[lane.title] = Math.round(lane.width);
     }
   }
-  const nextSettings: Record<string, unknown> = {
-    ...board.settingsJson,
-    [board.frontmatterKey]: board.viewMode,
-    "list-collapse": board.lanes.map((lane) => Boolean(lane.collapsed))
-  };
+  const nextSettings = laneSettings(board);
+  nextSettings[board.frontmatterKey] = board.viewMode;
   if (Object.keys(laneWidths).length) {
     nextSettings["lane-widths"] = laneWidths;
   } else {
@@ -356,8 +376,9 @@ export function moveKanbanCard(
   if (!sourceLane || !targetLane) return false;
   if (fromCardIdx < 0 || fromCardIdx >= sourceLane.cards.length) return false;
 
-  const [card] = sourceLane.cards.splice(fromCardIdx, 1);
+  // Drop targets are gaps in the original list, including the gap after the last card.
   let insertIdx = Math.max(0, Math.min(toCardIdx, targetLane.cards.length));
+  const [card] = sourceLane.cards.splice(fromCardIdx, 1);
   if (fromLaneIdx === toLaneIdx && fromCardIdx < toCardIdx) {
     insertIdx = Math.max(0, insertIdx - 1);
   }
@@ -365,13 +386,32 @@ export function moveKanbanCard(
   return true;
 }
 
-export function moveKanbanLane(board: KanbanBoard, fromLaneIdx: number, toLaneIdx: number): boolean {
-  if (fromLaneIdx === toLaneIdx) return false;
-  if (fromLaneIdx < 0 || fromLaneIdx >= board.lanes.length) return false;
-  if (toLaneIdx < 0 || toLaneIdx >= board.lanes.length) return false;
-  const [lane] = board.lanes.splice(fromLaneIdx, 1);
-  board.lanes.splice(toLaneIdx, 0, lane);
+function changeLaneOrder(board: KanbanBoard, from: number, to: number | null): boolean {
+  if (!Number.isInteger(from) || !board.lanes[from] || from === to) return false;
+  if (to !== null && (!Number.isInteger(to) || !board.lanes[to])) return false;
+  const [lane] = board.lanes.splice(from, 1);
+  if (to !== null) board.lanes.splice(to, 0, lane);
+
+  // Preserve opaque third-party lane entries, including partial arrays and trailing data.
+  const metadata: unknown = board.settingsJson.lanes;
+  if (Array.isArray(metadata)) {
+    const entries: unknown[] = metadata;
+    const [entry] = entries.splice(from, 1);
+    if (to !== null && (entry !== undefined || to < entries.length)) {
+      while (entries.length < to) entries.push(null);
+      entries.splice(to, 0, entry ?? null);
+    }
+  }
+  board.settingsJson = laneSettings(board);
   return true;
+}
+
+export function moveKanbanLane(board: KanbanBoard, fromLaneIdx: number, toLaneIdx: number): boolean {
+  return changeLaneOrder(board, fromLaneIdx, toLaneIdx);
+}
+
+export function deleteKanbanLane(board: KanbanBoard, laneIdx: number): boolean {
+  return changeLaneOrder(board, laneIdx, null);
 }
 
 export function archiveCompletedCards(board: KanbanBoard, dateStamp?: string): number {

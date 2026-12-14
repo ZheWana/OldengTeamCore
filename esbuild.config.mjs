@@ -7,7 +7,7 @@ await mkdir("dist", { recursive: true });
 await esbuild.build({
   entryPoints: ["src/main.ts"],
   bundle: true,
-  external: ["obsidian", "electron"],
+  external: ["obsidian", "electron", "@codemirror/state", "@codemirror/view"],
   format: "cjs",
   platform: "browser",
   target: "es2018",

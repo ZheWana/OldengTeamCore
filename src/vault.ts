@@ -1,6 +1,7 @@
 import { FileSystemAdapter, Platform, type DataAdapter, type TFile, type Vault } from "obsidian";
 import { AGENTS_GUIDE_PATH, ASSETS_PREFIX, PRIVATE_FOLDER, PRIVATE_PREFIX, TRASH_FOLDER, TRASH_PREFIX } from "./constants";
 import { maskMarkdownCode } from "./markdown-code";
+import { capacitorFile } from "./capacitor-resource";
 import type { ReferenceInfo } from "./types";
 
 export interface BinaryVault {
@@ -76,23 +77,50 @@ async function readAdapterInChunks(adapter: DataAdapter, path: string, expectedS
     return;
   }
 
-  // Capacitor exposes a stable resource URI. Request one bounded range at a
-  // time, and fail closed if the runtime cannot honor ranges.
+  // Hashing also goes through this adapter. A single chunk needs no resource
+  // URL or Range support, even when Capacitor cannot serve the file type.
+  if (expectedSize <= VAULT_TRANSFER_CHUNK_SIZE) {
+    const data = await adapter.readBinary(normalized);
+    if (data.byteLength !== expectedSize) throw new Error(`文件在读取期间发生变化：${normalized}`);
+    await onChunk(data, 0, expectedSize);
+    return;
+  }
+
   const resource = adapter.getResourcePath(normalized);
-  let offset = 0;
-  while (offset < expectedSize) {
+  const deliver = async (file: Blob): Promise<void> => {
+    for (let pos = 0; pos < expectedSize; pos += VAULT_TRANSFER_CHUNK_SIZE) {
+      await onChunk(await file.slice(pos, pos + VAULT_TRANSFER_CHUNK_SIZE).arrayBuffer(), pos, expectedSize);
+    }
+  };
+  const local = await capacitorFile(resource, expectedSize);
+  if (local) return deliver(local);
+  for (let offset = 0; offset < expectedSize; offset += VAULT_TRANSFER_CHUNK_SIZE) {
     const end = Math.min(offset + VAULT_TRANSFER_CHUNK_SIZE, expectedSize) - 1;
     // requestUrl cannot read Obsidian resource URLs or carry a Range header safely.
     const response = await window.fetch(resource, { headers: { range: `bytes=${offset}-${end}` }, cache: "no-store" });
-    if (response.status !== 206) throw new Error(`当前设备不支持安全分片读取：${normalized}`);
-    const contentRange = response.headers.get("content-range") ?? "";
-    const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(contentRange);
-    const data = await response.arrayBuffer();
-    if (!range || Number(range[1]) !== offset || Number(range[2]) !== end || Number(range[3]) !== expectedSize || data.byteLength !== end - offset + 1) {
+    const contentRange = response.headers.get("content-range");
+    const expectedRange = `bytes ${offset}-${end}/${expectedSize}`;
+    if (response.status === 200) {
+      // Capacitor may return just the requested bytes or ignore Range entirely.
+      // Keep a full response in Blob storage and copy only one slice at a time.
+      const blob = await response.blob();
+      if (blob.size === end - offset + 1 && (contentRange === null || contentRange === expectedRange)) {
+        await onChunk(await blob.arrayBuffer(), offset, expectedSize);
+        continue;
+      }
+      if (offset === 0 && blob.size === expectedSize && (contentRange === null || contentRange === `bytes 0-${expectedSize - 1}/${expectedSize}`)) {
+        return deliver(blob);
+      }
       throw new Error(`本地文件分片响应无效：${normalized}`);
     }
+    if (response.status !== 206 || contentRange !== expectedRange) {
+      await response.body?.cancel();
+      if (response.status !== 206) throw new Error(`当前设备不支持安全分片读取：${normalized}`);
+      throw new Error(`本地文件分片响应无效：${normalized}`);
+    }
+    const data = await response.arrayBuffer();
+    if (data.byteLength !== end - offset + 1) throw new Error(`本地文件分片响应无效：${normalized}`);
     await onChunk(data, offset, expectedSize);
-    offset = end + 1;
   }
 }
 
@@ -132,9 +160,11 @@ export function isAssetPath(path: string): boolean {
 }
 
 export const PRIVATE_ASSETS_PREFIX = `${PRIVATE_FOLDER}/${ASSETS_PREFIX}`;
+export const PRIVATE_CLIPS = `${PRIVATE_FOLDER}/读书批注/assets/`;
 
 export function isPrivateAssetPath(path: string): boolean {
-  return normalizeVaultPath(path).startsWith(PRIVATE_ASSETS_PREFIX);
+  const normalized = normalizeVaultPath(path);
+  return normalized.startsWith(PRIVATE_ASSETS_PREFIX) || normalized.startsWith(PRIVATE_CLIPS);
 }
 
 const IMAGE_EXTENSIONS = new Set(["avif", "bmp", "gif", "heic", "ico", "jpeg", "jpg", "png", "svg", "tif", "tiff", "webp"]);
@@ -350,7 +380,7 @@ function resolveReferencePath(value: string, sourcePath: string): string {
   let cleaned = raw;
   try { cleaned = decodeURIComponent(raw); } catch { /* A literal percent sign is valid in a wikilink. */ }
   const normalized = normalizeVaultPath(cleaned);
-  if (normalized.startsWith(ASSETS_PREFIX) || normalized.startsWith(PRIVATE_ASSETS_PREFIX)) return normalized;
+  if (normalized.startsWith(ASSETS_PREFIX) || isPrivateAssetPath(normalized)) return normalized;
   const parent = normalizeVaultPath(sourcePath).split("/").slice(0, -1).join("/");
   return normalizeVaultPath(parent ? `${parent}/${cleaned}` : cleaned);
 }
@@ -422,6 +452,7 @@ function relativePath(sourcePath: string, destinationPath: string): string {
 function replacementPath(original: string, sourcePath: string, destinationPath: string): string {
   if (original.startsWith("/")) return `/${destinationPath}`;
   if (isPrivateAssetPath(destinationPath)) return destinationPath;
+  if (original.startsWith(PRIVATE_CLIPS) || (sourcePath.startsWith("书库/") && original.startsWith(PRIVATE_ASSETS_PREFIX))) return destinationPath;
   return original.startsWith(ASSETS_PREFIX) ? destinationPath : relativePath(sourcePath, destinationPath);
 }
 

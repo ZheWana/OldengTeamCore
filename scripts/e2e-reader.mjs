@@ -1,0 +1,231 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { parseArgs } from 'node:util';
+import { createDesktop, createReport, desktopOptions, listenLocal, pluginDir, until } from './e2e/desktop.mjs';
+import { fixtureEpub } from './e2e/epub-fixture.mjs';
+
+const { values: options } = parseArgs({ options: desktopOptions });
+if (options.help) {
+  console.log('npm run e2e:reader -- --allow-desktop [--report NEW_JSON]');
+  process.exit(0);
+}
+const report = createReport('reader', options);
+const desktop = createDesktop(options, 'reader');
+const data = fixtureEpub();
+const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+const path = `assets/tc-sha256-${hash(data)}.epub`;
+const large = fixtureEpub({padding: 9*1024*1024, nav:false});
+const largePath = `assets/tc-sha256-${hash(large)}.epub`;
+const local = () => JSON.parse(readFileSync(desktop.path(`${pluginDir}/data.json`), 'utf8'));
+const traffic = [];
+const server = createServer((req,res) => {
+  traffic.push([req.method, req.url]);
+  if (req.method !== 'GET' || !req.url.endsWith('/'+hash(data))) return res.writeHead(404).end();
+  res.writeHead(200, { 'Content-Type': 'application/epub+zip', 'Content-Length': data.length }).end(data);
+});
+try {
+  const endpoint = await listenLocal(server);
+  desktop.put('Start.md','# Reader\n');
+  const card = ebook => `---\ntype: book\nebook: "[[${ebook}]]"\n---\n`;
+  desktop.put('书.md',card(path));
+  desktop.put('大书.md',card(largePath));
+  desktop.put('群岛.md',card('assets/islands.epub'));
+  desktop.put('assets/islands.epub',fixtureEpub({extraChapters:4}));
+  desktop.put(largePath,large);
+  desktop.json('.team/assets-manifest.json', { version:1, files: { [path]: {sha256:hash(data), size:data.length, mime:'application/epub+zip',uploadedAt:new Date().toISOString(),uploadedBy:'fixture'} }, retired:{} });
+  const { evaluate, send } = await desktop.start({ aiBridgeEnabled:false, lazyAttachments:true, attachmentStorageProvider:'webdav', attachmentWebdavUrl:`${endpoint}/` });
+  assert.equal(await desktop.version(),'1.15.1');
+  const q = selector => `document.querySelector(${JSON.stringify(selector)})`;
+  const root = q('.tc-reader');
+  const v = q('.tc-reader-viewport');
+  const wait = (expr,label) => until(()=>evaluate(expr),label,6500);
+  const click = async selector => {
+    await wait(`Boolean(${q(selector)}?.getClientRects().length)`,selector);
+    await evaluate(`${q(selector)}.click()`);
+  };
+  const button = label => click(`.tc-reader [aria-label="${label}"]:is(button)`);
+  const chapter = text => wait(`${v}?.querySelector('article[data-spine="${text==='海岸'?0:1}"] h1')?.textContent===${JSON.stringify(text)}`,text);
+  const open = async (name='书') => {
+    await evaluate("app.commands.executeCommandById('team-core:open-bookshelf')");
+    await click(`.tc-book[data-path="${name}.md"] .tc-book-title`);
+  };
+  const close = async () => { await button('关闭阅读'); await wait(`!${root}`,'reader closed'); };
+  const key = async (key,code) => {
+    for (const type of ['rawKeyDown','keyUp']) await send('Input.dispatchKeyEvent',{type,key,code:key,windowsVirtualKeyCode:code,nativeVirtualKeyCode:code});
+  };
+  const evidence = async () => {
+    const snapshot = await until(local, 'complete data.json snapshot');
+    const reader = await evaluate(`(()=>{const v=${v};return {mode:${root}?.dataset.mode,text:v?.textContent.slice(0,100),size:v&&[v.clientWidth,v.clientHeight,v.scrollWidth,v.scrollHeight,v.scrollLeft,v.scrollTop],status:${q('.tc-reader-bottom span')}?.textContent}})()`);
+    return {traffic:traffic.slice(),reader,progress:snapshot.readingProgress?.[path],prefs:snapshot.readingPreferences};
+  };
+  const run = async (id,fn) => {
+    await report.test(id,fn,evidence);
+    if (!report.data.cases.at(-1).pass) throw new Error(`Prerequisite failed: ${id}`);
+  };
+  await run('on-demand-epub-and-sanitized-current-chapter',async()=>{
+    assert.equal(existsSync(desktop.path(path)),false);
+    await open(); await chapter('海岸');
+    await wait(`${v}.querySelector('img')?.naturalWidth===1`,'image decoded');
+    assert.equal(traffic.length,1);
+    assert.equal(await evaluate(`${v}.querySelectorAll('article,script,iframe,[onclick]').length`),1);
+    assert.equal(await evaluate(`Boolean(window.badBook)||${v}.textContent.includes('第二章正文')`),false);
+    assert.equal(await evaluate(`app.workspace.activeLeaf.view.locate({spineIndex:0,start:0,end:2})?.toString()`),'海岸');
+    assert.ok(await evaluate(`${v}.scrollWidth > 3*${v}.clientWidth`));
+  });
+  await run('toc-docks-at-pane-breakpoint-and-overlays-in-split-view',async()=>{
+    await evaluate('app.workspace.leftSplit.collapse();app.workspace.rightSplit.collapse()');
+    await wait(`${root}.clientWidth>800`,'wide reader');
+    const toc=q('.tc-reader-toc');
+    const docked=`${v}.getBoundingClientRect().left>=${toc}.getBoundingClientRect().right`;
+    await button('目录');
+    await wait(`${toc}.offsetWidth===250 && ${docked}`,'EPUB dock');
+    report.data.dock=await evaluate(`[${toc},${v}].map(el=>el.getBoundingClientRect().toJSON())`);
+    await desktop.screenshot('v020-epub-toc-dock');
+    try {
+      for (const width of [759,760]) {
+        await evaluate(`${root}.style.width='${width}px'`);
+        await wait(`${root}.clientWidth===${width} && (${docked})===${width>=760}`,`pane width ${width}`);
+        if(width===759) assert.ok(await evaluate(`${v}.clientWidth>650`));
+      }
+    } finally {await evaluate(`${root}.style.removeProperty('width')`);}
+    await button('目录');
+  });
+  await run('mouse-double-click-selects-sentence',async()=>{
+    const point = await evaluate(`(()=>{
+      const p=[...${v}.querySelectorAll('p')].find(p=>p.textContent.includes('灯塔'));
+      const n=p.firstChild, i=n.textContent.indexOf('灯塔');
+      const r=document.createRange();r.setStart(n,i);r.setEnd(n,i+1);
+      const b=r.getBoundingClientRect();return {x:b.x+b.width/2,y:b.y+b.height/2};
+    })()`);
+    for(const clickCount of [1,2]) {
+      for(const type of ['mousePressed','mouseReleased']) await send('Input.dispatchMouseEvent',{type,...point,button:'left',clickCount});
+    }
+    await wait(`getSelection().toString()==='岸边的灯塔照亮了远处的小船，水面上留下长长的倒影。'`,'desktop sentence');
+    await evaluate('getSelection().removeAllRanges()');
+  });
+  await run('keyboard-paging-columns-and-anchor',async()=>{
+    await key('ArrowRight',39); await wait(`${v}.scrollLeft>0`,'forward page');
+    await key('PageUp',33); await wait(`${v}.scrollLeft===0`,'previous page');
+    await button('切换单双栏');
+    assert.equal(await evaluate(`getComputedStyle(${v}.querySelector('article')).columnCount`),'2');
+    await click('.tc-reader-viewport a[href]');
+    await wait(`${v}.scrollLeft > 2*${v}.clientWidth`,'internal anchor');
+    assert.ok(await evaluate(`(()=>{const p=[...${v}.querySelectorAll('p')].find(p=>p.textContent.includes('· 70。'));const r=p.getBoundingClientRect(),b=${v}.getBoundingClientRect();return r.left>=b.left-1&&r.left<b.right})()`));
+  });
+  await run('nested-toc-replaces-chapter',async()=>{
+    await button('目录'); await click('.tc-reader-toc ol ol button'); await chapter('远航');
+    assert.equal(await evaluate(`${v}.querySelectorAll('article').length`),1);
+    assert.equal(await evaluate(`${v}.textContent.includes('第一章正文')`),false);
+    assert.equal(await evaluate(`${v}.scrollLeft`),0);
+    await evaluate(`${v}.dispatchEvent(new WheelEvent('wheel',{deltaY:-100,bubbles:true,cancelable:true}))`); await chapter('海岸');
+    await wait(`Math.abs(${v}.scrollWidth-${v}.clientWidth-${v}.scrollLeft)<2`,'last spread of previous chapter');
+    await button('下一页'); await chapter('远航');
+  });
+  await run('scroll-typography-and-durable-local-progress',async()=>{
+    await button('连续滚动'); await button('排版');
+    for (const [name,value] of [['fontSize',23],['lineHeight',2],['maxWidth',660]]) {
+      await evaluate(`(()=>{const el=${q('.tc-reader-settings [name='+name+']')};el.value='${value}';el.dispatchEvent(new Event('input',{bubbles:true}))})()`);
+    }
+    await button('增大字号');await button('减小字号');await desktop.screenshot('v020-typography');await button('排版');
+    assert.equal(await evaluate(`getComputedStyle(${v}.querySelector('article')).fontSize`),'23px');
+    await wait(`${v}.querySelectorAll('article').length===2`,'previous chapter preloaded');
+    const second=`${v}.querySelector('article[data-spine="1"]')`;
+    await evaluate(`${v}.scrollTop=${second}.offsetTop-100`);await wait(`!!${q('.tc-reader-toc [data-index="0"].is-active')}`,'scroll to first');
+    await evaluate(`${v}.scrollTop=${second}.offsetTop+(${second}.offsetHeight-${v}.clientHeight)*.55`);
+    await wait(`!!${q('.tc-reader-toc [data-index="1"].is-active')}`,'scroll to second');
+    await until(()=>Math.abs(local().readingProgress?.[path]?.ratio-.55)<.01,'progress persisted');
+    for (const label of ['目录','批注','关闭批注']) {
+      await button(label);
+      await wait(`Math.abs((${v}.scrollTop-${second}.offsetTop)/(${second}.offsetHeight-${v}.clientHeight)-.55)<.01`,`${label} preserves chapter position`);
+    }
+    assert.deepEqual(local().readingPreferences,{mode:'scrolled',columns:2,fontSize:23,lineHeight:2,maxWidth:660,pdfZoomMode:'fit',pdfZoom:1,pdfAutoCrop:false,pdfDarkFilter:false});
+    assert.equal(local().readingProgress[path].spineIndex,1);
+    assert.ok(local().readingProgress[path].updatedAt>0);
+    await close();
+  });
+  await run('book-banner-restores-whole-book-progress-and-second-chapter-position',async()=>{
+    await evaluate(`app.workspace.getLeaf('tab').openFile(app.vault.getFileByPath('书.md'))`);
+    const resume='.workspace-leaf.mod-active .tc-book-resume';
+    const progress=local().readingProgress[path];
+    assert.equal(progress.spineCount,2);
+    const pct=Math.round(100*(1+progress.ratio)/2);
+    await wait(`${q(resume)}?.textContent==='继续阅读（上次进度 ${pct}%）'`,'book-wide progress');
+    await click(resume);
+    await chapter('远航');
+    await wait(`Math.abs(${v}.scrollTop/(${v}.scrollHeight-${v}.clientHeight)-.55)<.015`,'banner restored the second chapter position');
+    await close();
+  });
+  await run('reopen-offline-after-plugin-reload',async()=>{
+    await evaluate(`(async()=>{await app.plugins.disablePlugin('team-core');await app.plugins.enablePlugin('team-core')})()`);
+    await open(); await chapter('远航');
+    assert.equal(await evaluate(`${root}.dataset.mode`),'scrolled');
+    await wait(`Math.abs(${v}.scrollTop/(${v}.scrollHeight-${v}.clientHeight)-.55)<.015`,'restored reader ratio');
+    assert.equal(traffic.length,1);
+    await button('上一章'); await chapter('海岸');
+    await button('分页阅读');
+  });
+  await run('390px-touch-toggle-edge-tap-and-swipe',async()=>{
+    try {
+      await evaluate('app.workspace.leftSplit.collapse();app.workspace.rightSplit.collapse()');
+      await send('Emulation.setDeviceMetricsOverride',{width:390,height:800,deviceScaleFactor:1,mobile:false});
+      await send('Emulation.setTouchEmulationEnabled',{enabled:true});
+      await wait(`innerWidth===390 && ${v}.clientWidth>=340`,'immersive narrow reader');
+      const rect = await evaluate(`${v}.getBoundingClientRect().toJSON()`);
+      report.data.narrow = rect;
+      await button('目录');
+      assert.ok(await evaluate(`${v}.clientWidth>=340 && ${q('.tc-reader-toc')}.getBoundingClientRect().right>${v}.getBoundingClientRect().left`));
+      await button('目录');
+      assert.equal(await evaluate(`getComputedStyle(${v}.querySelector('article')).columnCount`),'1');
+      assert.ok(await evaluate(`[...${root}.querySelectorAll('button')].filter(b=>b.getClientRects().length).every(b=>b.offsetWidth>=36&&b.offsetHeight>=36)`));
+      const touch = (type,x) => send('Input.dispatchTouchEvent',{type,touchPoints:x?[{x,y:Math.round(rect.top+rect.height*.58)}]:[]});
+      const tap = async x => { await touch('touchStart',x); await touch('touchEnd'); };
+      await tap(195); await wait(`getComputedStyle(${q('.tc-reader-top')}).visibility==='hidden'`,'hidden tools');
+      const before = await evaluate(`${v}.scrollLeft`);
+      await tap(350); await wait(`getComputedStyle(${q('.tc-reader-top')}).visibility==='visible'`,'right edge restores tools');
+      assert.equal(await evaluate(`${v}.scrollLeft`),before);
+      await touch('touchStart',310); await touch('touchMove',215); await touch('touchMove',80); await touch('touchEnd');
+      await wait(`${v}.scrollLeft>${before}`,'touch swipe');
+      const after = await evaluate(`${v}.scrollLeft`);
+      await tap(40); await wait(`getComputedStyle(${q('.tc-reader-top')}).visibility==='hidden'`,'left edge hides tools');
+      assert.equal(await evaluate(`${v}.scrollLeft`),after);
+      await tap(195); await wait(`getComputedStyle(${q('.tc-reader-top')}).visibility==='visible'`,'restored tools');
+    } finally {
+      await send('Emulation.setTouchEmulationEnabled',{enabled:false});
+      await send('Emulation.clearDeviceMetricsOverride');
+    }
+    await close();
+  });
+  await run('large-offline-epub-and-ncx',async()=>{
+    report.data.rangeProbe = await evaluate(`(async()=>{
+      const url=app.vault.adapter.getResourcePath('${largePath}');
+      const response=await fetch(url,{headers:{Range:'bytes=30-59'},cache:'no-store'});
+      const bytes=new Uint8Array(await response.arrayBuffer());
+      return {status:response.status,range:response.headers.get('content-range'),size:bytes.length,bytes:[...bytes.slice(0,30)]};
+    })()`);
+    assert.equal(report.data.rangeProbe.size,30);
+    assert.deepEqual(report.data.rangeProbe.bytes,[...large.slice(30,60)]);
+    await open('大书'); await chapter('海岸'); await button('目录');
+    assert.equal(await evaluate(`${q('.tc-reader-toc ol ol button')}.textContent`),'第二节');
+    await click('.tc-reader-toc ol ol button'); await chapter('远航');
+    await close();
+    assert.equal(traffic.length,1);
+    assert.equal(readFileSync(desktop.path('书.md'),'utf8'),card(path));
+  });
+  await run('six-chapter-scroll-window-releases-distant-content',async()=>{
+    await open('群岛');await chapter('海岸');await button('连续滚动');
+    const article=index=>`${v}.querySelector('article[data-spine="${index}"]')`;
+    for(const i of [1,2,3,4,5,4,3,2,1,0]){
+      const forward=await evaluate(`Number(${q('.tc-reader-bottom span')}.textContent.match(/\\d+/)[0])<=${i}`);
+      await evaluate(`${v}.scrollTop=${forward?`${v}.scrollHeight`:'0'}`);
+      await wait(`!!${article(i)}`,`preload ${i}`);
+      await evaluate(`${v}.scrollTop=${article(i)}.offsetTop+70`);
+      await wait(`${q('.tc-reader-bottom span')}.textContent.startsWith('第 ${i+1} / 6') && Math.abs(${v}.scrollTop-${article(i)}.offsetTop-70)<2`,`anchor ${i}`);
+      assert.ok(await evaluate(`[...${v}.querySelectorAll('article')].every(a=>Math.abs(Number(a.dataset.spine)-${i})<=1)`));
+    }
+    await close();
+  });
+  assert.deepEqual(desktop.consoleMessages,[]);
+} catch (error) { report.error(error); }
+finally { await report.finish(desktop); server.closeAllConnections(); server.close(); }

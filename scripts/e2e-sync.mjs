@@ -295,6 +295,55 @@ try {
     assert.equal(read(privateFile), secretBody);
     assert.doesNotMatch(tree(remote), /Secret\.md/);
   });
+  await run('undo-public-edit-and-create-delete-without-sync',async rows=>{
+    const before=head(remote), original=read(issue);
+    const stateIs=state=>until(async()=> (await snapshot()).state===state,state);
+    await write(issue,original+'temporary');
+    await stateIs('local-changes');
+    await write(issue,original);
+    await stateIs('synced');
+    assert.deepEqual((await snapshot()).pendingFiles,[]);
+    await write('Temporary.md','temporary');
+    await stateIs('local-changes');
+    await evaluate(`app.vault.delete(app.vault.getFileByPath('Temporary.md'))`);
+    await stateIs('synced');
+    assert.deepEqual((await snapshot()).localChangeAreas,[]);
+    assert.equal(await evaluate(`(${p}.teamCoreSettings.pendingDeletionPaths??[]).includes('Temporary.md')`),false);
+    assert.equal(head(remote),before);
+    assert.ok(!rows().some(row=>row.path.endsWith('/git-receive-pack')));
+  });
+  await run('undo-private-edit-and-create-delete-without-sync',async rows=>{
+    const previous=await evaluate(`(async()=>{
+      const s=${p}.teamCoreSettings;
+      const initial={privateSyncState:s.privateSyncState,privateSyncEnabled:s.privateSyncEnabled,privateSyncWithTeam:s.privateSyncWithTeam};
+      const bytes=await app.vault.adapter.readBinary(${JSON.stringify(privateFile)});
+      const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),v=>v.toString(16).padStart(2,'0')).join('');
+      s.privateSyncState={version:1,baselineEstablished:true,entries:{'Secret.md':{sha256:hash,size:bytes.byteLength,updatedAt:1}},pendingPaths:[]};
+      s.privateSyncEnabled=true;
+      s.privateSyncWithTeam=false;
+      const coordinator=${sync};
+      coordinator.privateFullScanPending=false;
+      coordinator.privateSyncDirty=false;
+      return initial;
+    })()`);
+    try {
+      const stateIs=state=>until(async()=> (await snapshot()).state===state,state);
+      await write(privateFile,secretBody+'temporary');
+      await stateIs('local-changes');
+      await write(privateFile,secretBody);
+      await stateIs('synced');
+      await write('私人笔记/Temporary.md','temporary');
+      await stateIs('local-changes');
+      await evaluate(`app.vault.delete(app.vault.getFileByPath('私人笔记/Temporary.md'))`);
+      await stateIs('synced');
+      assert.deepEqual(await evaluate(`${p}.teamCoreSettings.privateSyncState.pendingPaths`),[]);
+      assert.deepEqual((await snapshot()).localChangeAreas,[]);
+      assert.equal(read(privateFile),secretBody);
+      assert.ok(!rows().some(row=>row.method==='PUT'||row.path.endsWith('/git-receive-pack')));
+    } finally {
+      await evaluate(`(async()=>{const s=${p}.teamCoreSettings;Object.assign(s,${JSON.stringify(previous)});${sync}.privateFullScanPending=s.privateSyncState.baselineEstablished!==true;${sync}.privateSyncDirty=${sync}.privateFullScanPending;await ${p}.saveSettings()})()`);
+    }
+  });
   await run('automatic-sync-pulls-remote-commit-while-idle', async () => {
     const writer = join(root, 'writer');
     git(root, 'clone', remote, writer);

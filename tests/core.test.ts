@@ -814,6 +814,123 @@ describe("private-note synchronization", () => {
     }
   });
 
+  it("bounds full and incremental scans, uploads and staged downloads to four small files or one large file", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-private-pool-"));
+    try {
+      const source = new NodeVault(join(root, "source"));
+      const target = new NodeVault(join(root, "target"));
+      const remote = new ChunkingPrivateRemote();
+      const sync = new PrivateNotesSynchronizer(settings({ privateSyncEnabled: true }), logger, remote);
+      const paths = Array.from({ length: 9 }, (_, i) => `${i}.md`);
+      const large = new Uint8Array(8 * 1024 * 1024 + 1).fill(7);
+      for (const path of paths) await source.write(`私人笔记/${path}`, encode(path));
+      for (const path of ["a.pdf", "b.pdf"]) await source.write(`私人笔记/${path}`, large.buffer);
+
+      // Yield one turn inside each operation so overlap is observable without timing thresholds.
+      const peak = { scan: 0, stat: 0, upload: 0, download: 0, large: 0 };
+      let active = 0;
+      let exclusive = false;
+      const track = async <T>(kind: keyof typeof peak, run: () => Promise<T>): Promise<T> => {
+        expect(exclusive).toBe(false);
+        if (kind === "large") {
+          expect(active).toBe(0);
+          exclusive = true;
+        }
+        active++;
+        peak[kind] = Math.max(peak[kind], active);
+        try {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          return await run();
+        } finally {
+          active--;
+          if (kind === "large") exclusive = false;
+        }
+      };
+      const stat = source.stat.bind(source);
+      const chunks = source.readInChunks.bind(source);
+      const write = remote.write.bind(remote);
+      const read = remote.read.bind(remote);
+      const upload = remote.writeFromChunks.bind(remote);
+      const download = remote.readInChunks.bind(remote);
+      let scanning = true;
+      let streaming = false;
+      vi.spyOn(source, "stat").mockImplementation(path => scanning ? track("stat", () => stat(path)) : stat(path));
+      vi.spyOn(source, "readInChunks").mockImplementation((path, size, sink) => streaming ? chunks(path, size, sink)
+        : track(size === large.length ? "large" : "scan", () => chunks(path, size, sink)));
+      vi.spyOn(remote, "write").mockImplementation((path, data) => track("upload", () => write(path, data)));
+      vi.spyOn(remote, "read").mockImplementation(path => path.endsWith("index.json") || streaming ? read(path) : track("download", () => read(path)));
+      vi.spyOn(remote, "writeFromChunks").mockImplementation((...args) => track("large", async () => {
+        streaming = true;
+        try { await upload(...args); } finally { streaming = false; }
+      }));
+      vi.spyOn(remote, "readInChunks").mockImplementation((...args) => track("large", async () => {
+        streaming = true;
+        try { await download(...args); } finally { streaming = false; }
+      }));
+      const progress: number[] = [];
+      const uploaded = await sync.sync(source, { version: 1, entries: {} }, n => progress.push(n));
+      expect(uploaded.uploaded).toBe(11);
+      expect(progress).toEqual(Array.from({ length: 12 }, (_, i) => i + 1));
+      expect(peak.stat).toBe(4);
+      expect(peak.upload).toBe(4);
+      expect(remote.writeFromChunks).toHaveBeenCalledTimes(2);
+      scanning = false;
+      peak.scan = 0;
+      await sync.sync(source, { ...uploaded.state, pendingPaths: Object.keys(uploaded.state.entries) });
+      expect(peak.scan).toBe(4);
+      const pulled = await sync.pull(target, { version: 1, entries: {} });
+      expect(pulled.downloaded).toBe(11);
+      expect(peak.download).toBe(4);
+      expect(remote.readInChunks).toHaveBeenCalledTimes(2);
+      expect(peak.large).toBe(1);
+      expect(await sha256Hex(await target.read("私人笔记/b.pdf"))).toBe(await sha256Hex(large.buffer));
+    } finally { await rm(root, { recursive: true, force: true }); }
+  }, 20000);
+
+  it.each(["upload", "download"])("stops queued %s work, drains active workers and keeps the first failure before CAS", async phase => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-private-stop-"));
+    try {
+      const remote = new MemoryPrivateRemote();
+      const sync = new PrivateNotesSynchronizer(settings({ privateSyncEnabled: true }), logger, remote);
+      const source = new NodeVault(join(root, "source"));
+      const target = new NodeVault(join(root, "target"));
+      for (let i = 0; i < 10; i++) await source.write(`私人笔记/${i}.md`, encode(String(i)));
+      if (phase === "download") {
+        await sync.sync(source, { version: 1, entries: {} });
+        await target.write("私人笔记/local.md", encode("unpublished"));
+      }
+      const vault = phase === "upload" ? source : target;
+      const index = vi.spyOn(remote, "writeIndex");
+      const write = vi.spyOn(remote, "write");
+      const first = new Error("first transfer failed");
+      let started = 0, finished = 0;
+      let release!: () => void;
+      const ready = new Promise<void>(resolve => { release = resolve; });
+      const fail = async (): Promise<never> => {
+        const id = ++started;
+        if (id === 4) release();
+        await ready;
+        if (id !== 1) await new Promise<void>(resolve => setImmediate(resolve));
+        finished++;
+        throw id === 1 ? first : new Error("later failure");
+      };
+      if (phase === "upload") write.mockImplementation(fail);
+      else {
+        const read = remote.read.bind(remote);
+        vi.spyOn(remote, "read").mockImplementation(path => path.endsWith("index.json") ? read(path) : fail());
+      }
+      await expect(sync.sync(vault, { version: 1, entries: {} })).rejects.toBe(first);
+      expect(started).toBe(4);
+      expect(finished).toBe(4);
+      expect(index).not.toHaveBeenCalled();
+      expect(await vault.exists("private-sync-transaction.json")).toBe(false);
+      if (phase === "download") {
+        expect(write).not.toHaveBeenCalled();
+        expect(await target.exists("私人笔记/0.md")).toBe(false);
+      }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it("uploads a large private local file through bounded chunks", async () => {
     const root = await mkdtemp(join(tmpdir(), "team-core-private-large-upload-"));
     try {
@@ -1582,6 +1699,30 @@ describe("manifest and vault path rules", () => {
     ].join("\n"));
   });
 
+  it("moves a screenshot only on publication and restores the private annotation path on retraction", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-clip-"));
+    try {
+      const vault = new NodeVault(root);
+      const data = encode("crop bytes");
+      const hash = await sha256Hex(data);
+      const clip = `私人笔记/读书批注/assets/${hash}.png`;
+      const target = assetPathForHash(hash,"png");
+      const priv = "私人笔记/读书批注/A.md", pub = "书库/批注/A.md";
+      const md = `![[${clip}]]`;
+      await vault.write(clip,data);
+      expect(isManagedPath(clip,".obsidian")).toBe(false);
+      expect(collectPrivateAttachmentReferences(md,pub)).toEqual([clip]);
+      const shared = await planPrivateDraftPublication(vault,md,priv,pub,[{path:"私人笔记/读书批注/B.md",content:md}]);
+      expect(shared.markdown).toBe(`![[${target}]]`);
+      expect(shared.attachments[0]).toMatchObject({sourcePath:clip,targetPath:target,removeSource:false});
+      expect(await vault.exists(target)).toBe(false);
+      await vault.write(target,data);
+      const withdrawn=await planPublicNotePrivatization(vault,shared.markdown,pub,priv,[]);
+      expect(withdrawn.markdown).toBe(md);
+      expect(withdrawn.attachments[0]).toMatchObject({targetPath:clip,createTarget:false,removeSource:true});
+    } finally { await rm(root,{recursive:true,force:true}); }
+  });
+
   it("plans private draft publication without breaking attachments shared by other drafts", async () => {
     const root = await mkdtemp(join(tmpdir(), "team-core-private-publication-"));
     try {
@@ -2241,6 +2382,11 @@ describe("Git repository adapter", () => {
         getMarkdownFiles: () => [...files.values()].filter((file) => file.extension === "md"),
         read: async (file: TFile) => decode(await vault.read(file.path)),
         modify: (file: TFile, content: string) => vault.write(file.path, encode(content)),
+        process: async (file: TFile, update: (content: string) => string) => {
+          const next = update(decode(await vault.read(file.path)));
+          await vault.write(file.path, encode(next));
+          return next;
+        },
         createBinary: async (path: string, data: ArrayBuffer) => {
           await vault.write(path, data);
           return addFile(path, data.byteLength);

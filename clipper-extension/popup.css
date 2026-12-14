@@ -28,6 +28,11 @@ body {
   padding: 12px 14px 14px;
 }
 
+#clipPanel.is-book .mode-field,
+#clipPanel.is-book .check-row:has(#downloadImagesChk) {
+  display: none;
+}
+
 .header {
   display: flex;
   align-items: center;

@@ -379,6 +379,45 @@
     return extractJsonLdDate(doc);
   }
 
+  function doubanBook(doc, urlStr) {
+    const url = new URL(urlStr);
+    if (url.hostname !== "book.douban.com" || !/^\/subject\/\d+\/?$/.test(url.pathname)) return;
+    const meta = key => doc.querySelector(`meta[property="${key}"]`)?.getAttribute("content")?.trim() || "";
+    const title = (queryFirstText(doc, ['h1 [property="v:itemreviewed"]', 'h1 [property="v:summary"]']) ||
+      meta("og:title") || doc.querySelector("h1")?.textContent || "").replace(/\s*\(豆瓣\)\s*$/, "").trim();
+    const info = doc.querySelector("#info");
+    if (!title || (!info && meta("og:type") !== "book" && !meta("book:isbn"))) return;
+    // Douban uses both wrapped label rows and bare text separated by <br>.
+    const rows = new Map();
+    if (info) {
+      const copy = info.cloneNode(true);
+      for (const br of copy.querySelectorAll("br")) br.replaceWith("\u001e");
+      for (const row of copy.textContent.split("\u001e")) {
+        const match = /^\s*(作者|出版社|ISBN|分类)\s*[:：](.+)/i.exec(row.replace(/\s+/g, " "));
+        if (match) rows.set(match[1].toUpperCase(), match[2].trim());
+      }
+    }
+    const unique = values => [...new Set(values.map(s => s.trim()).filter(Boolean))];
+    let authors = unique((rows.get("作者") || "").split(/\s*\/\s*|、/));
+    if (!authors.length) authors = unique(Array.from(doc.querySelectorAll('meta[property="book:author"]'), el => el.content || ""));
+    if (!authors.length) authors = unique(Array.from(doc.querySelectorAll('#info a[href*="/author/"], #info a[href*="/person/"]'), el => el.textContent));
+    const categories = unique([...Array.from(doc.querySelectorAll('#db-tags-section a.tag, #db-tags-section a[href*="/tag/"], .subject-tags a.tag'), el => el.textContent),
+      ...(rows.get("分类") || meta("book:tag")).split(/[,，、/]/)]);
+    const image = doc.querySelector("#mainpic img");
+    const raw = meta("og:image") || image?.getAttribute("data-src") || image?.getAttribute("src");
+    let coverUrl = "";
+    if (raw) {
+      try {
+        const cover = new URL(raw, url);
+        if (/^https?:$/.test(cover.protocol)) coverUrl = cover.href;
+      } catch { /* Cover is optional. */ }
+    }
+    const rating = Number(queryFirstText(doc, ['#interest_sectl .rating_num', '[property="v:average"]', '.rating_num']) || meta("v:average"));
+    return { title, authors, coverUrl, categories, isbn: rows.get("ISBN") || meta("book:isbn"),
+      ...(rating > 0 && rating <= 10 ? { rating } : {}),
+      publisher: rows.get("出版社") || meta("book:publisher"), sourceUrl: url.origin + url.pathname };
+  }
+
   function pickSiteMeta(doc, urlStr, win) {
     const adapter = pickAdapter(urlStr);
     let host = "";
@@ -399,10 +438,12 @@
       doc.querySelector('meta[name="author"]')?.getAttribute("content")?.trim() ||
       "";
     const publishedAt = extractPublishedAt(doc, adapter);
+    const bookMeta = host === "book.douban.com" && doubanBook(doc, urlStr);
     const selection = win?.getSelection?.();
     const hasSelection = Boolean(selection && !selection.isCollapsed && selection.toString().trim().length > 0);
     return {
       adapterId: adapter.id,
+      ...(bookMeta ? { bookMeta } : {}),
       title: cleanedTitle,
       url: cleanUrl(urlStr),
       siteName: adapter.name || ogSite || host,
@@ -985,6 +1026,12 @@
     const { mode = "article", downloadImages = true, win } = options;
     const adapter = pickAdapter(urlStr);
     const meta = pickSiteMeta(doc, urlStr, win);
+    if (options.bookCard && meta.bookMeta) {
+      const intro = doc.querySelector("#link-report .all .intro") || doc.querySelector("#link-report .intro") || doc.querySelector("#link-report");
+      const paragraphs = Array.from(intro?.querySelectorAll("p") || [], p => p.textContent.trim()).filter(Boolean);
+      const markdown = paragraphs.join("\n\n") || intro?.textContent.trim() || doc.querySelector('meta[name="description"]')?.content || "";
+      return { ...meta, markdown, imageUrls: [] };
+    }
     const noiseList = [...COMMON_NOISE_SELECTORS, ...(adapter.noiseSelectors || [])];
     const state = {
       baseUrl: urlStr,
@@ -1007,6 +1054,7 @@
       }
     }
 
+    if (mode === "selection" && !markdown) throw new Error("未检测到可剪藏的选区，请重新选择正文");
     if (!markdown) {
       if (adapter.isBilibiliVideo) {
         markdown = extractBilibiliVideo(doc, meta, state);

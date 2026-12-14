@@ -15,6 +15,7 @@ export const desktopOptions = {
   obsidian: { type: 'string' },
   'temp-root': { type: 'string' },
   report: { type: 'string' },
+  screenshots: { type: 'boolean' },
   'allow-desktop': { type: 'boolean' },
   keep: { type: 'boolean' },
   help: { type: 'boolean' },
@@ -242,6 +243,15 @@ export function createDesktop(options, name) {
     })()`);
     return cdp;
   }
+  async function screenshot(name) {
+    if (!options.screenshots) return;
+    assert.match(name,/^[a-z0-9-]+$/);
+    const dir = join(repo,'.e2e-reports','screenshots');
+    mkdirSync(dir,{recursive:true});
+    await cdp.evaluate(`document.fonts.ready.then(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true)))))`);
+    const {data} = await cdp.send('Page.captureScreenshot',{format:'png',fromSurface:true});
+    writeFileSync(join(dir,`${name}.png`),Buffer.from(data,'base64'));
+  }
   async function close() {
     if (cdp) await bounded(cdp.send('Browser.close').catch(() => {}), 1000);
     for (const socket of sockets) socket.close();
@@ -254,7 +264,7 @@ export function createDesktop(options, name) {
     else rmSync(base, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 });
   }
   return {
-    vault, path, put, json, start, attach, close, runtimeExceptions, consoleMessages,
+    vault, path, put, json, start, attach, close, screenshot, runtimeExceptions, consoleMessages,
     listPages: () => localGet('/json/list'),
     version: () => cdp?.evaluate(`document.title.match(/\\bObsidian\\s+([\\d.]+)/i)?.[1] ?? null`),
     notices: () => cdp?.evaluate('globalThis.__teamCoreE2eNotices ?? []'),

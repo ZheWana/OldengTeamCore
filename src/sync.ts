@@ -4,6 +4,7 @@ import { ensureAgentsGuide, readTeamAgentsRules, writeTeamAgentsRules } from "./
 import { createDesktopHookChmod, ensureGitCliGuardHooks } from "./git-guard";
 import { formatSyncGuardError, validatePublicChangesBeforeCommit } from "./sync-guard";
 import { sha256Hex } from "./crypto";
+import { metadataOnlyEbook } from "./book-index";
 import { GitRepository, type ConflictEditorSession, type ConflictResolution, type PublicWorktreeChange } from "./git";
 import { assertRemoteAdminPermission } from "./inbox-pull";
 import { PluginLogger } from "./logger";
@@ -160,7 +161,8 @@ export class SyncCoordinator {
   private hasPublicStagedChanges = false;
   /** Latest immediate public-index write, awaited by an explicit manual sync. */
   private publicStagePersistence: Promise<void> = Promise.resolve();
-  private publicStateCheckGeneration = 0;
+  private localCheckGeneration = 0;
+  private localCheckTimer: number | undefined;
   private privateSyncDirty = false;
   /** Persisted, generation-aware private-note event journal. */
   private privatePendingPaths = new Set<string>();
@@ -222,7 +224,9 @@ export class SyncCoordinator {
   }
 
   start(): void {
-    this.stop();
+    // Persisting event journals calls start() too. Keep the local check alive
+    // across settings saves, including saves made by the check itself.
+    this.clearSyncTimers();
     const settings = this.settings();
     const pollGeneration = ++this.sharedPluginPollGeneration;
     void this.initializeSharedPluginPoll(pollGeneration);
@@ -231,6 +235,13 @@ export class SyncCoordinator {
   }
 
   stop(): void {
+    this.localCheckGeneration++;
+    if (this.localCheckTimer !== undefined) window.clearTimeout(this.localCheckTimer);
+    this.localCheckTimer = undefined;
+    this.clearSyncTimers();
+  }
+
+  private clearSyncTimers(): void {
     if (this.debounceTimer !== undefined) window.clearTimeout(this.debounceTimer);
     if (this.sharedPluginPollTimer !== undefined) window.clearInterval(this.sharedPluginPollTimer);
     this.debounceTimer = undefined;
@@ -399,6 +410,7 @@ export class SyncCoordinator {
   private stagePublicEvent(path: string): void {
     const normalized = normalizeVaultPath(path);
     if (!normalized) return;
+    this.localCheckGeneration++;
     const task = this.runExclusive(async () => {
       const vault = this.createVault();
       this.sharedPluginIds = await readSharedPluginIds(vault, this.app.vault.configDir);
@@ -408,7 +420,7 @@ export class SyncCoordinator {
       return git.hasStagedPublicChanges();
     }).then((hasStagedChanges) => {
       this.hasPublicStagedChanges = hasStagedChanges;
-      if (hasStagedChanges && this.state !== "syncing" && this.state !== "conflict") this.setState("local-changes");
+      if ((hasStagedChanges || this.pendingFiles.size) && this.state !== "syncing" && this.state !== "conflict" && this.state !== "uninitialized") this.setState("local-changes");
       this.scheduleSync();
     }).catch((error) => {
       const message = error instanceof Error ? error.message : String(error);
@@ -679,8 +691,12 @@ export class SyncCoordinator {
   }
 
   private scheduleSync(): void {
-    const generation = ++this.publicStateCheckGeneration;
-    void this.refreshPublicEventState(generation);
+    const generation = ++this.localCheckGeneration;
+    if (this.localCheckTimer !== undefined) window.clearTimeout(this.localCheckTimer);
+    this.localCheckTimer = window.setTimeout(() => {
+      this.localCheckTimer = undefined;
+      void this.recheckLocalChanges(generation);
+    }, 800);
     this.armAutomaticSyncTimer();
   }
 
@@ -695,25 +711,57 @@ export class SyncCoordinator {
     this.debounceTimer = window.setTimeout(() => void this.flushDebounce(), this.settings().autoSyncIdleMs);
   }
 
-  /** Keep the public status bar strictly aligned with an event-scoped Git read. */
-  private async refreshPublicEventState(generation: number): Promise<void> {
-    const paths = [...this.pendingFiles];
-    if (!paths.length || this.state === "uninitialized") return;
+  /** Only event paths are eligible. The staged journal also covers unrelated public changes. */
+  private async recheckLocalChanges(generation: number): Promise<void> {
+    const current = () => generation === this.localCheckGeneration && this.state === "local-changes" && this.activeSyncRunId === undefined;
+    if (!current()) return;
     try {
-      const vault = this.createVault();
-      const git = this.createRepository(vault);
-      if (!(await git.exists()) || generation !== this.publicStateCheckGeneration) return;
-      const hasGitChanges = await git.hasManagedPathChanges(paths);
-      if (generation !== this.publicStateCheckGeneration || this.state === "conflict" || this.state === "syncing" || this.state === "error" || this.state === "offline") return;
-      if (hasGitChanges) {
-        this.setState("local-changes");
-      } else if (!this.recoveryCommitPending && !(this.privateSyncDirty && this.settings().privateSyncEnabled)) {
-        this.setState("synced");
-      }
+      await this.runExclusive(async () => {
+        await this.privateStatePersistence;
+        if (!current()) return;
+        const vault = this.createVault();
+        const settings = this.settings();
+        const baseline = settings.privateSyncState;
+        const paths = [...this.pendingFiles];
+        let publicClean = false;
+        if (paths.length) {
+          const git = this.createRepository(vault);
+          publicClean = await git.exists() && !await git.hasManagedPathChanges(paths);
+        }
+        const restored = new Set<string>();
+        if (settings.privateSyncEnabled && baseline.baselineEstablished && !this.privateFullScanPending) {
+          for (const path of this.privatePendingPaths) {
+            if (!current()) return;
+            const previous = baseline.entries[path];
+            const fullPath = `${PRIVATE_FOLDER}/${path}`;
+            const stat = await vault.stat(fullPath);
+            if (!stat) {
+              if (!previous || previous.deletedAt) restored.add(path);
+            } else if (stat.type === "file" && !previous?.deletedAt && previous?.sha256 && stat.size === previous.size
+              && await this.hashLocalAttachment(vault, fullPath, stat.size) === previous.sha256) {
+              restored.add(path);
+            }
+          }
+        }
+        if (!current() || baseline !== this.settings().privateSyncState) return;
+        if (restored.size) {
+          const pendingPaths = [...this.privatePendingPaths].filter(path => !restored.has(path)).sort();
+          await this.persistPrivateSyncState({ ...baseline, pendingPaths });
+          if (!current()) return;
+          for (const path of restored) this.privatePendingPaths.delete(path);
+          this.privateSyncDirty = this.privatePendingPaths.size > 0 || this.privateFullScanPending;
+        }
+        if (publicClean) {
+          for (const path of paths) this.pendingFiles.delete(path);
+          await this.discardPendingDeletionPaths(paths);
+        }
+        if (!current()) return;
+        const snapshot = this.snapshot();
+        if (!snapshot.localChangeAreas?.length) this.setState("synced");
+        else if (publicClean || restored.size) this.callbacks.onSnapshot(snapshot);
+      });
     } catch (error) {
-      // A background state probe must not turn a save event into a visible
-      // synchronization failure. The explicit sync path will report errors.
-      this.logger.debug("Unable to refresh event-scoped Git state", { error: String(error) });
+      this.logger.debug("Unable to recheck pending local changes", { error: String(error) });
     }
   }
 
@@ -723,13 +771,8 @@ export class SyncCoordinator {
       this.privateSyncDirty = false;
       return;
     }
-    if (settings.privateSyncWithTeam) {
-      if (this.state !== "conflict") this.setState("local-changes");
-      this.scheduleSync();
-      return;
-    }
-    if (this.state !== "conflict") this.setState("local-changes");
-    this.armAutomaticSyncTimer();
+    if (this.state !== "conflict" && this.state !== "syncing") this.setState("local-changes");
+    this.scheduleSync();
   }
 
   private privateRelativePath(path: string): string {
@@ -792,12 +835,16 @@ export class SyncCoordinator {
     }
   }
 
-  async runManual(): Promise<void> {
+  async awaitStaging(): Promise<void> {
     while (true) {
       const staging = this.publicStagePersistence;
       await staging;
       if (staging === this.publicStagePersistence) break;
     }
+  }
+
+  async runManual(): Promise<void> {
+    await this.awaitStaging();
     this.logger.debug("Manual synchronization requested", {
       state: this.state,
       pendingFiles: this.pendingFiles.size,
@@ -2468,7 +2515,12 @@ export class SyncCoordinator {
         this.assertStableNoteMove(file, currentPath, moveRevision);
         this.internalMarkdownWrites.add(currentPath);
         try {
-          await this.app.vault.modify(currentFile, plan.markdown);
+          const updated = plan.markdown;
+          await this.app.vault.process(currentFile, current => {
+            this.assertStableNoteMove(file, currentPath, moveRevision);
+            if (current !== originalMarkdown) throw new Error("笔记在附件迁移期间被编辑，请重试");
+            return updated;
+          });
           noteUpdated = true;
         } finally {
           this.internalMarkdownWrites.delete(currentPath);
@@ -2800,6 +2852,24 @@ export class SyncCoordinator {
       ? repairMovedAttachmentLinks(current, from, to, missing) : current);
   }
 
+  /** Fetch only the requested cover or book; browsing never prefetches ebooks. */
+  async ensurePublicAsset(path: string): Promise<void> {
+    if (!isAssetPath(path) || normalizeVaultPath(path) !== path) return;
+    await this.runExclusive(async () => {
+      const vault = this.createVault();
+      if (await vault.exists(path)) return;
+      const manifest = await readManifest(vault);
+      if (!manifest.files[path]) throw new Error(`未找到附件：${path}`);
+      try {
+        await this.materializeRemoteAttachments(createEmptyManifest(), manifest, { targetPaths: new Set([path]), deferRetryableFailures: true });
+        if (!(await vault.exists(path))) throw new Error(this.remoteAttachmentIssues.get(path) ?? `附件不可用：${path}`);
+      } finally {
+        this.progress = undefined;
+        this.callbacks.onSnapshot(this.snapshot());
+      }
+    });
+  }
+
   async ensureAttachmentsForFile(file: TFile): Promise<void> {
     if (file.extension !== "md") return;
     await this.runExclusive(() => this.ensureActiveNoteAttachments(file)).catch((error: unknown) => {
@@ -2815,10 +2885,11 @@ export class SyncCoordinator {
     const content = await this.app.vault.cachedRead(file);
     if (file.path !== sourcePath) return;
     const resolve = (target: string) => this.app.metadataCache?.getFirstLinkpathDest?.(target, sourcePath)?.path;
-    const refs = collectManifestAttachmentReferences(content, sourcePath, (path) => path in manifest.files,
+    const references = (text: string) => collectManifestAttachmentReferences(text, sourcePath, (path) => path in manifest.files,
       (target, path) => !resolve(target) || resolve(target) === path, resolve);
+    const deferred = this.settings().lazyAttachments ? metadataOnlyEbook(content, sourcePath, resolve, references) : undefined;
     const needed = new Set<string>();
-    for (const path of refs) if ((await vault.stat(path))?.type !== "file") needed.add(path);
+    for (const path of references(content)) if (path !== deferred && (await vault.stat(path))?.type !== "file") needed.add(path);
     if (!needed.size) return;
     try {
       await this.materializeRemoteAttachments(createEmptyManifest(), manifest, { targetPaths: needed, deferRetryableFailures: true });
