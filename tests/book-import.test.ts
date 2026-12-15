@@ -1,13 +1,65 @@
-import { describe, expect, it } from "vitest";
-import { validateFile } from "../src/book-library";
-import { ebookTitleMatches } from "../src/book-title";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { DOMParser } from "linkedom";
+import { zipSync } from "fflate/browser";
+import type { App } from "obsidian";
+import { fixtureEpub } from "../scripts/e2e/epub-fixture.mjs";
+import { BookLibrary, validateFile } from "../src/book-library";
+import { ebookTitleMatches, safeBookTitle } from "../src/book-title";
+import { ReadingState } from "../src/reading-state";
+import { SerializedPluginData } from "../src/persistence";
+
+const getDocument=vi.hoisted(()=>vi.fn());
+vi.mock("obsidian",async original=>({...await original<object>(),loadPdfJs:async()=>({getDocument})}));
+afterEach(()=>{vi.unstubAllGlobals();getDocument.mockReset();});
 
 describe("ebook import guards", () => {
   it.each([["a.pdf", "PK\x03\x04"], ["a.epub", "%PDF-"], ["a.pdf", "%PDF"], ["a.epub", "PK\x05\x06"]])("rejects incorrect headers for %s", async (name, data) => {
     await expect(validateFile(new File([data], name), "ebook")).rejects.toThrow(/不是有效的 (PDF|EPUB)/);
   });
-  it.each([["a.PDF", "%PDF-1.7"], ["a.EPUB", "PK\x03\x04abc"]])("accepts the header of %s", async (name, data) => {
-    await validateFile(new File([data], name), "ebook");
+  it.each(["a.pdf","a.epub"])("rejects empty %s",async name=>{
+    await expect(validateFile(new File([],name),"ebook")).rejects.toThrow("非空");
+  });
+  it("checks the EPUB container and spine, not just the ZIP magic",async()=>{
+    vi.stubGlobal("DOMParser",DOMParser);
+    const zip=zipSync({"story.txt":new Uint8Array([1])});
+    await expect(validateFile(new File([zip],"fake.epub"),"ebook")).rejects.toThrow(/EPUB.*container.xml/);
+    await expect(validateFile(new File([fixtureEpub({opf:false})],"fake.epub"),"ebook")).rejects.toThrow(/EPUB/);
+    await validateFile(new File([fixtureEpub()],"book.EPUB"),"ebook");
+  });
+  it("rejects truncated PDFs before loading a worker",async()=>{
+    await expect(validateFile(new File(["%PDF-1.7"],"a.pdf"),"ebook")).rejects.toThrow("不完整");
+    expect(getDocument).not.toHaveBeenCalled();
+  });
+  it.each([["PasswordException","加密"],["InvalidPDFException","损坏"]])("localizes %s and releases the loading task",async(name,message)=>{
+    const destroy=vi.fn(async()=>undefined);
+    getDocument.mockImplementation(()=>({promise:Promise.reject(Object.assign(new Error("bad"),{name})),destroy}));
+    await expect(validateFile(new File(["%PDF-1.7\nstartxref\n123\n%%EOF"],"a.PDF"),"ebook")).rejects.toThrow(message);
+    expect(destroy).toHaveBeenCalledOnce();
+  });
+  it.each(["[书]#^|\\/:*?\"<>","书📚".repeat(200),"#[]^|/**?"])("creates a bounded, link-safe title for %s",raw=>{
+    const title=safeBookTitle(raw);
+    expect(title).toMatch(/\p{L}/u);expect(title).not.toMatch(/[\\/:*?"<>|#^[\]�]/);
+    expect(new TextEncoder().encode(title).length).toBeLessThanOrEqual(160);
+  });
+  it.each([true,false])("rejects same-title moves before touching either scope: private=%s",async personal=>{
+    const card={path:(personal?"私人笔记/":"")+"书库/A.md",basename:"A"};
+    const other={path:(personal?"":"私人笔记/")+"书库/B.md"};
+    const renameFile=vi.fn(),staged=vi.fn();
+    const app={vault:{configDir:".obsidian",getFileByPath:()=>card,getAbstractFileByPath:()=>null,getMarkdownFiles:()=>[card,other]},metadataCache:{getFileCache:()=>({frontmatter:{type:"book",title:"同一本书"}})},fileManager:{renameFile}} as unknown as App;
+    const lib=new BookLibrary(app,()=>"Alice",vi.fn(),staged,new ReadingState({},new SerializedPluginData({},vi.fn())));
+    await expect(lib.move(card.path)).rejects.toThrow(/书架已有同名书籍/);
+    expect(renameFile).not.toHaveBeenCalled();expect(staged).not.toHaveBeenCalled();
+  });
+  it("moves progress three times, keeping old progress only for a shared source",async()=>{
+    const save=vi.fn(),state=new ReadingState({},new SerializedPluginData({},save));
+    const a="私人笔记/assets/a.pdf",b="assets/a.pdf";
+    await state.savePdf(a,6,.4,12);
+    for(const [from,to] of [[a,b],[b,a],[a,b]]) {
+      await state.relocate(from,to,false);
+      expect(state.get(to)).toMatchObject({page:6,pageCount:12,ratio:.4});expect(state.get(from)).toBeUndefined();
+    }
+    await state.relocate(b,a,true);expect(state.get(a)).toEqual(state.get(b));
+    expect(save).toHaveBeenLastCalledWith({readingProgress:{[a]:state.get(a),[b]:state.get(b)}});
   });
   it.each([
     ["山_海（原书第2版）_高清扫描版.pdf", "《山海》：旅行笔记", true],

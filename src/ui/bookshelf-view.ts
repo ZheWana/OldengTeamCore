@@ -1,9 +1,9 @@
 import { ItemView, Menu, Modal, Notice, prepareFuzzySearch, setIcon, type App, type WorkspaceLeaf } from "obsidian";
 import { BOOK_STATUSES, buildBookIndex, type BookCard } from "../book-index";
 import type { BookLibrary } from "../book-library";
-import { ebookTitleMatches } from "../book-title";
+import { ebookTitleMatches, safeBookTitle } from "../book-title";
 import { extractEbookFileMetadata } from "../epub-reader";
-import { openBookReader } from "./book-reader-view";
+import { openBookReader, READER_VIEW_TYPE } from "./book-reader-view";
 import { BookArticleModal } from "./book-article-modal";
 import { requestConfirmation } from "../confirm";
 import { isAssetPath, isPrivatePath } from "../vault";
@@ -168,7 +168,7 @@ export class BookNoteModal extends Modal {
       hint.setText("正在读取电子书元信息…");
       void extractEbookFileMetadata(file).then(meta => {
         if (closed || selectedEbook !== file) return;
-        fill(title, meta.title);
+        fill(title, safeBookTitle(meta.title || file.name.replace(/\.(epub|pdf)$/i,"")));
         fill(author, meta.authors.join("、"));
         fill(category, meta.categories.join("、"));
         fill(isbn, meta.isbn ?? "");
@@ -475,6 +475,8 @@ export class BookshelfView extends ItemView {
         const url = book.sourceUrl;
         menu.addItem(i => i.setTitle("打开来源链接").setIcon("external-link").onClick(() => window.open(url, "_blank", "noopener,noreferrer")));
       }
+      menu.addSeparator();
+      menu.addItem(i=>i.setTitle("删除书籍").setIcon("trash-2").setWarning(true).onClick(()=>void this.removeBook(book).catch(showError)));
       menu.showAtMouseEvent(event);
     };
     const moreHost = this.table ? cell().createDiv({ cls: "team-core-book-actions" }) : counts;
@@ -499,6 +501,24 @@ export class BookshelfView extends ItemView {
       if (files.length !== 1) new Notice("请每次拖入一本电子书");
       else void this.bind(book, files[0]);
     };
+  }
+
+  private async removeBook(book:BookCard):Promise<void> {
+    const cleanup={label:"同时清理仅本书使用的电子书与封面附件",checked:true};
+    const confirmed=await requestConfirmation(this.app,{
+      title:"删除书籍",message:`确定从${isPrivatePath(book.path)?"私人书架":"公共书架"}删除《${book.title}》？`,
+      warning:"已有的读书批注与关联长文将安全保留，不会被删除",cleanup,confirmText:"删除书籍",destructive:true
+    });
+    if (!confirmed) return;
+    await this.library.remove(book,cleanup.checked,async()=>{
+      for (const leaf of this.app.workspace.getLeavesOfType(READER_VIEW_TYPE)) {
+        if (leaf.getViewState().state?.card!==book.path) continue;
+        await leaf.setViewState({type:"empty"});
+        leaf.detach();
+      }
+    });
+    this.rebuild();
+    new Notice(`已删除《${book.title}》`);
   }
 
   private async toggleAnnotation(book: BookCard, source: { path: string; author: string; scope: "private" | "public" }): Promise<void> {

@@ -6,6 +6,7 @@ import type { BookLibrary } from "../book-library";
 import { BookArticleModal } from "./book-article-modal";
 import { thoughtEditor } from "./thought-editor";
 import { isPrivatePath } from "../vault";
+import { groupNotes, peerThreads, threadKey } from "../book-annotations";
 
 function button(parent: HTMLElement, label: string, action: () => void, icon?: string): HTMLButtonElement {
   const el = parent.createEl("button", { attr: { type: "button", "aria-label": label } });
@@ -18,13 +19,15 @@ function errorNotice(error: unknown): void { new Notice(error instanceof Error ?
 
 /** Split only text nodes at interval boundaries, leaving links, images and anchors
  * intact. A segment can belong to multiple readers without nesting marks. */
-function highlight(chapter: EpubChapter, entries: Note[], author: string): void {
+function highlight(chapter: EpubChapter, entries: Note[], author: string, open:(notes:Note[])=>void): void {
   const {root} = chapter;
+  root.querySelectorAll(".tc-peer-bubble").forEach(el=>el.remove());
   for (const mark of Array.from(root.querySelectorAll("mark.tc-highlight"))) mark.replaceWith(...Array.from(mark.childNodes));
   root.normalize();
   const text = root.textContent ?? "";
   const valid = entries.filter((n): n is Note & EpubLocation => !n.kind && n.spine === chapter.spineIndex && text.slice(n.start,n.end) === n.quote);
   if (!valid.length) return;
+  const threads = peerThreads(valid,author);
   const walker = root.ownerDocument.createTreeWalker(root, 4);
   let offset = 0, next = 0;
   let active: typeof valid = [];
@@ -50,8 +53,18 @@ function highlight(chapter: EpubChapter, entries: Note[], author: string): void 
           const peerThought = hits.find(n => (!author || n.author !== author) && n.thought);
           const ink = own ?? peerThought ?? hits[0];
           const mark = fragment.createEl("mark", {cls:`tc-highlight tc-ink-${ink.color}`,text:segment});
-          if (!own && !peerThought) mark.addClass("tc-peer-underline");
-          if (hits.some(n => (!author || n.author !== author) && n.thought && n.end === stop)) mark.addClass("tc-peer-comment");
+          if (hits.some(n=>!author || n.author!==author)) mark.addClass("tc-peer-underline");
+          if (own) mark.addClass("tc-my-ink");
+          for (const hit of hits) {
+            if (hit.end !== stop) continue;
+            const key = threadKey(hit), thread = threads.get(key);
+            if (!thread) continue;
+            threads.delete(key);
+            mark.addClass("tc-peer-comment");
+            // No text nodes in the badge: EPUB anchors are offsets into textContent.
+            const badge = mark.createEl("button",{cls:"tc-peer-bubble",attr:{type:"button","data-count":thread.length,"aria-label":`查看 ${thread.length} 条共读想法`}});
+            badge.onclick = event => { event.preventDefault(); event.stopPropagation(); open(thread); };
+          }
           mark.dataset.offset = String(start);
           mark.setAttr("aria-label",hits.map(n => `${n.scope === "private" ? "🔒 " : ""}${n.author || "匿名"}`).join("、"));
         }
@@ -122,7 +135,7 @@ export class ReaderAnnotations extends Component {
   }
 
   display(...chapters: EpubChapter[]): void {
-    for (const chapter of chapters) if (!this.chapters.includes(chapter)) highlight(chapter,this.visible,this.service.author);
+    for (const chapter of chapters) if (!this.chapters.includes(chapter)) highlight(chapter,this.visible,this.service.author,notes=>this.thread(notes));
     this.chapters = chapters;
     if (!chapters.length) this.bar.hidden = true;
   }
@@ -194,15 +207,25 @@ export class ReaderAnnotations extends Component {
     this.paint();
   }
 
+  get noteCount(): number { return this.collection.notes.filter(n=>n.author === this.service.author && Boolean(n.kind) === Boolean(this.pdf)).length; }
+
   private get visible(): Note[] {
-    return this.collection.notes.filter(n=>Boolean(n.kind)===Boolean(this.pdf) && (this.all || (n.author && n.author === this.service.author)) && (!this.thoughtsOnly || n.thought));
+    return [...this.groups.values()].flat();
+  }
+
+  private get groups(): Map<number,Note[]> {
+    return groupNotes(this.collection.notes,this.service.author,this.all,this.thoughtsOnly,!!this.pdf);
   }
 
   private paint(): void {
     this.team.setAttr("aria-pressed",String(this.all));
     this.team.setAttr("aria-label",this.all ? "仅看自己" : "全队共读");
-    for (const chapter of this.chapters) highlight(chapter,this.visible,this.service.author);
-    this.pdf?.annotate(this.visible,this.service.author,note=>this.show(note));
+    const visible = this.visible;
+    for (const chapter of this.chapters) highlight(chapter,visible,this.service.author,notes=>this.thread(notes));
+    this.pdf?.annotate(visible,this.service.author,note=>{
+      const thread = peerThreads(visible,this.service.author).get(threadKey(note));
+      if (thread) this.thread(thread); else this.show(note);
+    });
     if (!this.drawer.hidden && !this.editing) this.show();
   }
 
@@ -275,6 +298,7 @@ export class ReaderAnnotations extends Component {
 
   tap(event: MouseEvent): boolean {
     const target = event.target as Element;
+    if (target.closest(".tc-peer-bubble,.tc-pdf-bubble")) return true;
     const hit = this.pdf?.hit(event);
     if (hit) {this.show(hit);return true;}
     const mark = target.closest<HTMLElement>(".tc-highlight");
@@ -289,15 +313,43 @@ export class ReaderAnnotations extends Component {
     return false;
   }
 
-  private header(title: string): void {
+  private compact = false;
+  compactTeam(value:boolean):void {
+    this.compact = value;
+    if (value) this.drawer.querySelector(".tc-thought-head")?.prepend(this.team);
+    if (value && !this.drawer.contains(this.team)) this.drawer.append(this.team);
+  }
+
+  private header(title: string): HTMLElement {
     this.editor?.destroy();this.editor = undefined;
     this.hideTools();
     this.root.removeClass("is-immersive");
     this.drawer.hidden = false;
     this.drawer.empty();
     const row = this.drawer.createDiv({cls:"tc-thought-head"});
-    row.createEl("strong",{text:title});
+    this.drawer.toggleClass("tc-thread",false);
+    if (title) row.createEl("strong",{text:title});
+    if (this.compact && title) row.append(this.team);
     button(row,"关闭批注",()=>this.close(),"x");
+    return row;
+  }
+
+  private thread(notes:Note[]):void {
+    this.editing = false;
+    this.header(`共读想法 · ${notes.length}`);
+    this.drawer.addClass("tc-thread");
+    const list = this.drawer.createDiv({cls:"tc-thought-list"});
+    const first = notes[0];
+    list.createEl("blockquote",{text:first.quote});
+    for (const note of notes) {
+      const row = list.createDiv({cls:"tc-thought is-selected"});
+      row.createEl("small",{text:note.author || "匿名"});
+      row.createEl("p",{text:note.thought});
+    }
+    const excerpt:Excerpt = first.kind === "pdf-text" ? {kind:first.kind,page:first.page,rects:first.rects,chapter:first.chapter,quote:first.quote} :
+      first.kind === "pdf-rect" ? {kind:first.kind,page:first.page,rect:first.rect,chapter:first.chapter,quote:first.quote} :
+        {spine:first.spine,start:first.start,end:first.end,chapter:first.chapter,quote:first.quote};
+    button(this.drawer,"写下我的想法",()=>this.form(excerpt)).addClass("tc-thread-reply");
   }
 
   // The narrow reader is in the top layer, above Obsidian's modal container.
@@ -312,52 +364,69 @@ export class ReaderAnnotations extends Component {
   private show(selected?: Note): void {
     const previousScroll = this.drawer.hidden ? 0 : this.drawer.querySelector(".tc-thought-list")?.scrollTop ?? 0;
     this.editing = false;
-    this.header(this.all ? "全队共读" : "我的批注");
+    const header = this.header("");
+    const tabs = header.createDiv({cls:"tc-book-tabs tc-notes-tabs"});
+    header.prepend(tabs);
+    for (const team of [false,true]) {
+      const tab = button(tabs,team ? "团队共读" : "我的笔记",()=>{
+        this.all = team;
+        this.drawer.querySelector(".tc-thought-list")?.scrollTo(0,0);
+        this.paint();
+      });
+      tab.setAttr("aria-pressed",String(team===this.all));
+    }
     if (!this.book) {this.drawer.createEl("p",{text:"请从书架重新打开这本书"});return;}
     const author = this.service.author;
     const book = this.book;
     const tools = this.drawer.createDiv({cls:"tc-thought-tools"});
     const filter = button(tools,"仅看带想法",()=>{ this.thoughtsOnly = !this.thoughtsOnly; this.paint(); });
+    filter.setText("仅看想法");
     filter.setAttr("aria-pressed",String(this.thoughtsOnly));
     button(tools,"从批注起草长文",()=>{
       const modal = new BookArticleModal(this.app,this.library,book,true);
       modal.onClose = this.pauseForModal();
       modal.open();
-    });
+    }).setText("起草长文");
     for (const source of this.collection.sources.filter(s => author && s.author === author)) {
-      button(this.drawer, source.scope === "private" ? "共享我的批注到团队共读" : "撤回私密", () => void this.write(async b => {
+      button(tools, source.scope === "private" ? "共享我的批注到团队共读" : "撤回私密", () => void this.write(async b => {
         const resume = this.pauseForModal();
         try {
           const updated = await this.library.toggleAnnotationWithConfirm(b, source);
           if (updated && this.book !== b && this.book?.path === updated.path) await this.refresh();
         } finally { resume(); }
-      }));
+      })).setText(source.scope === "private" ? "共享批注" : "撤回共享");
     }
     const list = this.drawer.createDiv({cls:"tc-thought-list"});
-    const visible = this.visible;
-    if (!visible.length) list.createEl("p",{text:this.thoughtsOnly ? "暂无带想法的批注。" : "选中书中一段文字，划线或写下想法。"});
-    for (const note of visible) {
-      const row = list.createDiv({cls:"tc-thought"});
-      row.createEl("small",{text:`${note.scope === "private" ? "🔒 " : ""}${note.author || "匿名"} · ${note.chapter}`});
-      const quote = button(row,"定位原文",()=>{this.close();void this.jump(note).catch(errorNotice);});
-      quote.setText(note.quote);
-      quote.addClass("tc-quote", `tc-ink-${note.color}`);
-      const clip = note.clip;
-      if (clip && (note.scope === "private" || !isPrivatePath(clip))) {
-        const image = quote.createEl("img",{cls:"tc-clip",attr:{alt:"框选截图"}});
-        const load = () => { if (image.isConnected) image.src = this.app.vault.adapter.getResourcePath(clip); };
-        if (isPrivatePath(clip) || this.app.vault.getFileByPath(clip)) load();
-        else void this.library.ensureAsset(clip).then(load).catch(()=>image.remove());
+    const groups = this.groups;
+    if (!groups.size) list.createEl("p",{text:this.thoughtsOnly ? "暂无带想法的批注。" : "选中书中一段文字，划线或写下想法。"});
+    for (const [index,notes] of groups) {
+      const title = this.pdf ? `第 ${index} 页` : notes[0].chapter || `第 ${index+1} 章`;
+      list.createDiv({cls:"tc-notes-chapter",text:`${title} · ${notes.length}`});
+      for (const note of notes) {
+        const row = list.createDiv({cls:"tc-thought"});
+        const quote = button(row,"定位原文",()=>{this.close();void this.jump(note).catch(errorNotice);});
+        row.onclick = event => { if (!(event.target as Element).closest("button")) quote.click(); };
+        quote.setText(note.quote);
+        quote.addClass("tc-quote", `tc-ink-${note.color}`);
+        const clip = note.clip;
+        if (clip && (note.scope === "private" || !isPrivatePath(clip))) {
+          const image = quote.createEl("img",{cls:"tc-clip",attr:{alt:"框选截图"}});
+          const load = () => { if (image.isConnected) image.src = this.app.vault.adapter.getResourcePath(clip); };
+          if (isPrivatePath(clip) || this.app.vault.getFileByPath(clip)) load();
+          else void this.library.ensureAsset(clip).then(load).catch(()=>image.remove());
+        }
+        if (note.thought) row.createEl("p",{text:note.thought});
+        const meta = row.createDiv({cls:"tc-note-meta"});
+        meta.createEl("small",{text:`${note.scope === "private" ? "🔒 " : ""}${note.author || "匿名"}`});
+        if (author && note.author === author) {
+          button(meta,"编辑想法",()=>this.form(note,note),"pencil");
+          button(meta,"删除批注",()=>{
+            if (meta.querySelector(".tc-confirm-delete")) return;
+            button(meta,"确认删除",()=>void this.write(book=>this.service.edit(book,note,null))).addClass("tc-confirm-delete");
+          },"trash-2");
+        }
+        if (note === selected) row.addClass("is-selected");
       }
-      if (note.thought) row.createEl("p",{text:note.thought});
-      if (author && note.author === author) {
-        button(row,"编辑想法",()=>this.form(note,note),"pencil");
-        button(row,"删除批注",()=>{
-          if (row.querySelector(".tc-confirm-delete")) return;
-          button(row,"确认删除",()=>void this.write(book=>this.service.edit(book,note,null))).addClass("tc-confirm-delete");
-        },"trash-2");
-      }
-      if (note === selected) row.addClass("is-selected");
     }
     const current = list.querySelector<HTMLElement>(".is-selected");
     list.scrollTop = current?.offsetTop ?? previousScroll;

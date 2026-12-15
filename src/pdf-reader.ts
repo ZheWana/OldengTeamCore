@@ -1,3 +1,5 @@
+import { pdfPageText } from "./reader-tools";
+import { peerThreads, threadKey } from "./book-annotations";
 import { loadPdfJs } from "obsidian";
 import { detectMargins, fullPage, stageRect } from "./pdf-margins";
 import type { EpubSource } from "./epub-reader";
@@ -17,6 +19,7 @@ type Destination = string | unknown[] | null;
 export type PdfOutline = {title: string; dest: Destination; items: PdfOutline[]};
 interface PdfDocument {
   numPages: number;
+  destroy?(): Promise<void>;
   getMetadata(): Promise<{info:Record<string,unknown>;metadata?:{get(name:string):unknown}}>;
   getPage(page: number): Promise<Page>;
   getOutline(): Promise<PdfOutline[] | null>;
@@ -35,6 +38,27 @@ interface PdfJs {
 
 function png(canvas:HTMLCanvasElement): Promise<Blob> {
   return new Promise((resolve,reject)=>canvas.toBlob(blob=>blob ? resolve(blob) : reject(new Error("图片生成失败")),"image/png"));
+}
+
+export function pdfError(error:unknown):string {
+  const detail=error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  return /password|encrypt|密码|加密/i.test(detail) ? "PDF 已加密，请先解除密码保护后再导入" : "PDF 文件损坏或不完整，请重新下载后再试";
+}
+
+// Validate before any cover or ebook reaches the vault. Loading the first page
+// checks the page tree without painting another thumbnail during a rebind.
+export async function validatePdf(file:File):Promise<void> {
+  const tail=await file.slice(-65536).text();
+  if (!/startxref\s+\d+\s+%%EOF/.test(tail)) throw new Error(pdfError(null));
+  const js=await loadPdfJs() as PdfJs;
+  const url=URL.createObjectURL(file);
+  let task:Loading|undefined;
+  try {
+    task=js.getDocument({url,isEvalSupported:false,disableStream:true,disableAutoFetch:true});
+    const doc=await task.promise;
+    await doc.getPage(1);
+  } catch(error) { throw new Error(pdfError(error)); }
+  finally { URL.revokeObjectURL(url);await task?.destroy(); }
 }
 
 export async function pdfMetadata(file:File) {
@@ -81,15 +105,98 @@ export function positionRect(el: HTMLElement, [x,y,w,h]: PdfRect): void {
 interface Tile { el: HTMLElement; stage: HTMLElement; page?: Page; canvas?: HTMLCanvasElement; paint?: RenderTask; text?: TextLayer; gen?: number }
 const preloadMargin = "96px 0px";
 
+/** The range transport outlives individual tabs. Never retain a closed view in it. */
+export class PdfBackend {
+  private loading?:Loading;
+  private document?:PdfDocument;
+  readonly crops=new Map<number,PdfRect>();
+  private lastPaint?:{page:number;canvas:HTMLCanvasElement};
+  private ready?:Promise<{js:PdfJs;doc:PdfDocument}>;
+  private closed=false;
+  readonly errors=new Set<(e:unknown)=>void>();
+  constructor(private source:EpubSource) {}
+  // Transfer ownership, never share a live canvas between tabs. The bitmap
+  // contains the full page only; cropping, ink and themes are separate layers.
+  keepPaint(page:number,canvas:HTMLCanvasElement):boolean {
+    if (this.closed || !canvas.width || !canvas.height || canvas.width*canvas.height>2_000_000) return false;
+    // Never pin a pop-out's document after its window closes.
+    if (canvas.ownerDocument!==document) return false;
+    this.dropPaint();
+    canvas.remove();
+    this.lastPaint={page,canvas};
+    return true;
+  }
+  takePaint(page:number,width:number,height:number,owner:Document):HTMLCanvasElement|undefined {
+    const saved=this.lastPaint;
+    if (!saved || saved.page!==page) return;
+    const {canvas}=saved;
+    if (canvas.width!==width || canvas.height!==height || canvas.ownerDocument!==owner) {
+      this.dropPaint();
+      return;
+    }
+    this.lastPaint=undefined;
+    return canvas;
+  }
+  private dropPaint():void {
+    if (this.lastPaint) {
+      this.lastPaint.canvas.width=this.lastPaint.canvas.height=0;
+      this.lastPaint=undefined;
+    }
+  }
+  open() {
+    if (this.closed) throw new Error("电子书已关闭");
+    return this.ready ??= this.load();
+  }
+  private async load() {
+    const source=this.source, chunk=1024*1024;
+    const small=source.size<=8*1024*1024;
+    const [js,initial]=await Promise.all([loadPdfJs() as Promise<PdfJs>,source.read(0,small ? source.size : chunk)]);
+    if (this.closed) throw new Error("电子书已关闭");
+    const options:Record<string,unknown>={isEvalSupported:false,useSystemFonts:true};
+    if (small) options.data=initial;
+    else {
+      const range=new js.PDFDataRangeTransport(source.size,initial);
+      range.requestDataRange=(start,end)=>{
+        if (this.closed) return;
+        void source.read(start,end-start).then(bytes=>{
+          if (!this.closed) range.onDataRange(start,bytes);
+        }).catch((e:unknown)=>{ for (const notify of this.errors) notify(e); });
+      };
+      Object.assign(options,{range,rangeChunkSize:chunk,disableStream:true,disableAutoFetch:true});
+    }
+    this.loading=js.getDocument(options);
+    const doc=await this.loading.promise.catch((error:unknown)=>{throw new Error(pdfError(error));});
+    if (this.closed) throw new Error("电子书已关闭");
+    this.document=doc;
+    return {js,doc};
+  }
+  dispose():void {
+    if (this.closed) return;
+    this.closed=true;
+    this.errors.clear();
+    this.crops.clear();
+    this.dropPaint();
+    // The proxy delegates to its loading task. Destroy only one of them;
+    // a pending load (or a PDF.js version without proxy.destroy) needs the task.
+    const cleanup=this.document?.destroy ? this.document.destroy() : this.loading?.destroy();
+    void cleanup?.catch(()=>undefined);
+    this.document=undefined;
+    this.loading=undefined;
+    this.ready=undefined;
+  }
+}
+
 /** Page shells keep the scroll geometry; only nearby pages own a canvas/text layer. */
 export class PdfReader {
   private js!: PdfJs;
-  private loading?: Loading;
+  private backend?:PdfBackend;
   private doc!: PdfDocument;
   private closed = false;
   private observer?: IntersectionObserver;
   private shells: HTMLElement[] = [];
   private tiles = new Map<number,Tile>();
+  private deferred = new Set<number>();
+  private priority?: number;
   private shapes = new Map<number,number>();
   private crops = new Map<number,PdfRect>();
   private autoCrop = false;
@@ -145,7 +252,7 @@ export class PdfReader {
 
   private async probeMargins(page:Page,tile:Tile): Promise<PdfRect> {
     const base = page.getViewport({scale:1});
-    const viewport = page.getViewport({scale:640/Math.max(base.width,base.height)});
+    const viewport = page.getViewport({scale:Math.min(192/base.width,384/base.height)});
     const probe = createEl("canvas");
     probe.width = Math.ceil(viewport.width);
     probe.height = Math.ceil(viewport.height);
@@ -162,35 +269,22 @@ export class PdfReader {
     finally { probe.width=probe.height=0; }
   }
 
-  async open(source: EpubSource, paged: boolean, page: number, ratio: number, zoom=1): Promise<PdfOutline[]> {
+  async open(backend:PdfBackend, paged:boolean, page:number, ratio:number, zoom=1, outline?:(items:PdfOutline[])=>void):Promise<void> {
     this.zoom=zoom;
-    this.js = await loadPdfJs() as PdfJs;
-    if (this.closed) return [];
-    const chunk = 256*1024;
-    const small = source.size <= 8*1024*1024;
-    const initial = await source.read(0,small ? source.size : chunk);
-    if (this.closed) return [];
-    const options: Record<string,unknown> = { isEvalSupported:false, useSystemFonts:true };
-    if (small) options.data = initial;
-    else {
-      const range = new this.js.PDFDataRangeTransport(source.size,initial);
-      range.requestDataRange = (start,end) => {
-        void source.read(start,end-start).then(bytes => {
-          if (!this.closed) range.onDataRange(start,bytes);
-        }).catch(e => { if (!this.closed) this.error(e); });
-      };
-      Object.assign(options,{range,rangeChunkSize:chunk,disableStream:true,disableAutoFetch:true});
-    }
-    this.loading = this.js.getDocument(options);
-    this.doc = await this.loading.promise;
-    if (this.closed) return [];
+    this.backend=backend;
+    this.crops=backend.crops;
+    backend.errors.add(this.error);
+    const {js,doc}=await backend.open();
+    if (this.closed) return;
+    this.js=js;
+    this.doc=doc;
     this.page = Math.min(page,this.count);
     this.ratio = ratio;
     const first = await this.doc.getPage(this.page);
-    if (this.closed) return [];
+    if (this.closed) return;
     this.defaultShape = this.shape(first);
     this.layout(paged);
-    return await this.doc.getOutline().catch(()=>null) ?? [];
+    void doc.getOutline().catch(()=>null).then(items=>{ if (!this.closed) outline?.(items ?? []); });
   }
 
   async destination(dest: Destination): Promise<void> {
@@ -273,21 +367,52 @@ export class PdfReader {
     this.view.append(fragment);
     this.reserveLastPage();
     this.restore();
+    this.prioritize();
     const observer = this.observer = new IntersectionObserver(entries => {
       if (this.observer !== observer) return;
       for (const entry of entries) {
         const el = entry.target as HTMLElement;
         const page = Number(el.dataset.page);
-        if (!entry.isIntersecting) this.release(page);
-        else if (el.clientWidth && !this.tiles.has(page)) {
-          const tile = {el,stage:this.stage(el)};
-          this.tiles.set(page,tile);
-          this.startRender(page, tile);
+        if (!entry.isIntersecting) {
+          this.deferred.delete(page);
+          this.release(page);
+        } else if (el.clientWidth && !this.tiles.has(page)) {
+          if (page===this.page) this.prioritize();
+          else if (this.priority!==undefined || !this.active.clientWidth) this.deferred.add(page);
+          else this.mount(page,el);
         }
       }
     },{root:this.view,rootMargin:preloadMargin});
     for (const el of this.shells) observer.observe(el);
     this.changed();
+  }
+
+  private mount(number:number,el:HTMLElement):void {
+    const tile={el,stage:this.stage(el)};
+    this.tiles.set(number,tile);
+    this.startRender(number,tile);
+  }
+
+  private prioritize():void {
+    const page=this.page;
+    this.deferred.delete(page);
+    if (this.tiles.get(page)?.canvas) {
+      this.flushDeferred();
+      return;
+    }
+    // Keep the gate even if the observer released an offscreen target before
+    // the scroll event. The new visible page takes over on the next frame.
+    this.priority=page;
+    if (this.active.clientWidth && !this.tiles.has(page)) this.mount(page,this.active);
+  }
+
+  private flushDeferred():void {
+    this.priority=undefined;
+    for (const number of this.deferred) {
+      const el=this.shells[number-1];
+      if (el?.clientWidth && !this.tiles.has(number)) this.mount(number,el);
+    }
+    this.deferred.clear();
   }
 
   private shape(page: Page): number {
@@ -312,6 +437,7 @@ export class PdfReader {
     void this.render(number, tile, gen).catch((error: unknown) => {
       if (this.tiles.get(number) !== tile || tile.gen !== gen) return;
       if (!tile.canvas) this.release(number);
+      if (number===this.priority) this.flushDeferred();
       tile.el.createDiv({cls:"tc-pdf-error",text:error instanceof Error ? error.message : "页面渲染失败"});
     });
   }
@@ -342,21 +468,28 @@ export class PdfReader {
     if (!width || !height) return;
     // Cap both pixel area and side length on high-DPI mobile WebViews.
     const dpr = Math.min(el.win.devicePixelRatio || 1,Math.sqrt(4_000_000/(width*height)),4096/Math.max(width,height));
-    const nextCanvas = createEl("canvas");
-    nextCanvas.width = Math.max(1,Math.floor(width*dpr));
-    nextCanvas.height = Math.max(1,Math.floor(height*dpr));
-    const context = nextCanvas.getContext("2d",{alpha:false});
-    if (!context) throw new Error("无法创建画布，请缩小页面");
-    tile.paint = page.render({viewport,canvasContext:context,transform:[nextCanvas.width/width,0,0,nextCanvas.height/height,0,0]});
-    const [content] = await Promise.all([page.getTextContent(),tile.paint.promise]).catch((error: unknown) => {
-      nextCanvas.width = nextCanvas.height = 0;
-      throw error;
-    });
+    const px=Math.max(1,Math.floor(width*dpr)),py=Math.max(1,Math.floor(height*dpr));
+    const saved=number===this.priority ? this.backend?.takePaint(number,px,py,el.ownerDocument) : undefined;
+    const nextCanvas = saved ?? createEl("canvas");
+    if (!saved) {
+      nextCanvas.width = px;
+      nextCanvas.height = py;
+      const context = nextCanvas.getContext("2d",{alpha:false});
+      if (!context) throw new Error("无法创建画布，请缩小页面");
+      tile.paint = page.render({viewport,canvasContext:context,transform:[px/width,0,0,py/height,0,0]});
+      await tile.paint.promise.catch((error: unknown) => {
+        nextCanvas.width = nextCanvas.height = 0;
+        throw error;
+      });
+    }
     if (!current()) { nextCanvas.width = nextCanvas.height = 0; return; }
     const oldCanvas = tile.canvas;
     stage.prepend(nextCanvas);
     tile.canvas = nextCanvas;
+    if (number===this.priority) this.flushDeferred();
     if (oldCanvas) { oldCanvas.width = oldCanvas.height = 0; oldCanvas.remove(); }
+    const content = await page.getTextContent();
+    if (!current()) return;
     el.querySelectorAll(".tc-pdf-text").forEach(node => node.remove());
     const layer = stage.createDiv({cls:"textLayer tc-pdf-text"});
     layer.setCssProps({"--scale-factor":String(scale),"--total-scale-factor":String(scale),"--scale-round-x":"1px","--scale-round-y":"1px"});
@@ -376,16 +509,23 @@ export class PdfReader {
 
   private paint(page: number, el: HTMLElement): void {
     el.querySelectorAll(".tc-pdf-mark").forEach(mark=>mark.remove());
+    const threads = peerThreads(this.notes.filter(n=>n.kind && n.page===page),this.author);
     for (const note of this.notes) {
       if (!note.kind || note.page !== page) continue;
       const rects = pdfRects(note);
       rects.forEach((rect,i)=>{
         const mark = el.createDiv({cls:`tc-pdf-mark ${note.kind} tc-ink-${note.color}`});
         positionRect(mark,rect);
-        if (note.author !== this.author && !note.thought) mark.addClass("is-quiet");
+        if (!this.author || note.author !== this.author) mark.addClass("is-quiet");
         if (note.thought && i === rects.length-1) {
           mark.addClass("has-comment");
+          const thread = threads.get(threadKey(note));
+          if (thread && thread[0]!==note) return;
           const bubble = mark.createEl("button",{cls:"tc-pdf-bubble",attr:{"aria-label":`${note.author} · ${note.thought}`}});
+          if (thread) {
+            bubble.dataset.count = String(thread.length);
+            bubble.setAttr("aria-label",`查看 ${thread.length} 条共读想法`);
+          }
           const [x,,w] = this.bounds(page);
           if (rect[0]+rect[2] > x+w-.07) bubble.addClass("at-start");
           bubble.onclick = event => {event.stopPropagation(); this.showNote?.(note);};
@@ -410,13 +550,22 @@ export class PdfReader {
     this.view.scrollLeft = 0;
   }
 
-  go(page: number, note?: PdfLocation): void {
+  async searchText(index: number): Promise<string> {
+    const page = await this.doc.getPage(index + 1);
+    return this.closed ? "" : pdfPageText(await page.getTextContent());
+  }
+
+  go(page: number, note?: PdfLocation, ratio = 0, left = 0): void {
     if (!this.shells.length || page < 1 || page > this.count || !Number.isInteger(page)) return;
     const replace = this.paged && this.page !== page;
     this.page = page;
-    this.ratio = 0;
+    this.ratio = ratio;
     if (replace) this.layout(true);
-    else this.restore();
+    else {
+      this.restore();
+      this.prioritize();
+    }
+    this.view.scrollLeft = left;
     if (note) {
       const el = this.stage(this.active);
       const [x,y] = pdfRects(note)[0];
@@ -444,7 +593,10 @@ export class PdfReader {
           if (this.shells[mid].offsetTop <= top+1) lo = mid;
           else hi = mid;
         }
-        this.page = lo+1;
+        if (this.page!==lo+1) {
+          this.page = lo+1;
+          this.prioritize();
+        }
       }
       this.ratio = Math.max(0,Math.min(1,(top-this.active.offsetTop)/Math.max(1,this.active.offsetHeight)));
       this.changed();
@@ -457,7 +609,9 @@ export class PdfReader {
     this.tiles.delete(page);
     tile.paint?.cancel();
     tile.text?.cancel();
-    if (tile.canvas) tile.canvas.width = tile.canvas.height = 0;
+    if (tile.canvas && !(this.closed && page===this.page && this.backend?.keepPaint(page,tile.canvas))) {
+      tile.canvas.width = tile.canvas.height = 0;
+    }
     tile.el.empty();
     delete tile.el.dataset.ready;
     tile.page?.cleanup();
@@ -470,6 +624,8 @@ export class PdfReader {
     this.zoomTimer = undefined;
     this.observer?.disconnect();
     this.observer = undefined;
+    this.priority=undefined;
+    this.deferred.clear();
     for (const page of this.tiles.keys()) this.release(page);
     this.shells = [];
   }
@@ -477,6 +633,6 @@ export class PdfReader {
   dispose(): void {
     this.closed = true;
     this.reset();
-    void this.loading?.destroy().catch(()=>undefined);
+    this.backend?.errors.delete(this.error);
   }
 }

@@ -4,6 +4,7 @@ import { ensureAgentsGuide, readTeamAgentsRules, writeTeamAgentsRules } from "./
 import { createDesktopHookChmod, ensureGitCliGuardHooks } from "./git-guard";
 import { formatSyncGuardError, validatePublicChangesBeforeCommit } from "./sync-guard";
 import { sha256Hex } from "./crypto";
+import { SyncTimeline, type SyncOperation, type SyncStep } from "./sync-progress";
 import { metadataOnlyEbook } from "./book-index";
 import { GitRepository, type ConflictEditorSession, type ConflictResolution, type PublicWorktreeChange } from "./git";
 import { assertRemoteAdminPermission } from "./inbox-pull";
@@ -188,6 +189,7 @@ export class SyncCoordinator {
   private lastSyncAt: number | undefined;
   private currentAuthor: string | undefined;
   private progress: SyncProgress | undefined;
+  private timeline: SyncTimeline | undefined;
   private fullAttachmentScanPending = false;
   private sharedPluginIds: string[] = [];
   private restartRequiredAfterSync = false;
@@ -210,9 +212,11 @@ export class SyncCoordinator {
 
   constructor(private readonly app: App, private readonly settings: () => TeamCoreSettings, private readonly callbacks: SyncCallbacks, logger?: Logger) {
     this.logger = logger ?? new PluginLogger();
-    for (const path of settings().privateSyncState.pendingPaths ?? []) this.privatePendingPaths.add(path);
-    this.privateFullScanPending = settings().privateSyncState.baselineEstablished !== true;
-    this.privateSyncDirty = this.privatePendingPaths.size > 0 || this.privateFullScanPending;
+    if (settings().privateSyncEnabled) {
+      for (const path of settings().privateSyncState.pendingPaths ?? []) this.privatePendingPaths.add(path);
+      this.privateFullScanPending = settings().privateSyncState.baselineEstablished !== true;
+      this.privateSyncDirty = this.privatePendingPaths.size > 0 || this.privateFullScanPending;
+    }
   }
 
   private createVault(): BinaryVault {
@@ -296,7 +300,7 @@ export class SyncCoordinator {
         hasPublicChanges: outcome.hasChanges,
         automaticSync: this.settings().autoSync
       });
-      if (outcome.hasChanges && this.state !== "syncing" && this.state !== "conflict") this.setState("local-changes");
+      if (outcome.hasChanges && this.canReconcileLocalChanges()) this.setState("local-changes");
       // scheduleSync itself is a local state refresh when automatic sync is
       // disabled, and only arms the existing debounce when it is enabled.
       this.scheduleSync();
@@ -691,13 +695,17 @@ export class SyncCoordinator {
   }
 
   private scheduleSync(): void {
+    this.scheduleLocalCheck();
+    this.armAutomaticSyncTimer();
+  }
+
+  private scheduleLocalCheck(): void {
     const generation = ++this.localCheckGeneration;
     if (this.localCheckTimer !== undefined) window.clearTimeout(this.localCheckTimer);
     this.localCheckTimer = window.setTimeout(() => {
       this.localCheckTimer = undefined;
       void this.recheckLocalChanges(generation);
     }, 800);
-    this.armAutomaticSyncTimer();
   }
 
   /**
@@ -711,58 +719,35 @@ export class SyncCoordinator {
     this.debounceTimer = window.setTimeout(() => void this.flushDebounce(), this.settings().autoSyncIdleMs);
   }
 
-  /** Only event paths are eligible. The staged journal also covers unrelated public changes. */
+  private canReconcileLocalChanges(): boolean {
+    return this.activeSyncRunId === undefined && this.state !== "syncing" && this.state !== "conflict" && this.state !== "uninitialized";
+  }
+
   private async recheckLocalChanges(generation: number): Promise<void> {
-    const current = () => generation === this.localCheckGeneration && this.state === "local-changes" && this.activeSyncRunId === undefined;
+    const current = () => generation === this.localCheckGeneration && this.canReconcileLocalChanges();
     if (!current()) return;
     try {
       await this.runExclusive(async () => {
-        await this.privateStatePersistence;
-        if (!current()) return;
-        const vault = this.createVault();
-        const settings = this.settings();
-        const baseline = settings.privateSyncState;
-        const paths = [...this.pendingFiles];
-        let publicClean = false;
-        if (paths.length) {
-          const git = this.createRepository(vault);
-          publicClean = await git.exists() && !await git.hasManagedPathChanges(paths);
-        }
-        const restored = new Set<string>();
-        if (settings.privateSyncEnabled && baseline.baselineEstablished && !this.privateFullScanPending) {
-          for (const path of this.privatePendingPaths) {
-            if (!current()) return;
-            const previous = baseline.entries[path];
-            const fullPath = `${PRIVATE_FOLDER}/${path}`;
-            const stat = await vault.stat(fullPath);
-            if (!stat) {
-              if (!previous || previous.deletedAt) restored.add(path);
-            } else if (stat.type === "file" && !previous?.deletedAt && previous?.sha256 && stat.size === previous.size
-              && await this.hashLocalAttachment(vault, fullPath, stat.size) === previous.sha256) {
-              restored.add(path);
-            }
-          }
-        }
-        if (!current() || baseline !== this.settings().privateSyncState) return;
-        if (restored.size) {
-          const pendingPaths = [...this.privatePendingPaths].filter(path => !restored.has(path)).sort();
-          await this.persistPrivateSyncState({ ...baseline, pendingPaths });
-          if (!current()) return;
-          for (const path of restored) this.privatePendingPaths.delete(path);
-          this.privateSyncDirty = this.privatePendingPaths.size > 0 || this.privateFullScanPending;
-        }
-        if (publicClean) {
-          for (const path of paths) this.pendingFiles.delete(path);
-          await this.discardPendingDeletionPaths(paths);
-        }
-        if (!current()) return;
-        const snapshot = this.snapshot();
-        if (!snapshot.localChangeAreas?.length) this.setState("synced");
-        else if (publicClean || restored.size) this.callbacks.onSnapshot(snapshot);
+        if (current()) await this.inspectLocalChanges();
       });
     } catch (error) {
       this.logger.debug("Unable to recheck pending local changes", { error: String(error) });
     }
+  }
+
+  /** Serialize the settings reset after any old private journal writes. */
+  async setPrivateSyncEnabled(enabled: boolean): Promise<void> {
+    await this.runExclusive(async () => {
+      await this.flushPrivateStatePersistence();
+      this.localCheckGeneration++;
+      this.settings().privateSyncEnabled = enabled;
+      this.privatePendingPaths.clear();
+      this.privateFullScanPending = enabled;
+      this.privateSyncDirty = enabled;
+      await this.persistPrivateSyncState({ version: 1, entries: {} });
+      this.callbacks.onSnapshot(this.snapshot());
+    });
+    await this.recheckLocalChanges(this.localCheckGeneration);
   }
 
   private schedulePrivateSync(): void {
@@ -771,7 +756,7 @@ export class SyncCoordinator {
       this.privateSyncDirty = false;
       return;
     }
-    if (this.state !== "conflict" && this.state !== "syncing") this.setState("local-changes");
+    if (this.canReconcileLocalChanges()) this.setState("local-changes");
     this.scheduleSync();
   }
 
@@ -862,12 +847,10 @@ export class SyncCoordinator {
   async syncPrivateNotes(): Promise<void> {
     if (!this.settings().privateSyncEnabled) throw new Error("请先在设置中启用“私人笔记多端同步”");
     await this.runExclusive(async () => {
-      this.progress = undefined;
-      this.setState("syncing");
+      this.beginSync("private", "同步私人笔记");
       try {
         await this.executePrivateNotesSync(this.createVault());
         this.lastError = "";
-        this.progress = undefined;
         await this.refreshState();
       } catch (error) {
         this.lastError = error instanceof Error ? error.message : String(error);
@@ -882,14 +865,12 @@ export class SyncCoordinator {
   async pullPrivateNotes(overwrite = false): Promise<void> {
     if (!this.settings().privateSyncEnabled) throw new Error("请先在设置中启用“私人笔记多端同步”");
     await this.runExclusive(async () => {
-      this.progress = undefined;
-      this.setState("syncing");
+      this.beginSync("private", "从远端导入私人笔记");
       try {
         const vault = this.createVault();
         const result = await this.executePrivateNotesPull(vault, overwrite);
         this.recordPrivatePullResult(result);
         this.lastError = "";
-        this.progress = undefined;
         await this.refreshState();
       } catch (error) {
         this.lastError = error instanceof Error ? error.message : String(error);
@@ -917,7 +898,7 @@ export class SyncCoordinator {
   async migratePublicAttachmentsToConfiguredStore(): Promise<number> {
     return this.runExclusive(async () => {
       const previousState = this.state;
-      this.setState("syncing");
+      this.beginSync("single", "迁移公共附件");
       try {
         const vault = this.createVault();
         const store = createAttachmentStore(this.settings(), this.logger);
@@ -941,7 +922,6 @@ export class SyncCoordinator {
           this.advanceProgress(path);
         }
         if (!entries.length) this.advanceProgress("没有需要迁移的公共附件");
-        this.progress = undefined;
         this.lastError = "";
         this.setState(previousState === "syncing" ? "synced" : previousState);
         return entries.length;
@@ -974,20 +954,12 @@ export class SyncCoordinator {
       await this.reconcilePendingPublicMoves(git);
       this.pruneRemoteAttachmentIssues(await readManifest(vault));
       if (!this.finishRemoteAttachmentState()) return;
-      // Git is the authority for public changes. Event queues are only an
-      // optimization and may outlive the change they described after a
-      // reload, external repair, or a mode-only normalization. Once the
-      // complete Git status is clean, discard those stale signals so the
-      // status bar cannot report a phantom local change.
+      // Git cannot prove that the separate attachment and private queues are clean.
       const hasGitChanges = await git.hasStagedPublicChanges();
       this.hasPublicStagedChanges = hasGitChanges;
-      if (!hasGitChanges) {
-        this.pendingFiles.clear();
-        this.pendingAssets.clear();
-        this.fullAttachmentScanPending = false;
-        this.recoveryCommitPending = false;
-      }
       const hasPrivateLocalChanges = this.privateSyncDirty && this.settings().privateSyncEnabled;
+      const pending = this.pendingFiles.size || this.pendingAssets.size || this.fullAttachmentScanPending || hasPrivateLocalChanges;
+      const finalState = hasGitChanges || pending ? "local-changes" : "synced";
       this.logger.debug("Authoritative synchronization state evaluated", {
         syncRunId: this.activeSyncRunId,
         gitChanges: hasGitChanges,
@@ -998,9 +970,10 @@ export class SyncCoordinator {
         recoveryCommitPending: this.recoveryCommitPending,
         privatePendingPaths: this.privatePendingPaths.size,
         privateFullScanPending: this.privateFullScanPending,
-        finalState: hasGitChanges || hasPrivateLocalChanges ? "local-changes" : "synced"
+        finalState
       });
-      this.setState(hasGitChanges || hasPrivateLocalChanges ? "local-changes" : "synced");
+      this.setState(finalState);
+      if (pending) this.scheduleLocalCheck();
     } catch (error) {
       this.lastError = error instanceof Error ? error.message : String(error);
       this.setState(this.isOffline(error) ? "offline" : "error");
@@ -1066,19 +1039,26 @@ export class SyncCoordinator {
     return { state: this.state, lastError: this.lastError || undefined, lastSyncAt: this.lastSyncAt, currentAuthor: this.currentAuthor, pendingFiles: [...this.pendingFiles].sort(), pendingAssets: [...this.pendingAssets].sort(), localChangeAreas, progress: this.progress ? { ...this.progress } : undefined };
   }
 
-  /**
-   * Produces the local-changes view model. Before reading the index it performs
-   * one bounded reconciliation of whitelisted plugin folders, because those
-   * plugins can bypass Obsidian's Vault events. It never contacts a remote,
-   * commits, or scans notes/assets/private notes.
-   */
+  /** Direct plugin writes can bypass Vault events. Reconcile those folders before reading the index. */
   async getLocalChangeSnapshot(): Promise<LocalChangeSnapshot> {
+    await this.awaitStaging();
     await this.reconcileSharedPluginChangesForLocalView();
+    return this.runExclusive(() => this.inspectLocalChanges());
+  }
+
+  /** Both the view and the quiet-window check use this local-only, serialized read. */
+  private async inspectLocalChanges(): Promise<LocalChangeSnapshot> {
+    const generation = this.localCheckGeneration;
+    await this.flushPrivateStatePersistence();
     const settings = this.settings();
+    const baseline = settings.privateSyncState;
+    const enabled = settings.privateSyncEnabled;
+    const current = () => generation === this.localCheckGeneration && this.canReconcileLocalChanges()
+      && enabled === this.settings().privateSyncEnabled && settings === this.settings();
     const vault = this.createVault();
     const repository = this.createRepository(vault, settings);
     const publicChanges = new Map<string, LocalChangeItem>();
-    const addPublic = (path: string, status: LocalChangeStatus): void => {
+    const addPublic = (path: string, status: LocalChangeStatus, attachment = false): void => {
       const normalized = normalizeVaultPath(path);
       if (!normalized) return;
       const existing = publicChanges.get(normalized);
@@ -1086,44 +1066,80 @@ export class SyncCoordinator {
       publicChanges.set(normalized, {
         path: normalized,
         area: "public",
-        category: classifyPublicLocalChange(normalized, this.app.vault.configDir),
+        category: attachment ? "attachments" : classifyPublicLocalChange(normalized, this.app.vault.configDir),
         status
       });
     };
-    if (await repository.exists()) {
+    const initialized = await repository.exists();
+    if (initialized) {
       for (const change of await repository.listPublicStagedChanges()) addPublic(change.path, change.status);
+      // An event may have reached the worktree before it reached the index.
+      const unstaged = [...this.pendingFiles].filter(path => !publicChanges.has(path));
+      if (unstaged.length && await repository.hasManagedPathChanges(unstaged)) {
+        for (const path of unstaged) {
+          if (unstaged.length === 1 || await repository.hasManagedPathChanges([path])) addPublic(path, "pending");
+        }
+      }
     } else {
       // Until a repository exists there is no Git fact to show. The captured
       // event queue is the only useful initialization preview.
       for (const path of this.pendingFiles) addPublic(path, "pending");
-      for (const path of this.pendingAssets) {
-        const normalized = normalizeVaultPath(path);
-        if (!normalized) continue;
-        publicChanges.set(normalized, { path: normalized, area: "public", category: "attachments", status: "pending" });
+    }
+    const staged = publicChanges.size > 0;
+    // Assets are deliberately outside Git. Never discard an upload just because HEAD == index.
+    const assets = new Set(this.pendingAssets);
+    if (assets.size || this.fullAttachmentScanPending) {
+      const manifest = await readManifest(vault);
+      if (this.fullAttachmentScanPending) {
+        for (const path of Object.keys(manifest.files)) assets.add(path);
+        for (const file of this.app.vault.getFiles()) if (isAssetPath(file.path)) assets.add(file.path);
+      }
+      for (const path of assets) {
+        const entry = manifest.files[path];
+        const stat = await vault.stat(path);
+        if (stat?.type !== "file") {
+          if (entry && !settings.lazyAttachments) addPublic(path, "deleted", true);
+        } else if (!entry || entry.size !== stat.size || hashFromAssetPath(path) !== entry.sha256
+          || await this.hashLocalAttachment(vault, path, stat.size) !== entry.sha256) {
+          addPublic(path, entry ? "modified" : "added", true);
+        }
       }
     }
 
     const privateChanges = new Map<string, LocalChangeItem>();
-    if (settings.privateSyncEnabled) {
+    const remaining: string[] = [];
+    if (enabled) {
       const pendingPaths = new Set([
-        ...(settings.privateSyncState.pendingPaths ?? []),
+        ...(baseline.pendingPaths ?? []),
         ...this.privatePendingPaths
       ].map(normalizeVaultPath).filter(Boolean));
+      // Only an explicit recovery request expands the journal. Stat baseline paths too,
+      // so a deleted file cannot disappear from the comparison.
+      if (this.privateFullScanPending && baseline.baselineEstablished) {
+        for (const path of Object.keys(baseline.entries)) pendingPaths.add(path);
+        const visit = async (folder: string): Promise<void> => {
+          const listed = await vault.list(folder);
+          for (const path of listed.files) pendingPaths.add(this.privateRelativePath(path));
+          for (const child of listed.folders) await visit(child);
+        };
+        if (await vault.exists(PRIVATE_FOLDER)) await visit(PRIVATE_FOLDER);
+      }
       for (const relativePath of pendingPaths) {
-        const previous = settings.privateSyncState.entries[relativePath];
+        const previous = baseline.entries[relativePath];
         const fullPath = `${PRIVATE_FOLDER}/${relativePath}`;
-        const exists = await vault.exists(fullPath);
-        const status: LocalChangeStatus = exists
-          ? (previous?.sha256 ? "modified" : "added")
-          : (previous?.sha256 ? "deleted" : "pending");
+        const stat = await vault.stat(fullPath);
+        const existed = previous && !previous.deletedAt && previous.sha256;
+        if (stat?.type !== "file" ? !existed : existed && stat.size === previous.size
+          && await this.hashLocalAttachment(vault, fullPath, stat.size) === previous.sha256) continue;
+        remaining.push(relativePath);
         privateChanges.set(fullPath, {
           path: fullPath,
           area: "private",
           category: classifyPrivateLocalChange(relativePath),
-          status
+          status: stat?.type !== "file" ? "deleted" : existed ? "modified" : "added"
         });
       }
-      if (settings.privateSyncState.baselineEstablished !== true) {
+      if (!baseline.baselineEstablished) {
         privateChanges.set(PRIVATE_FOLDER, {
           path: PRIVATE_FOLDER,
           area: "private",
@@ -1136,8 +1152,35 @@ export class SyncCoordinator {
     const snapshot: LocalChangeSnapshot = {
       publicChanges: [...publicChanges.values()].sort(sort),
       privateChanges: [...privateChanges.values()].sort(sort),
-      privateSyncEnabled: settings.privateSyncEnabled
+      privateSyncEnabled: enabled
     };
+    // A newer edit (even to the same path) owns its journal. Never clear it using
+    // stale hashes or replace the state of a transfer, conflict or uninitialized vault.
+    if (!current() || baseline !== this.settings().privateSyncState) return snapshot;
+    const previous = this.snapshot();
+    const restored = [...this.pendingFiles, ...this.pendingAssets].filter(path => !publicChanges.has(path));
+    for (const path of restored) {
+      this.pendingFiles.delete(path);
+      this.pendingAssets.delete(path);
+    }
+    for (const path of assets) if (publicChanges.has(path)) this.pendingAssets.add(path);
+    this.hasPublicStagedChanges = initialized && staged;
+    this.fullAttachmentScanPending = false;
+    this.recoveryCommitPending = false;
+    this.privatePendingPaths = new Set(remaining);
+    this.privateFullScanPending = enabled && !baseline.baselineEstablished;
+    this.privateSyncDirty = privateChanges.size > 0;
+    remaining.sort();
+    if (remaining.length !== (baseline.pendingPaths?.length ?? 0) || remaining.some((p, i) => p !== baseline.pendingPaths?.[i])) {
+      await this.persistPrivateSyncState({ ...baseline, pendingPaths: remaining });
+    }
+    if (current()) await this.discardPendingDeletionPaths(restored);
+    if (!current()) return snapshot;
+    const next = publicChanges.size || privateChanges.size ? "local-changes" : "synced";
+    if (next !== this.state) this.setState(next);
+    else if (restored.length || previous.localChangeAreas?.join() !== this.snapshot().localChangeAreas?.join()) {
+      this.callbacks.onSnapshot(this.snapshot());
+    }
     return snapshot;
   }
 
@@ -1148,12 +1191,11 @@ export class SyncCoordinator {
       const git = this.createRepository(vault);
       if (!(await git.exists())) return false;
       const staged = await git.stageSharedPluginWorktreeChanges();
-      this.hasPublicStagedChanges = await git.hasStagedPublicChanges();
       return staged.length > 0;
     });
     if (!changed) return;
     this.logger.debug("Local changes view staged direct shared-plugin changes");
-    if (this.state !== "syncing" && this.state !== "conflict") this.setState("local-changes");
+    if (this.canReconcileLocalChanges()) this.setState("local-changes");
     // This only schedules the user's already-enabled automatic mode; the view
     // itself never performs a network operation or creates a commit.
     this.scheduleSync();
@@ -1197,6 +1239,8 @@ export class SyncCoordinator {
   }
 
   async runCycle(force: boolean): Promise<void> {
+    // A view refresh or local journal check is not itself a synchronization.
+    while (this.running && this.activeSyncRunId === undefined) await this.running.catch(() => undefined);
     if (this.running) return this.running;
     if (!force && !this.settings().autoSync) return;
     if (!force && this.debounceTimer !== undefined) return;
@@ -1209,7 +1253,7 @@ export class SyncCoordinator {
   }
 
   private async executeInitializeEmptyRemote(): Promise<void> {
-    this.setState("syncing");
+    this.beginSync("initialize", "检查远端仓库");
     try {
       const settings = this.settings();
       await assertRemoteAdminPermission(settings, "初始化远端知识库");
@@ -1218,7 +1262,7 @@ export class SyncCoordinator {
       const git = this.createRepository(vault, settings);
       const remote = await git.remoteInfo();
       if (Object.keys(remote.heads).length > 0) throw new Error("远端仓库已有提交，请使用“从远端知识库导入”或“立即同步”，不能重复初始化");
-      this.startProgress("准备本地仓库", 1);
+      this.startProgress("准备本地仓库", 1, "init");
       await git.init();
       this.advanceProgress();
       await git.ensureRemote();
@@ -1227,16 +1271,15 @@ export class SyncCoordinator {
       await this.syncSharedPluginStateBeforeCommit(vault);
       await this.prepareAttachments(new Set(), new Set(), true);
       if (!(await vault.exists(MANIFEST_PATH))) await writeManifest(vault, createEmptyManifest());
-      this.startProgress("提交知识库", 1);
+      this.startProgress("提交知识库", 1, "commit");
       await git.commit("Initialize vault");
       this.advanceProgress();
-      this.startProgress("推送到远端", 1);
+      this.startProgress("推送到远端", 1, "push");
       await git.push();
       this.advanceProgress();
       if (settings.privateSyncEnabled && settings.privateSyncWithTeam) {
         await this.executePrivateNotesSync(vault);
       }
-      this.progress = undefined;
       if (this.finishRemoteAttachmentState()) this.setState("synced");
     } catch (error) {
       this.lastError = error instanceof Error ? error.message : String(error);
@@ -1276,13 +1319,11 @@ export class SyncCoordinator {
   async cloneRemote(force = false): Promise<boolean> {
     if (this.debounceTimer !== undefined) window.clearTimeout(this.debounceTimer);
     this.debounceTimer = undefined;
-    this.setState("syncing");
-    this.startProgress(force ? "等待重新同步" : "等待远端导入", 1);
     return this.runExclusive(() => this.executeCloneRemote(force)).finally(() => this.armAutomaticSyncTimer());
   }
 
   private async executeCloneRemote(force: boolean): Promise<boolean> {
-    this.setState("syncing");
+    this.beginSync("import", force ? "等待重新同步" : "等待远端导入");
     try {
       this.pendingFiles.clear();
       this.pendingAssets.clear();
@@ -1292,10 +1333,10 @@ export class SyncCoordinator {
       const previousSharedPluginIds = [...this.sharedPluginIds];
       this.sharedPluginIds = await readSharedPluginIds(vault, this.app.vault.configDir);
       const git = this.createRepository(vault);
-      this.startProgress("拉取远端 Git", 1);
+      this.startProgress("拉取远端 Git", 1, "clone");
       await git.clone((event) => this.updateProgress("拉取远端 Git", event.loaded, event.total, event.phase));
       this.updateProgress("拉取远端 Git", 1, 1, "Git 工作区已写入");
-      this.startProgress("应用远端配置", 2);
+      this.startProgress("应用远端配置", 2, "config");
       this.sharedPluginIds = await readSharedPluginIds(vault, this.app.vault.configDir);
       this.advanceProgress("公共插件白名单");
       const enabledStateChanged = await this.applySharedPluginState(vault);
@@ -1303,7 +1344,7 @@ export class SyncCoordinator {
       const sharedPluginChanged = this.sharedPluginIds.length > 0
         || this.recordSharedPluginChange(previousSharedPluginIds, this.sharedPluginIds, enabledStateChanged);
       if (sharedPluginChanged) this.restartRequiredAfterSync = true;
-      this.startProgress("检查远端附件", 1);
+      this.startProgress("检查远端附件", 1, "manifest");
       const remoteManifest = await readManifest(vault);
       this.advanceProgress(MANIFEST_PATH);
       if (!this.settings().lazyAttachments) {
@@ -1311,14 +1352,13 @@ export class SyncCoordinator {
           deferRetryableFailures: true
         });
       }
-      this.startProgress("整理本地目录", 1);
+      this.startProgress("整理本地目录", 1, "finalize");
       await pruneEmptyManagedFolders(vault, this.app.vault.configDir);
       this.advanceProgress();
       if (this.settings().privateSyncEnabled && this.settings().privateSyncWithTeam) {
         this.recordPrivatePullResult(await this.executePrivateNotesPull(vault, force));
       }
       this.lastSyncAt = Date.now();
-      this.progress = undefined;
       this.pendingFiles.clear();
       this.pendingAssets.clear();
       if (this.finishRemoteAttachmentState()) this.setState(this.privateSyncDirty ? "local-changes" : "synced");
@@ -1341,7 +1381,7 @@ export class SyncCoordinator {
     const adapter = this.createVault();
     const plan = await planFastRemoteReset(adapter, this.app.vault.configDir);
     const cleanupItems = plan.files.length + plan.directories.length + (plan.hasGitDirectory ? 1 : 0);
-    this.startProgress("清理本地知识库", Math.max(cleanupItems, 1));
+    this.startProgress("清理本地知识库", Math.max(cleanupItems, 1), "cleanup");
     for (const path of plan.files) {
       await adapter.remove(path);
       this.advanceProgress(path);
@@ -1359,8 +1399,7 @@ export class SyncCoordinator {
   }
 
   private async executeRemoteClear(): Promise<RemoteClearResult> {
-    this.progress = undefined;
-    this.setState("syncing");
+    this.beginSync("clear", "检查远端清空范围");
     try {
       const vault = this.createVault();
       this.sharedPluginIds = await readSharedPluginIds(vault, this.app.vault.configDir);
@@ -1370,7 +1409,7 @@ export class SyncCoordinator {
 
       await assertRemoteAdminPermission(this.settings(), "清空远端测试数据");
 
-      this.startProgress("检查远端清空范围", 2);
+      this.startProgress("检查远端清空范围", 2, "scan");
       const remote = await git.remoteInfo();
       this.advanceProgress("Git main");
       this.advanceProgress(attachmentStore.managedObjectLocation());
@@ -1379,16 +1418,16 @@ export class SyncCoordinator {
 
       // Delete Git branch FIRST so server-side pre-receive admin gates abort before any S3 objects are removed.
       if (remoteMainOid) {
-        this.startProgress("清空远端 Git", 1);
+        this.startProgress("清空远端 Git", 1, "branch");
         await git.deleteRemoteBranch(remoteMainOid);
         this.advanceProgress(DEFAULT_BRANCH);
       }
-      this.startProgress("删除远端附件", 1);
+      this.startProgress("删除远端附件", 1, "objects");
       const deletedObjects = await attachmentStore.clearManagedObjects((key) => this.advanceProgress(key));
 
       await writeManifest(vault, createEmptyManifest());
       if (await vault.exists(".git")) {
-        this.startProgress("重置本地 Git", 1);
+        this.startProgress("重置本地 Git", 1, "reset");
         await vault.rmdir(".git", true);
         this.advanceProgress(".git");
       }
@@ -1398,7 +1437,6 @@ export class SyncCoordinator {
       this.lastError = "";
       this.lastSyncAt = undefined;
       this.currentAuthor = undefined;
-      this.progress = undefined;
       this.setState("uninitialized");
       return { deletedS3Objects: deletedObjects, deletedGitBranch: remoteBranchExists };
     } catch (error) {
@@ -1449,7 +1487,7 @@ export class SyncCoordinator {
   /** Fetch, integrate remote HEAD, then replay the local index by three-way merge. */
   private async pullRemoteBeforeLocalConfirmation(git: GitRepository, vault: BinaryVault, syncRunId: number): Promise<RemoteReconciliationResult> {
     const manifestBeforeRemote = await readManifest(vault);
-    this.startProgress("拉取远端更改", 1);
+    this.startProgress("拉取远端更改", 1, "pull");
     await git.fetch();
     this.advanceProgress();
     const assessmentStartedAt = Date.now();
@@ -1609,8 +1647,7 @@ export class SyncCoordinator {
       privateSyncDirty: this.privateSyncDirty,
       privatePendingPaths: this.privatePendingPaths.size
     });
-    this.progress = undefined;
-    this.setState("syncing");
+    this.beginSync("cycle", "检查本地更改");
     // Consume only the captured generation. Events arriving after this point,
     // including another edit to the same path, remain queued for the next run.
     const pendingNotes = takePendingPaths(this.pendingFiles);
@@ -1629,8 +1666,7 @@ export class SyncCoordinator {
         this.recoveryCommitPending ||= recoveryCommitPending;
         if (settings.privateSyncEnabled && settings.privateSyncWithTeam) {
           await this.executePrivateNotesSync(vault);
-        }
-        this.progress = undefined;
+        } else this.progress = undefined;
         this.setState("uninitialized");
         return;
       }
@@ -1654,6 +1690,7 @@ export class SyncCoordinator {
         });
       }
       this.hasPublicStagedChanges = await git.hasStagedPublicChanges();
+      this.advanceProgress();
       const earlyRemote = await this.pullRemoteBeforeLocalConfirmation(git, vault, syncRunId);
       if (earlyRemote.conflicts.length) {
         this.enterConflict(earlyRemote.conflicts);
@@ -1790,13 +1827,13 @@ export class SyncCoordinator {
         if (guardViolations.length) {
           throw new Error(formatSyncGuardError(guardViolations));
         }
-        this.startProgress("提交本地更改", 1);
+        this.startProgress("提交本地更改", 1, "commit");
         await git.commitStaged((changes) => `Update vault: ${changes.length} files`);
         this.hasPublicStagedChanges = false;
         this.advanceProgress();
       }
       const manifestBeforeRemote = await readManifest(vault);
-      this.startProgress("拉取远端更改", 1);
+      this.startProgress("拉取远端更改", 1, "fetch");
       await git.fetch();
       this.advanceProgress();
       const initialReconciliation = await this.mergeFetchedRemote(git, vault, manifestBeforeRemote);
@@ -1811,13 +1848,13 @@ export class SyncCoordinator {
       }
       const pushResult = await pushWithNonFastForwardRetry(
         async () => {
-          this.startProgress("推送到远端", 1);
+          this.startProgress("推送到远端", 1, "push");
           await git.push();
           this.advanceProgress();
         },
         async (attempt, maximum) => {
           const manifestBeforeRetry = await readManifest(vault);
-          this.startProgress(`远端已更新，重新拉取 ${attempt}/${maximum}`, 1);
+          this.startProgress(`远端已更新，重新拉取 ${attempt}/${maximum}`, 1, "fetch");
           await git.fetch();
           this.advanceProgress();
           return this.mergeFetchedRemote(git, vault, manifestBeforeRetry);
@@ -1833,7 +1870,7 @@ export class SyncCoordinator {
         return;
       }
       await this.collectExpiredAttachmentRetention(vault);
-      this.startProgress("更新本地同步状态", 1);
+      this.startProgress("更新本地同步状态", 1, "finalize");
       const active = this.app.workspace.getActiveFile();
       this.currentAuthor = undefined;
       if (active) {
@@ -1848,12 +1885,11 @@ export class SyncCoordinator {
         await this.executePrivateNotesSync(vault);
       }
       this.lastSyncAt = Date.now();
-      this.progress = undefined;
       const queuedChanges = this.hasPublicStagedChanges
         || this.pendingFiles.size > 0
         || this.pendingAssets.size > 0
         || this.fullAttachmentScanPending
-        || (this.privateSyncDirty && settings.privateSyncEnabled && settings.privateSyncWithTeam);
+        || (this.privateSyncDirty && settings.privateSyncEnabled);
       this.logger.debug("Synchronization cycle completed", { syncRunId, queuedChanges, pendingFiles: this.pendingFiles.size, pendingAssets: this.pendingAssets.size, fullAttachmentScanPending: this.fullAttachmentScanPending, privateSyncDirty: this.privateSyncDirty, finalState: queuedChanges ? "local-changes" : "synced" });
       if (this.finishRemoteAttachmentState()) {
         this.setState(queuedChanges ? "local-changes" : "synced");
@@ -1886,7 +1922,7 @@ export class SyncCoordinator {
     if (!allowStashedLocalSignals && (this.hasPublicStagedChanges || this.pendingFiles.size || this.pendingAssets.size || this.fullAttachmentScanPending || this.recoveryCommitPending)) {
       return { conflicts: [], deferred: true };
     }
-    this.startProgress("合并远端更改", 1);
+    this.startProgress("合并远端更改", 1, "merge");
     const previousSharedPluginIds = [...this.sharedPluginIds];
     const changedPathsStartedAt = Date.now();
     const remoteWritePaths = await git.remoteChangedPaths();
@@ -1949,7 +1985,7 @@ export class SyncCoordinator {
   private async executePrivateNotesSync(vault: BinaryVault): Promise<void> {
     const settings = this.settings();
     if (!settings.privateSyncEnabled) return;
-    this.startProgress("同步私人笔记", 1);
+    this.startProgress("同步私人笔记", 1, "private");
     await this.flushPrivateStatePersistence();
     const pendingForRun = takePendingPaths(this.privatePendingPaths);
     const fullScanForRun = this.privateFullScanPending;
@@ -1981,7 +2017,7 @@ export class SyncCoordinator {
   private async executePrivateNotesPull(vault: BinaryVault, overwriteLocal = false): Promise<PrivateSyncResult> {
     const settings = this.settings();
     if (!settings.privateSyncEnabled) throw new Error("请先在设置中启用“私人笔记多端同步”");
-    this.startProgress("从远端导入私人笔记", 1);
+    this.startProgress("从远端导入私人笔记", 1, "private");
     await this.flushPrivateStatePersistence();
     const pendingBeforePull = takePendingPaths(this.privatePendingPaths);
     let result: PrivateSyncResult;
@@ -2254,7 +2290,7 @@ export class SyncCoordinator {
 
     const plans: AttachmentPlan[] = [];
     const knownObjects = new Set(Object.values(next.files).map((entry) => `${entry.sha256}:${entry.size}`));
-    this.startProgress(forceFullScan ? "筛选待规范附件" : "检查改动附件", candidates.size);
+    this.startProgress(forceFullScan ? "筛选待规范附件" : "检查改动附件", candidates.size, "assets");
     for (const sourcePath of candidates) {
       const file = this.app.vault.getAbstractFileByPath(sourcePath);
       if (!(file instanceof TFile) || (!isAssetPath(file.path) && !pendingAssets.has(normalizeVaultPath(file.path)))) {
@@ -2297,7 +2333,7 @@ export class SyncCoordinator {
     if (uploads.length) {
       const attachmentStore = createAttachmentStore(this.settings(), this.logger);
       if (!attachmentStore.enabled()) throw new Error("公共附件对象存储配置不完整");
-      this.startProgress("上传新附件", uploads.length);
+      this.startProgress("上传新附件", uploads.length, "upload");
       await runWithConcurrency(uploads, ATTACHMENT_UPLOAD_CONCURRENCY, async (plan) => {
         const uploadStartedAt = Date.now();
         this.logger.debug("Attachment upload started", { path: plan.sourcePath, hash: plan.hash, size: plan.size, mime: plan.mime });
@@ -2408,7 +2444,7 @@ export class SyncCoordinator {
       .map((path) => this.app.vault.getAbstractFileByPath(path))
       .filter((file): file is TFile => file instanceof TFile && file.extension === "md");
     if (!notes.length) return candidates;
-    this.startProgress("检查改动笔记", notes.length);
+    this.startProgress("检查改动笔记", notes.length, "notes");
     for (const file of notes) {
       const content = await this.app.vault.read(file);
       for (const path of collectMarkdownReferences(content, file.path)) candidates.add(path);
@@ -2545,7 +2581,9 @@ export class SyncCoordinator {
       this.pendingFiles.add(currentPath);
       for (const attachment of plan.attachments) this.pendingAssets.add(attachment.targetPath);
       this.recordPrivateMigration();
-      if (this.hasPublicStagedChanges) this.setState("local-changes");
+      // A local-only vault has no Git index. Still settle the transfer so
+      // its mobile progress dialog cannot block the next link confirmation.
+      this.setState(this.hasPublicStagedChanges ? "local-changes" : "uninitialized");
       this.scheduleSync();
       if (plan.attachments.length) {
         this.callbacks.onNotice(`私人草稿已发布，并整理 ${plan.attachments.length} 个附件。`);
@@ -2695,7 +2733,7 @@ export class SyncCoordinator {
       this.pendingFiles.add(normalizeVaultPath(originalPath));
       for (const sourcePath of removedSources) this.pendingAssets.add(sourcePath);
       this.recordPrivateMigration();
-      if (this.hasPublicStagedChanges) this.setState("local-changes");
+      this.setState(this.hasPublicStagedChanges ? "local-changes" : "uninitialized");
       this.scheduleSync();
       if (plan.attachments.length) {
         this.callbacks.onNotice(`笔记已移入“私人笔记”，并整理 ${plan.attachments.length} 个附件。`);
@@ -2818,7 +2856,7 @@ export class SyncCoordinator {
   private async rewriteLinksForRenames(renames: ReadonlyMap<string, string>): Promise<boolean> {
     if (!renames.size) return false;
     const markdownFiles = this.app.vault.getMarkdownFiles();
-    this.startProgress("更新附件链接", markdownFiles.length);
+    this.startProgress("更新附件链接", markdownFiles.length, "links");
     let changed = false;
     for (const file of markdownFiles) {
       const original = await this.app.vault.read(file);
@@ -2951,7 +2989,7 @@ export class SyncCoordinator {
       candidateBytes,
       deferredRetries: options.deferRetryableFailures === true
     });
-    this.startProgress("下载远端附件", entries.length);
+    this.startProgress("下载远端附件", entries.length, "download");
 
     const materializeOne = async (path: string, entry: AssetManifestEntry): Promise<void> => {
       const localStat = await vault.stat(path);
@@ -3142,24 +3180,45 @@ export class SyncCoordinator {
     return false;
   }
 
+  private beginSync(operation: SyncOperation, phase: string): void {
+    const settings = this.settings();
+    const joint = (operation === "cycle" || operation === "initialize" || operation === "import") && settings.privateSyncEnabled && settings.privateSyncWithTeam;
+    this.timeline = new SyncTimeline(operation, joint);
+    if (operation === "cycle") this.timeline.enter("scan");
+    this.progress = { phase, current: 0, total: 1, overallPercent: 0 };
+    this.setState("syncing");
+  }
+
   private setState(state: SyncState): void {
     const previous = this.state;
+    if (previous === "syncing" && state !== "syncing") {
+      // Cancellation and deferral explicitly discard progress before settling.
+      if (this.progress && (state === "synced" || state === "local-changes" || state === "uninitialized")) {
+        this.progress = { ...this.progress, overallPercent: 100 };
+        this.callbacks.onSnapshot(this.snapshot());
+      }
+      this.timeline = undefined;
+      this.progress = undefined;
+    }
     this.state = state;
     this.logger.debug("Synchronization state changed", { syncRunId: this.activeSyncRunId, from: previous, to: state, pendingFiles: this.pendingFiles.size, pendingAssets: this.pendingAssets.size, privateSyncDirty: this.privateSyncDirty, privatePendingPaths: this.privatePendingPaths.size, privateSyncEnabled: this.settings().privateSyncEnabled, progress: this.progress ? { phase: this.progress.phase, current: this.progress.current, total: this.progress.total } : undefined });
     this.callbacks.onSnapshot(this.snapshot());
   }
 
-  private startProgress(phase: string, total: number): void {
+  private startProgress(phase: string, total: number, step: SyncStep = "single"): void {
     this.logger.debug("Sync phase started", { phase, total });
-    this.progress = { phase, current: 0, total, item: undefined };
+    this.timeline?.enter(step);
+    this.progress = { phase, current: 0, total, overallPercent: this.timeline?.measure(0, total) ?? 0 };
     this.callbacks.onSnapshot(this.snapshot());
   }
 
   private updateProgress(phase: string, current: number, total: number, item?: string): void {
-    const safeTotal = Math.max(total, 1);
+    const safeTotal = Number.isFinite(total) ? Math.max(total, 1) : 1;
+    const count = Number.isFinite(current) ? Math.min(Math.max(current, 0), safeTotal) : 0;
     this.progress = {
       phase,
-      current: Math.min(Math.max(current, 0), safeTotal),
+      current: count,
+      overallPercent: this.timeline?.measure(count, safeTotal) ?? Math.floor(100 * count / safeTotal),
       total: safeTotal,
       item
     };
@@ -3168,13 +3227,8 @@ export class SyncCoordinator {
 
   private advanceProgress(item?: string): void {
     if (!this.progress) return;
-    this.progress = {
-      ...this.progress,
-      current: Math.min(this.progress.current + 1, this.progress.total),
-      item
-    };
+    this.updateProgress(this.progress.phase, this.progress.current + 1, this.progress.total, item);
     this.logger.debug("Sync progress advanced", { phase: this.progress.phase, current: this.progress.current, total: this.progress.total, item });
-    this.callbacks.onSnapshot(this.snapshot());
   }
 
   private isOffline(error: unknown): boolean {

@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { parseArgs } from 'node:util';
 import { createDesktop, createReport, desktopOptions, listenLocal, pluginDir, until } from './e2e/desktop.mjs';
 import { fixtureEpub } from './e2e/epub-fixture.mjs';
+import { bookBoundaries } from './e2e/book-boundaries.mjs';
 
 const { values: options } = parseArgs({ options: desktopOptions });
 if (options.help) {
@@ -19,8 +20,11 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const asset = (bytes, ext) => `assets/tc-sha256-${hash(bytes)}.${ext}`;
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aMXsAAAAASUVORK5CYII=', 'base64');
 const cover = asset(png, 'png');
-const epub = Buffer.alloc(8 * 1024 * 1024 + 137, 65);
-epub.set([80,75,3,4]);
+const epub = Buffer.from(fixtureEpub({padding:8 * 1024 * 1024 + 137}));
+// Reconstruct the stored zero padding in the renderer, rather than sending 11 MB over CDP.
+const paddingStart = epub.indexOf(Buffer.alloc(1024));
+assert.ok(paddingStart>0);
+const suffixStart = paddingStart + 8 * 1024 * 1024;
 const ebook = asset(epub, 'epub');
 const logbook = Buffer.from(fixtureEpub());
 const card = '书库/《山海》.md';
@@ -171,7 +175,11 @@ try {
     assert.equal(await evaluate(`${q(target(card)+' .tc-book-by a')}.href`), `${endpoint}/source`);
     assert.equal(read(card).split('---').at(-1).trim(), '');
   });
-  const dropOnCard = name => evaluate(`(()=>{const data=new DataTransfer();const bytes=new Uint8Array(${epub.length}).fill(65);bytes.set([80,75,3,4]);data.items.add(new File([bytes],${JSON.stringify(name)},{type:'application/epub+zip'}));const el=${q(target(card))};for(const type of ['dragover','drop']) el.dispatchEvent(new DragEvent(type,{dataTransfer:data,bubbles:true,cancelable:true}))})()`);
+  const dropOnCard = name => evaluate(`(()=>{const data=new DataTransfer();const bytes=new Uint8Array(${epub.length});
+    const decode=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+    bytes.set(decode('${epub.subarray(0,paddingStart).toString('base64')}'));
+    bytes.set(decode('${epub.subarray(suffixStart).toString('base64')}'),${suffixStart});
+    data.items.add(new File([bytes],${JSON.stringify(name)},{type:'application/epub+zip'}));const el=${q(target(card))};for(const type of ['dragover','drop']) el.dispatchEvent(new DragEvent(type,{dataTransfer:data,bubbles:true,cancelable:true}))})()`);
   const cancelMismatch = async replacing => {
     await dropOnCard('远航.epub');
     const modal='.team-core-confirm-modal';
@@ -410,6 +418,35 @@ try {
     await until(()=>exists(priv)&&!exists(shared)&&read(priv).includes('海岸笔记'),'banner retraction');
     await wait(`${banner}?.textContent.includes('共享到团队共读')`,'private banner');
     assert.ok(exists(pub)&&exists(journalCover));
+  });
+  await run('delete-book-cancel-and-preserve-shared-assets',async()=>{
+    const pub='书库/《航海日志》.md',priv='私人笔记/读书批注/《航海日志》- Reader.md',binding=asset(logbook,'epub');
+    const sibling='书库/共同阅读.md',article='书库/海岸书评.md';
+    await create(sibling,`---\ntype: book\nebook: "[[${binding}]]"\n---\n`);
+    await create(article,'[[书库/《航海日志》]]\n阅读感想');
+    await shelf();await click(`${target(pub)} .tc-book-title`);
+    await wait(`app.workspace.activeLeaf.view.getState().card==='${pub}'`,'reader opened');
+    await shelf();await menu(pub,'删除书籍');await visible('.tc-book-cleanup input');
+    assert.ok(await evaluate(`${q('.tc-book-cleanup input')}.checked`));
+    assert.match(await evaluate(`${q('.team-core-confirm-description')}.textContent`),/公共书架.*航海日志/);
+    await desktop.screenshot('desktop-v030-delete-book');
+    await click('.team-core-confirm-actions button:first-child');assert.ok(exists(pub));
+    await shelf();await click('.tc-books-layout button[aria-label="表格"]');await visible('tbody '+target(pub));
+    await menu(pub,'删除书籍',true);await click('.team-core-confirm-modal .mod-cta');
+    await until(()=>!exists(pub)&&!exists(journalCover),'only unreferenced cover deleted');
+    await wait(`!${q(target(pub))} && !app.workspace.getLeavesOfType('team-core-book-reader').some(l=>l.getViewState().state.card==='${pub}')`,'removed card and reader');
+    assert.ok(exists(binding)&&exists(sibling)&&read(priv).includes('海岸笔记')&&read(article).includes('阅读感想'));
+    await menu(sibling,'删除书籍');await click('.tc-book-cleanup input');await click('.team-core-confirm-modal .mod-cta');
+    await until(()=>!exists(sibling),'card only');assert.ok(exists(binding));
+  });
+  await run('live-roundtrip-rebind-import-and-conflict',async()=>{
+    const automatic=await evaluate(`app.vault.getConfig('alwaysUpdateLinks')`);
+    try {
+      await evaluate(`app.vault.setConfig('alwaysUpdateLinks',false)`);
+      assert.equal(await evaluate(`app.vault.getConfig('alwaysUpdateLinks')`),false);
+      report.data.boundaries=await bookBoundaries(evaluate);
+      assert.equal(report.data.boundaries.skippedLinkUpdates,3);
+    } finally {await evaluate(`app.vault.setConfig('alwaysUpdateLinks',${JSON.stringify(automatic)})`)}
   });
   assert.deepEqual(desktop.consoleMessages, []);
 } catch (error) { report.error(error); }

@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 340" role="img" aria-label="公共区与私人区边界示意图">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#14141b"/>
+      <stop offset="100%" stop-color="#1c1c28"/>
+    </linearGradient>
+    <linearGradient id="pubGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2a1f45"/>
+      <stop offset="100%" stop-color="#1e1930"/>
+    </linearGradient>
+    <linearGradient id="privGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#16302d"/>
+      <stop offset="100%" stop-color="#142325"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="880" height="340" rx="16" fill="url(#bg)"/>
+
+  <!-- Public Zone -->
+  <rect x="28" y="28" width="356" height="214" rx="12" fill="url(#pubGrad)" stroke="#8b5cf6" stroke-width="1.8"/>
+  <rect x="46" y="46" width="116" height="28" rx="14" fill="#7c3aed"/>
+  <text x="104" y="65" fill="#ffffff" font-family="system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" text-anchor="middle">公共区（全队可见）</text>
+
+  <text x="48" y="102" fill="#e5e7eb" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="600">📂 01-硬件与电路 / 04-软件开发与AI / ...</text>
+  <text x="48" y="128" fill="#e5e7eb" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="600">📚 书库/（公共书籍卡与共读批注）</text>
+  <text x="48" y="154" fill="#9ca3af" font-family="system-ui, -apple-system, sans-serif" font-size="12.5">🖼 公共图片与电子书自动存进隐藏目录 assets/</text>
+
+  <rect x="48" y="176" width="316" height="46" rx="8" fill="#131020" stroke="#6d28d9" stroke-width="1"/>
+  <text x="206" y="196" fill="#c4b5fd" font-family="system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="600" text-anchor="middle">点击右下角状态栏 → 双向同步给全队</text>
+  <text x="206" y="213" fill="#9ca3af" font-family="system-ui, -apple-system, sans-serif" font-size="11.5" text-anchor="middle">走团队 Git 历史 + 公共图床（按需下载不爆硬盘）</text>
+
+  <!-- Private Zone -->
+  <rect x="496" y="28" width="356" height="214" rx="12" fill="url(#privGrad)" stroke="#14b8a6" stroke-width="1.8"/>
+  <rect x="514" y="46" width="132" height="28" rx="14" fill="#0d9488"/>
+  <text x="580" y="65" fill="#ffffff" font-family="system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" text-anchor="middle">🔒 私人区（仅自己）</text>
+
+  <text x="516" y="102" fill="#e5e7eb" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="600">📂 私人笔记/（草稿、随笔、剪藏）</text>
+  <text x="516" y="128" fill="#e5e7eb" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="600">📖 私人笔记/书库/ &amp; 读书批注/</text>
+  <text x="516" y="154" fill="#9ca3af" font-family="system-ui, -apple-system, sans-serif" font-size="12.5">🛡 绝不会随着团队同步误推给其他人</text>
+
+  <rect x="516" y="176" width="316" height="46" rx="8" fill="#0d1b1e" stroke="#0f766e" stroke-width="1"/>
+  <text x="674" y="196" fill="#5eead4" font-family="system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="600" text-anchor="middle">默认仅存本机 · 可选连个人网盘多端同步</text>
+  <text x="674" y="213" fill="#9ca3af" font-family="system-ui, -apple-system, sans-serif" font-size="11.5" text-anchor="middle">支持 S3 / WebDAV（如坚果云、阿里云 OSS）4 路并发</text>
+
+  <!-- Center Security Barrier -->
+  <line x1="392" y1="128" x2="488" y2="128" stroke="#ef4444" stroke-width="2" stroke-dasharray="5 5"/>
+  <circle cx="440" cy="128" r="18" fill="#2b1419" stroke="#ef4444" stroke-width="1.8"/>
+  <text x="440" y="133" fill="#fca5a5" font-family="system-ui, -apple-system, sans-serif" font-size="15" font-weight="700" text-anchor="middle">✕</text>
+  <text x="440" y="164" fill="#fca5a5" font-family="system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="600" text-anchor="middle">公共区禁连私人区</text>
+  <text x="440" y="180" fill="#9ca3af" font-family="system-ui, -apple-system, sans-serif" font-size="11" text-anchor="middle">同步前保安自动拦截</text>
+
+  <!-- Bottom Status Bar Mock -->
+  <rect x="28" y="264" width="824" height="50" rx="10" fill="#101016" stroke="#2e2e3d" stroke-width="1"/>
+  <text x="48" y="294" fill="#9ca3af" font-family="system-ui, -apple-system, sans-serif" font-size="12.5">Obsidian 右下角状态栏一目了然：</text>
+  <rect x="260" y="275" width="166" height="28" rx="6" fill="#192e24" stroke="#22c55e" stroke-width="1"/>
+  <text x="343" y="293" fill="#86efac" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="600" text-anchor="middle">✓ Oldeng Team Core: 已同步</text>
+  <rect x="442" y="275" width="194" height="28" rx="6" fill="#2e2414" stroke="#f59e0b" stroke-width="1"/>
+  <text x="539" y="293" fill="#fcd34d" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="600" text-anchor="middle">● Oldeng Team Core: 有本地修改</text>
+  <text x="654" y="293" fill="#9ca3af" font-family="system-ui, -apple-system, sans-serif" font-size="12">← 点它一键同步，改回原样自动恢复</text>
+</svg>

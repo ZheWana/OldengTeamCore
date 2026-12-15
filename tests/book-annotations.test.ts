@@ -15,7 +15,7 @@ const note: Annotation = {id:"test",spine:0,start:4,end:9,color:"blue",created:"
 const priv = "私人笔记/读书批注/《旅途》- Alice.md", pub = "书库/批注/《旅途》- Alice.md";
 const body = (author:string) => appendAnnotation(`---\ntype: book-annotation\nbook: "[[书库/《旅途》]]"\nauthor: "${author}"\n---\n`,note);
 
-function setup() {
+function setup(fallback?:string) {
   const files:Record<string,string> = {[book.path]:"card"};
   type File = {path:string};
   const file = (path:string)=>path in files ? {path} : null;
@@ -25,7 +25,12 @@ function setup() {
     vault:{ configDir:".obsidian",getFileByPath:file,getAbstractFileByPath:file,getMarkdownFiles:()=>Object.keys(files).map(file),
       adapter:{exists:async (path:string)=>path in files},getFolderByPath:()=>null,createFolder:vi.fn(),read,cachedRead:read,
       create:async (path:string,s:string)=>{files[path]=s;},process:async ({path}:File,fn:(s:string)=>string)=>{files[path]=fn(files[path]);}},
-    fileManager:{renameFile},metadataCache:{getFirstLinkpathDest:(target:string)=>file(target+".md"),
+    fileManager:{renameFile,processFrontMatter:async({path}:File,update:(fm:Record<string,unknown>)=>void)=>{
+      const original=files[path];
+      const fm={type:"book-annotation",author:original.includes('author: "Alice"')?"Alice":"Bob",book:JSON.parse(/^book: (.+)$/m.exec(original)![1]) as string};
+      update(fm);
+      files[path]=original.replace(/^book: .+$/m,`book: ${JSON.stringify(fm.book)}`);
+    }},metadataCache:{getFirstLinkpathDest:(target:string)=>file(target+".md") ?? (fallback&&target==="书库/《旅途》"?file(fallback):null),
       getFileCache:({path}:File)=>({frontmatter:path===book.path? {type:"book",ebook:book.ebook} :
         {type:"book-annotation",book:"[[书库/《旅途》]]",author:files[path].includes("Alice")?"Alice":"Bob"}})}
   } as unknown as App;
@@ -33,6 +38,21 @@ function setup() {
 }
 
 describe("book annotations",()=>{
+  it("repairs only my stale private backlink when automatic link updates are off",async()=>{
+    const other=priv.replace("Alice","Bob"),edited=priv.replace("Alice","other"),dest="私人笔记/"+book.path;
+    const {files,service}=setup(dest);
+    files[priv]=files[pub]=files[edited]=body("Alice");
+    files[other]=body("Bob");
+    const refs=service.privateReferences(book);
+    expect(refs.map(f=>f.path).sort()).toEqual([priv,edited].sort());
+    files[dest]=files[book.path];delete files[book.path];
+    const redirected=files[edited]=body("Alice").replace("[[书库/《旅途》]]","[[书库/另一本书]]");
+    await service.retargetPrivate(refs,book.path,dest);
+    expect(files[priv]).toBe(body("Alice").replace("[[书库/《旅途》]]","[[私人笔记/书库/《旅途》]]"));
+    expect(files[edited]).toBe(redirected);
+    expect(files[pub]).toBe(body("Alice"));
+    expect(files[other]).toBe(body("Bob"));
+  });
   it("exports only my private and public excerpts in chapter and offset order",()=>{
     const mine = {...note,path:priv,scope:"private" as const,author:"Alice",thought:"起航的想法"};
     const draft=annotationDraft([{...mine,spine:2,chapter:"返航",quote:"码头",thought:""},

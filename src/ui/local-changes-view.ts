@@ -1,5 +1,5 @@
 import { ItemView, Modal, Notice, TFile, WorkspaceLeaf, setIcon, setTooltip, type App } from "obsidian";
-import type { LocalChangeCategory, LocalChangeItem, LocalChangeSnapshot } from "../types";
+import type { LocalChangeCategory, LocalChangeItem, LocalChangeSnapshot, SyncSnapshot } from "../types";
 import { requestConfirmation } from "../confirm";
 import { PRIVATE_FOLDER } from "../constants";
 import { LOCAL_CHANGES_VIEW_TYPE } from "./shared";
@@ -215,12 +215,16 @@ export class TeamCoreLocalChangesView extends ItemView {
   private viewportEl: HTMLElement | null = null;
   private contentHostEl: HTMLElement | null = null;
   private refreshBtnEl: HTMLButtonElement | null = null;
+  private refreshTimer?: number;
+  private syncing = false;
+  private unsubscribe?: () => void;
 
   constructor(
     leaf: WorkspaceLeaf,
     private readonly getSnapshot: () => Promise<LocalChangeSnapshot>,
     private readonly discardChange: (item: LocalChangeItem) => Promise<"restored" | "removed">,
-    private readonly readHeadText?: (path: string) => Promise<string | undefined>
+    private readonly readHeadText: (path: string) => Promise<string | undefined>,
+    private readonly subscribe: (listener: (snapshot: SyncSnapshot) => void) => () => void
   ) {
     super(leaf);
   }
@@ -231,7 +235,29 @@ export class TeamCoreLocalChangesView extends ItemView {
 
   async onOpen(): Promise<void> {
     this.ensureShell();
-    await this.render();
+    const schedule = () => {
+      window.clearTimeout(this.refreshTimer);
+      if (!this.syncing) this.refreshTimer = window.setTimeout(() => void this.render(), 250);
+    };
+    const { vault } = this.app;
+    const events = [vault.on("create", schedule), vault.on("modify", schedule), vault.on("delete", schedule), vault.on("rename", schedule)];
+    const off = this.subscribe(snapshot => {
+      this.syncing = snapshot.state === "syncing";
+      schedule();
+    });
+    this.unsubscribe = () => {
+      off();
+      for (const event of events) vault.offref(event);
+      window.clearTimeout(this.refreshTimer);
+    };
+    if (!this.syncing) await this.render();
+  }
+
+  onClose(): Promise<void> {
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    this.renderRevision++;
+    return Promise.resolve();
   }
 
   private ensureShell(): void {
@@ -259,6 +285,7 @@ export class TeamCoreLocalChangesView extends ItemView {
   }
 
   async render(): Promise<void> {
+    window.clearTimeout(this.refreshTimer);
     this.ensureShell();
     const viewport = this.viewportEl;
     const content = this.contentHostEl;
@@ -439,6 +466,7 @@ export class TeamCoreLocalChangesView extends ItemView {
       diffBtn.addEventListener("click", () => void this.openDiffPreview(item.path));
     }
 
+    if (item.area === "public" && item.category === "attachments") return;
     const undo = rowActions.createEl("button", {
       cls: "team-core-lc-undo",
       text: "撤销"
@@ -505,7 +533,7 @@ export class TeamCoreLocalChangesView extends ItemView {
     try {
       const existsLocally = await this.app.vault.adapter.exists(path);
       const [oldText, newText] = await Promise.all([
-        this.readHeadText ? this.readHeadText(path) : Promise.resolve(undefined),
+        this.readHeadText(path),
         existsLocally ? this.app.vault.adapter.read(path) : Promise.resolve(undefined)
       ]);
       if (oldText === undefined && newText === undefined) {

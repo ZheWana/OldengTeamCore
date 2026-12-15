@@ -42,6 +42,38 @@ function location(loc: Partial<Location>): Location | undefined {
 
 export function pdfRects(note: PdfLocation): PdfRect[] { return note.kind === "pdf-text" ? note.rects : [note.rect]; }
 
+export function groupNotes(notes: Note[], author: string, team: boolean, thoughtsOnly: boolean, pdf: boolean): Map<number,Note[]> {
+  const groups = new Map<number,Note[]>();
+  const visible = notes.filter(n=>Boolean(n.kind)===pdf && ((author && n.author===author) || (team && n.scope==="public")) && (!thoughtsOnly || n.thought.trim()));
+  for (const note of visible.sort(compareNotes)) {
+    const index = note.kind ? note.page : note.spine;
+    const group = groups.get(index);
+    if (group) group.push(note);
+    else groups.set(index,[note]);
+  }
+  return groups;
+}
+
+// Group by source position, never by quote alone: repeated sentences on one page
+// must not share a thread. PDF coordinates may differ slightly across devices.
+export function threadKey(note: Note): string {
+  if (!note.kind) return `${note.spine}:${note.start}:${note.end}`;
+  const [x,y] = pdfRects(note)[0];
+  return `${note.kind}:${note.page}:${Math.round(x*100)}:${Math.round(y*100)}:${note.quote}`;
+}
+
+export function peerThreads(notes: Note[], author: string): Map<string,Note[]> {
+  const threads = new Map<string,Note[]>();
+  for (const note of notes) {
+    if (note.scope!=="public" || (author && note.author===author) || !note.thought.trim()) continue;
+    const key = threadKey(note);
+    const thread = threads.get(key);
+    if (thread) thread.push(note);
+    else threads.set(key,[note]);
+  }
+  return threads;
+}
+
 function compareNotes(a: Location, b: Location): number {
   if (a.kind && b.kind) {
     const [x,y] = pdfRects(a)[0], [u,v] = pdfRects(b)[0];
@@ -191,6 +223,33 @@ export class BookAnnotations {
     const author = typeof fm?.author === "string" ? fm.author.trim() : "";
     if (scope === "private" && (!author || author !== this.author)) return;
     return {path: file.path, author, scope};
+  }
+
+  // Obsidian may leave links untouched when automatic link updates are off.
+  // Capture ownership before the rename, when even short links still resolve.
+  privateReferences(book:BookRef):TFile[] {
+    const {vault,metadataCache}=this.app;
+    return vault.getMarkdownFiles().filter(file=>isPrivatePath(file.path) &&
+      this.source(book,file,metadataCache.getFileCache(file)?.frontmatter)?.scope==="private");
+  }
+
+  async retargetPrivate(files:TFile[],from:string,to:string):Promise<void> {
+    // A stale full path can still resolve by basename. Compare the actual
+    // link, otherwise a later same-name book can silently steal this note.
+    const oldTarget=(value:unknown)=>typeof value==="string" &&
+      value.trim().replace(/^\[\[(.*)\]\]$/,"$1").split(/[|#]/)[0].trim().replace(/\.md$/i,"")===from.replace(/\.md$/i,"");
+    for (const file of files) {
+      if (!isPrivatePath(file.path)) continue;
+      const current=metadata(await this.app.vault.read(file));
+      if (!oldTarget(current?.book) && this.cardPath(file.path,current)!==from) continue;
+      await this.app.fileManager.processFrontMatter(file,(fm:Record<string,unknown>)=>{
+        if (fm.type!=="book-annotation" || fm.author!==this.author || !isPrivatePath(file.path)) return;
+        if (oldTarget(fm.book) || this.cardPath(file.path,fm)===from) {
+          const suffix=typeof fm.book==="string" ? /([|#].*?)\]\]$/.exec(fm.book.trim())?.[1]??"" : "";
+          fm.book=`[[${to.replace(/\.md$/i,"")}${suffix}]]`;
+        }
+      });
+    }
   }
 
   async collect(book: BookRef): Promise<Collection> {

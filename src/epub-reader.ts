@@ -19,7 +19,8 @@ export function epubSource(size: number, resource: string | (() => string), read
   return { size, async read(start, length) {
     if (size <= 8 * MiB) {
       small ??= readBinary();
-      return new Uint8Array(await small, start, length);
+      // PDF.js transfers ownership to its worker. Never detach the cached bytes.
+      return new Uint8Array(await small, start, length).slice();
     }
     if (archive) return new Uint8Array(await archive.slice(start, start + length).arrayBuffer());
     const end = start + length - 1;
@@ -202,21 +203,33 @@ export class EpubChapter {
 
   async loadImages(): Promise<void> {
     let remaining = 32 * MiB;
-    for (const { element, path } of this.images) {
-      if (this.disposed) return;
-      let url = this.urls.get(path);
-      if (!url) {
-        if (!remaining) continue;
+    const viewport=this.root.parentElement?.getBoundingClientRect();
+    const groups=new Map<string,{distance:number;elements:HTMLImageElement[]}>();
+    for (const {element,path} of this.images) {
+      const rect=viewport && element.getBoundingClientRect();
+      const distance=viewport && rect ? Math.max(0,rect.left-viewport.right,viewport.left-rect.right,rect.top-viewport.bottom,viewport.top-rect.bottom) : 0;
+      const group=groups.get(path) ?? {distance,elements:[]};
+      group.distance=Math.min(group.distance,distance);
+      group.elements.push(element);
+      groups.set(path,group);
+    }
+    const queue=[...groups].sort((a,b)=>a[1].distance-b[1].distance);
+    let index=0;
+    const worker=async()=>{
+      while (!this.disposed && remaining && index<queue.length) {
+        const [path,{elements}]=queue[index++];
         try {
           const blob = await this.book.image(path, Math.min(remaining, 12 * MiB));
           if (this.disposed) return;
+          if (blob.size>remaining) continue;
           remaining -= blob.size;
-          url = URL.createObjectURL(blob);
+          const url = URL.createObjectURL(blob);
           this.urls.set(path, url);
+          for (const element of elements) element.src=url;
         } catch { continue; } // An unavailable illustration must not hide the chapter text.
       }
-      element.src = url;
-    }
+    };
+    await Promise.all(Array.from({length:Math.min(4,queue.length)},worker));
   }
 
   /** Text offsets are UTF-16 positions in this chapter, independent of layout. */
@@ -247,6 +260,7 @@ export class EpubChapter {
 }
 
 export class EpubBook {
+  private lastChapter?:{path:string;xml:Document};
   readonly spine: string[] = [];
   toc: TocEntry[] = [];
   title = "";
@@ -333,7 +347,8 @@ export class EpubBook {
   async chapter(spineIndex: number, doc: Document): Promise<EpubChapter> {
     const path = this.spine[spineIndex];
     if (!path) throw new Error("章节不存在");
-    const xml = await this.archive.xml(path);
+    const xml = this.lastChapter?.path===path ? this.lastChapter.xml : await this.archive.xml(path);
+    this.lastChapter={path,xml};
     const body = named(xml, "body")[0];
     if (!body) throw new Error("章节没有正文");
     return new EpubChapter(spineIndex, doc, body, path, this);

@@ -1,6 +1,6 @@
 {
   "name": "team-core",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Cross-platform Oldeng Team Core collaboration plugin for Obsidian",
   "main": "main.js",
   "type": "module",
@@ -27,6 +27,9 @@
     "lint:obsidian": "node scripts/obsidian-lint.mjs",
     "check": "npm run build && npm run typecheck && npm test && npm run lint",
     "verify-release": "node scripts/verify-release.mjs",
+    "docs:dev": "vitepress dev docs",
+    "docs:build": "vitepress build docs",
+    "docs:preview": "vitepress preview docs",
     "version": "node scripts/version-bump.mjs && git add manifest.json versions.json"
   },
   "devDependencies": {
@@ -45,6 +48,7 @@
     "stylelint": "^16.26.1",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.72.1",
+    "vitepress": "^1.6.4",
     "vitest": "^4.1.12"
   },
   "license": "MIT",

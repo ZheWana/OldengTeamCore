@@ -11,6 +11,7 @@ import type { AiBridgeRuntimeInfo } from "../ai-bridge";
 import { fetchRemoteTeamConfig, pushRemoteTeamConfig } from "../remote-config";
 import { DEFAULT_INBOX_NOTE_PATH, extractNoteSections, resolveInboxTargetPath } from "../inbox-pull";
 import { AgentsRulesModal, AuthorDisplayMappingsModal, SharedPluginsModal } from "./settings-modals";
+import { MINDMAP_ICON } from "./shared";
 
 type TeamCorePluginHost = Plugin & {
   teamCoreSettings: TeamCoreSettings;
@@ -423,6 +424,9 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     });
     setting.addButton((button) => {
       button.setButtonText("知识库导图").onClick(() => void this.teamPlugin.openMindmap());
+      const icon = button.buttonEl.createSpan({ cls: "text-icon" });
+      setIcon(icon, MINDMAP_ICON);
+      button.buttonEl.prepend(icon);
     });
     setting.addButton((button) => {
       button.setButtonText("团队看板").onClick(() => void this.teamPlugin.openDashboard());
@@ -1264,9 +1268,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     setting.addToggle((component) => {
       component.setValue(this.teamPlugin.teamCoreSettings.privateSyncEnabled);
       component.onChange(async (enabled) => {
-        this.teamPlugin.teamCoreSettings.privateSyncEnabled = enabled;
-        this.resetPrivateSyncState();
-        await this.teamPlugin.saveSettings();
+        await this.teamPlugin.coordinator.setPrivateSyncEnabled(enabled);
         this.refreshSettings();
       });
     });

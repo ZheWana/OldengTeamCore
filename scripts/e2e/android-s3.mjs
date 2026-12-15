@@ -13,6 +13,13 @@ export function androidS3(downloads) {
   const objects = new Map(), parts = new Map(), entries = {};
   const stats = { putPeak:0, getPeak:0, parts:[], ranges:[], commits:0, errors:[], requests:[] };
   const active = { GET:0, PUT:0 };
+  let gate;
+  function hold(match) {
+    let release;
+    const ready = new Promise(resolve=>{release=resolve;});
+    gate = { match, ready };
+    return () => { gate=undefined; release(); };
+  }
   for (const [name,bytes] of downloads) {
     const key = root+'files/'+Buffer.from(name).toString('base64url');
     entries[name] = {sha256:digest(bytes),size:bytes.length,updatedAt:Date.now(),objectKey:key.slice('/fixture/'.length)};
@@ -25,6 +32,7 @@ export function androidS3(downloads) {
     const reply=(status,bytes='',headers={})=>{res.writeHead(status,{'content-length':Buffer.byteLength(bytes),...headers});res.end(bytes);};
     if (!key.startsWith(root)) return reply(404);
     const old=objects.get(key), method=req.method;
+    if (gate?.match(method,key===index)) await gate.ready;
     stats.requests.push(method+(q.size?' '+q.toString():'')+(method==='HEAD'?(old?' hit':' miss'):''));
     const chunks=[];
     for await(const chunk of req) chunks.push(chunk);
@@ -72,7 +80,7 @@ export function androidS3(downloads) {
     return reply(404);
   }
   const server=createServer((req,res)=>request(req,res).catch(e=>{stats.errors.push(e.message);res.writeHead(400);res.end();}));
-  return {server,stats,verify(uploads){
+  return {server,stats,hold,verify(uploads){
     assert.deepEqual(stats.errors,[]);
     const manifest=JSON.parse(objects.get(index)).entries;
     for(const [name,bytes] of uploads){

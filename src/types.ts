@@ -276,6 +276,8 @@ export interface LocalChangeSnapshot {
 }
 
 export interface SyncProgress {
+  /** Monotone across all phases of the current operation. */
+  overallPercent: number;
   phase: string;
   current: number;
   total: number;

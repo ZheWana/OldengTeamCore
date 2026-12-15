@@ -1,6 +1,18 @@
 import type { SerializedPluginData } from "./persistence";
 
+export const papers = {white:"纯白", paper:"暖黄护眼纸", green:"淡绿护眼", night:"OLED 纯黑"} as const;
+export type Paper = keyof typeof papers;
+export const fonts = { default:"默认", sans:"思源黑", serif:"宋体" } as const;
+export function paperStyle(value: unknown, legacyDark = false) {
+  const paper: Paper = value === "paper" || value === "green" || value === "white" || value === "night" ? value : legacyDark ? "night" : "white";
+  return {paper, pdfDarkFilter:paper === "night"};
+}
+
 export interface ReadingPreferences {
+  paper: Paper;
+  font: keyof typeof fonts;
+  indent: boolean;
+  margin: number;
   mode: "scrolled" | "paginated";
   columns: 1 | 2;
   fontSize: number;
@@ -51,7 +63,10 @@ export class ReadingState {
       pdfZoomMode: prefs.pdfZoomMode === "custom" ? "custom" : "fit",
       pdfZoom: bounded(prefs.pdfZoom,.5,3,1),
       pdfAutoCrop: prefs.pdfAutoCrop === true,
-      pdfDarkFilter: prefs.pdfDarkFilter === true
+      ...paperStyle(prefs.paper,prefs.pdfDarkFilter === true),
+      font:prefs.font === "sans" || prefs.font === "serif" ? prefs.font : "default",
+      indent:prefs.indent === true,
+      margin:bounded(prefs.margin,8,40,16)
     };
     for (const [path, item] of Object.entries(record(local.readingProgress))) {
       const entry = record(item);
@@ -69,6 +84,18 @@ export class ReadingState {
   }
 
   get(path: string): ReadingProgress | undefined { return this.progress[path]; }
+
+  async relocate(from:string,to:string,keepSource:boolean):Promise<void> {
+    const current=this.get(from);
+    if (!current || from===to) return;
+    this.progress={...this.progress,[to]:current};
+    if (!keepSource) delete this.progress[from];
+    for (const listener of this.listeners) {
+      if (!keepSource) listener(from);
+      listener(to);
+    }
+    await this.storage.update({readingProgress:this.progress});
+  }
 
   subscribe(listener: (path: string) => void): () => void {
     this.listeners.add(listener);
@@ -90,7 +117,9 @@ export class ReadingState {
   }
 
   configure(change: Partial<ReadingPreferences>): Promise<void> {
-    this.preferences = { ...this.preferences, ...change };
+    const theme = change.paper !== undefined || change.pdfDarkFilter !== undefined
+      ? paperStyle(change.paper, change.pdfDarkFilter) : {};
+    this.preferences = { ...this.preferences, ...change, ...theme };
     return this.storage.update({ readingPreferences: this.preferences });
   }
 }

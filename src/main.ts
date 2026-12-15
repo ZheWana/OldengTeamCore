@@ -1,5 +1,9 @@
-import { ButtonComponent, FuzzySuggestModal, MarkdownView, Modal, Notice, Platform, Plugin, TFile, TFolder, WorkspaceLeaf, setIcon, setTooltip, type App, type FuzzyMatch } from "obsidian";
+import { ButtonComponent, FuzzySuggestModal, MarkdownView, Modal, Notice, Platform, Plugin, TFile, TFolder, WorkspaceLeaf, addIcon, removeIcon, setIcon, setTooltip, type App, type FuzzyMatch } from "obsidian";
+import { MINDMAP_ICON } from "./ui/shared";
+import { MINDMAP_SVG } from "./ui/mindmap-view";
 import { DEFAULT_SETTINGS, type SyncSnapshot, type TeamCoreSettings } from "./types";
+import { MobileSyncSession, progressDetail } from "./sync-progress";
+import { MobileSyncProgressModal } from "./ui/mobile-sync-progress";
 import { mergeSettings } from "./config";
 import { DiagnosticsModal } from "./diagnostics-ui";
 import { parseLogEntries, PluginLogger, type LogEntry } from "./logger";
@@ -42,9 +46,11 @@ export default class TeamCorePlugin extends Plugin {
   private statusText!: HTMLElement;
   private statusProgress!: HTMLProgressElement;
   private latestSnapshot: SyncSnapshot = { state: "uninitialized", pendingFiles: [] };
+  private readonly snapshotListeners = new Set<(snapshot: SyncSnapshot) => void>();
   private logger!: PluginLogger;
   private conflictEditor: ConflictEditorModal | undefined;
   private mobileSyncProgress: MobileSyncProgressModal | undefined;
+  private readonly mobileSession = new MobileSyncSession();
   /** Delay mobile modal opening past the status-bar touch event. */
   private mobileSyncProgressOpenTimer: number | undefined;
   private openingConflictEditor = false;
@@ -148,11 +154,23 @@ export default class TeamCorePlugin extends Plugin {
       leaf,
       () => this.coordinator.getLocalChangeSnapshot(),
       (item) => this.coordinator.discardLocalChange(item),
-      (path) => this.readHeadText(path)
+      (path) => this.readHeadText(path),
+      listener => {
+        this.snapshotListeners.add(listener);
+        listener(this.latestSnapshot);
+        return () => this.snapshotListeners.delete(listener);
+      }
     ));
+    addIcon(MINDMAP_ICON, MINDMAP_SVG);
+    this.register(() => removeIcon(MINDMAP_ICON));
     this.registerView(MINDMAP_VIEW_TYPE, (leaf) => new TeamCoreMindmapView(leaf));
     const reading = new ReadingState(storedData, this.persistentData);
     this.books = new BookLibrary(this.app, () => this.teamCoreSettings.gitUsername, (path) => this.coordinator.ensurePublicAsset(path),()=>this.coordinator.awaitStaging(),reading);
+    const recent=this.books.recent;
+    this.register(()=>recent.shutdown());
+    this.registerEvent(this.app.vault.on("delete",file=>recent.invalidate(file.path)));
+    this.registerEvent(this.app.vault.on("modify",file=>recent.invalidate(file.path)));
+    this.registerEvent(this.app.vault.on("rename",(file,old)=>{recent.invalidate(old);recent.invalidate(file.path);}));
     this.registerView(BOOKSHELF_VIEW_TYPE, (leaf) => new BookshelfView(leaf, this.books));
     this.addChild(new BookCardBanners(this.app, this.books, reading));
     annotationPreview(this,this.books.annotations);
@@ -189,7 +207,7 @@ export default class TeamCorePlugin extends Plugin {
         event.stopPropagation();
       }
     }, true);
-    this.addRibbonIcon("git-fork", "打开知识库导图", () => void this.openMindmap());
+    this.addRibbonIcon(MINDMAP_ICON, "打开知识库导图", () => void this.openMindmap());
     this.addRibbonIcon("kanban", "打开看板", () => void this.openKanban());
     this.addRibbonIcon("library", "打开书架", () => void this.openBookshelf());
     this.addCommand({ id: "open-bookshelf", name: "打开书架", callback: () => void this.openBookshelf() });
@@ -206,7 +224,7 @@ export default class TeamCorePlugin extends Plugin {
     this.addCommand({ id: "pull-qq-inbox", name: "拉取灵感收件箱", callback: () => void this.pullQqInbox(true) });
     this.addCommand({ id: "open-kanban", name: "打开看板", callback: () => void this.openKanban() });
     this.addCommand({ id: "toggle-outline-mindmap", name: "切换大纲导图撰文视图", callback: () => void this.toggleOutlineMindmapView() });
-    this.addCommand({ id: "open-mindmap", name: "打开知识库导图", callback: () => void this.openMindmap() });
+    this.addCommand({ id: "open-mindmap", name: "打开知识库导图", icon: MINDMAP_ICON, callback: () => void this.openMindmap() });
     this.addCommand({ id: "open-dashboard", name: "打开团队看板", callback: () => void this.openDashboard() });
     this.addCommand({ id: "open-local-changes", name: "打开本地修改", callback: () => void this.openLocalChanges() });
     this.addCommand({ id: "open-commit-history", name: "打开提交历史", callback: () => void this.openCommitHistory() });
@@ -307,7 +325,7 @@ export default class TeamCorePlugin extends Plugin {
     this.logger?.flush();
     this.conflictEditor?.close();
     this.conflictEditor = undefined;
-    this.mobileSyncProgress?.close();
+    this.mobileSyncProgress?.finish();
     this.mobileSyncProgress = undefined;
     if (this.mobileSyncProgressOpenTimer !== undefined) window.clearTimeout(this.mobileSyncProgressOpenTimer);
     this.mobileSyncProgressOpenTimer = undefined;
@@ -600,6 +618,7 @@ export default class TeamCorePlugin extends Plugin {
   private updateSnapshot(snapshot: SyncSnapshot): void {
     const enteredSyncedState = this.latestSnapshot.state !== "synced" && snapshot.state === "synced";
     this.latestSnapshot = snapshot;
+    for (const listener of this.snapshotListeners) listener(snapshot);
     this.updateMobileSyncProgress(snapshot);
     if (snapshot.state === "synced" && (enteredSyncedState || snapshot.lastSyncAt !== undefined && snapshot.lastSyncAt !== this.lastAuthorRefreshAt)) {
       this.lastAuthorRefreshAt = snapshot.lastSyncAt;
@@ -608,28 +627,29 @@ export default class TeamCorePlugin extends Plugin {
     }
     if (!this.statusBar) return;
     const progress = snapshot.progress;
-    const progressLabel = progress && progress.total > 0 ? `${progress.phase} ${progress.current}/${progress.total}` : progress?.phase;
+    const progressLabel = progress && progressDetail(progress);
     const state = { uninitialized: "未初始化", synced: "已同步", "local-changes": "有本地修改", syncing: "同步中", conflict: "有冲突", offline: "离线", error: "同步错误" }[snapshot.state];
     const author = snapshot.currentAuthor ? ` · 作者：${this.authorDisplayService().display(snapshot.currentAuthor)}` : "";
-    const progressText = progressLabel ? ` · ${progressLabel}` : "";
+    const progressText = progress ? ` ${progress.overallPercent}%` : "";
     this.statusText.setText(`Oldeng Team Core：${state}${progressText}${author}`);
-    if (progress && progress.total > 0) {
-      this.statusProgress.max = progress.total;
-      this.statusProgress.value = progress.current;
+    if (progress) {
+      this.statusProgress.max = 100;
+      this.statusProgress.value = progress.overallPercent;
       this.statusProgress.hidden = false;
-      this.statusProgress.setAttr("aria-label", `${progress.phase} ${progress.current}/${progress.total}`);
+      this.statusProgress.setAttr("aria-label", `同步进度 ${progress.overallPercent}%，${progressLabel}`);
     } else {
       this.statusProgress.hidden = true;
       this.statusProgress.removeAttribute("aria-label");
     }
     const actionLabel = snapshot.state === "conflict" ? "点击解决同步冲突" : "点击立即同步";
     this.statusBar.setAttr("aria-label", progressLabel ? `${actionLabel}，${progressLabel}` : actionLabel);
-    this.statusBar.setAttr("title", progress?.item ? `${progressLabel ?? progress.phase}：${progress.item}` : actionLabel);
+    this.statusBar.setAttr("title", progressLabel ?? actionLabel);
   }
 
   private updateMobileSyncProgress(snapshot: SyncSnapshot): void {
     if (!Platform.isMobile) return;
-    if (snapshot.state === "syncing") {
+    const action = this.mobileSession.update(snapshot);
+    if (action === "show") {
       if (this.mobileSyncProgress) {
         this.mobileSyncProgress.setSnapshot(snapshot);
       } else if (this.mobileSyncProgressOpenTimer === undefined) {
@@ -638,10 +658,11 @@ export default class TeamCorePlugin extends Plugin {
         // immediately. Yield once so the initiating touch has fully settled.
         this.mobileSyncProgressOpenTimer = window.setTimeout(() => {
           this.mobileSyncProgressOpenTimer = undefined;
-          if (this.latestSnapshot.state !== "syncing" || this.mobileSyncProgress) return;
-          let modal: MobileSyncProgressModal;
-          modal = new MobileSyncProgressModal(this.app, this.latestSnapshot, () => {
-            if (this.mobileSyncProgress === modal) this.mobileSyncProgress = undefined;
+          if (this.latestSnapshot.state !== "syncing" || this.mobileSession.dismissedForCurrentSync || this.mobileSyncProgress) return;
+          const modal = new MobileSyncProgressModal(this.app, this.latestSnapshot, () => {
+            if (this.mobileSyncProgress !== modal) return;
+            this.mobileSession.dismissedForCurrentSync = true;
+            this.mobileSyncProgress = undefined;
           });
           this.mobileSyncProgress = modal;
           modal.open();
@@ -652,9 +673,10 @@ export default class TeamCorePlugin extends Plugin {
     if (this.mobileSyncProgressOpenTimer !== undefined) window.clearTimeout(this.mobileSyncProgressOpenTimer);
     this.mobileSyncProgressOpenTimer = undefined;
     if (this.mobileSyncProgress) {
-      this.mobileSyncProgress.close();
+      this.mobileSyncProgress.finish();
       this.mobileSyncProgress = undefined;
     }
+    if (action === "notify") new Notice("同步已完成");
   }
 
   async handleSyncAction(): Promise<void> {
@@ -705,7 +727,7 @@ export default class TeamCorePlugin extends Plugin {
   async syncPrivateNotes(): Promise<void> {
     try {
       await this.coordinator.syncPrivateNotes();
-      new Notice("私人笔记同步完成");
+      if (!this.mobileSession.notified) new Notice("私人笔记同步完成");
     } catch (error) {
       new Notice(`私人笔记同步失败：${error instanceof Error ? error.message : String(error)}`, 10_000);
     }
@@ -714,7 +736,7 @@ export default class TeamCorePlugin extends Plugin {
   async pullPrivateNotes(): Promise<void> {
     try {
       await this.coordinator.pullPrivateNotes();
-      new Notice("已从远端导入私人笔记");
+      if (!this.mobileSession.notified) new Notice("已从远端导入私人笔记");
     } catch (error) {
       new Notice(`导入私人笔记失败：${error instanceof Error ? error.message : String(error)}`, 10_000);
     }
@@ -730,7 +752,7 @@ export default class TeamCorePlugin extends Plugin {
     })) return;
     try {
       await this.coordinator.pullPrivateNotes(true);
-      new Notice("本地私人笔记已从远端恢复");
+      if (!this.mobileSession.notified) new Notice("本地私人笔记已从远端恢复");
     } catch (error) {
       new Notice(`重置私人笔记失败：${error instanceof Error ? error.message : String(error)}`, 10_000);
     }
@@ -1119,7 +1141,7 @@ export default class TeamCorePlugin extends Plugin {
         confirmText: "初始化并同步"
       })) return;
       await this.coordinator.initializeEmptyRemote();
-      new Notice("知识库已初始化并同步");
+      if (!this.mobileSession.notified) new Notice("知识库已初始化并同步");
     }
     catch (error) { new Notice(`初始化失败：${error instanceof Error ? error.message : String(error)}`); }
   }
@@ -1162,7 +1184,7 @@ export default class TeamCorePlugin extends Plugin {
         })) return;
         await this.coordinator.cloneRemote(true);
       }
-      new Notice("远端知识库已导入");
+      if (!this.mobileSession.notified) new Notice("远端知识库已导入");
     }
     catch (error) { new Notice(`导入失败：${error instanceof Error ? error.message : String(error)}`); }
   }
@@ -1187,7 +1209,7 @@ export default class TeamCorePlugin extends Plugin {
         destructive: true
       })) return;
       await this.coordinator.cloneRemote(true);
-      new Notice("已重置本地知识库并从远端重新同步");
+      if (!this.mobileSession.notified) new Notice("已重置本地知识库并从远端重新同步");
     } catch (error) { new Notice(`重新同步失败：${error instanceof Error ? error.message : String(error)}`, 10_000); }
   }
 
@@ -1301,55 +1323,6 @@ class ClearRemoteConfirmationModal extends Modal {
         }
       });
     confirm.buttonEl.addClass("team-core-destructive-button");
-  }
-}
-
-class MobileSyncProgressModal extends Modal {
-  private snapshot: SyncSnapshot;
-  private readonly onClosed: () => void;
-
-  constructor(hostApp: App, snapshot: SyncSnapshot, onClosed: () => void) {
-    super(hostApp);
-    this.snapshot = snapshot;
-    this.onClosed = onClosed;
-  }
-
-  onOpen(): void {
-    this.modalEl.addClass("team-core-mobile-sync-modal");
-    this.render();
-  }
-
-  onClose(): void {
-    this.contentEl.empty();
-    this.onClosed();
-  }
-
-  setSnapshot(snapshot: SyncSnapshot): void {
-    this.snapshot = snapshot;
-    if (this.contentEl) this.render();
-  }
-
-  private render(): void {
-    this.contentEl.empty();
-    this.titleEl.setText("同步进度");
-    const progress = this.snapshot.progress;
-    const summary = this.contentEl.createDiv("team-core-mobile-sync-summary");
-    summary.createEl("strong", { text: progress?.phase ?? "同步中" });
-    if (progress && progress.total > 0) {
-      summary.createSpan({ text: `${progress.current}/${progress.total}` });
-      const progressBar = this.contentEl.createEl("progress", { cls: "team-core-mobile-sync-progress" });
-      progressBar.max = progress.total;
-      progressBar.value = progress.current;
-      progressBar.setAttr("aria-label", `${progress.phase} ${progress.current}/${progress.total}`);
-    } else {
-      const progressBar = this.contentEl.createEl("progress", { cls: "team-core-mobile-sync-progress" });
-      progressBar.removeAttribute("value");
-      progressBar.setAttr("aria-label", progress?.phase ?? "同步中");
-    }
-    this.contentEl.createEl("p", {
-      cls: "team-core-mobile-sync-item",
-      text: progress?.item ?? "正在准备同步，请稍候……"
-    });
   }
 }
 

@@ -29,7 +29,7 @@ export function trackMobileKeyboard(owner: Component, win: Window): void {
     const active = doc.activeElement;
     if (win.innerWidth !== width) { width = win.innerWidth; full = win.innerHeight; }
     full = Math.max(full,win.innerHeight);
-    const field = active?.closest(".tc-compose, .tc-pdf-goto, .tc-books-tools, .team-core-book-form, .team-core-kanban-card-modal, .team-core-kanban-prompt-input, .team-core-kanban-search");
+    const field = active?.closest(".tc-compose, .tc-pdf-goto, .tc-book-search, .tc-books-tools, .team-core-book-form, .team-core-kanban-card-modal, .team-core-kanban-prompt-input, .team-core-kanban-search");
     const next = field?.closest<HTMLElement>(".tc-thoughts, .tc-reader-toc, .tc-books-tools, .modal, .team-core-kanban-search") ?? null;
     if (panel !== next) reset();
     if (!next || !active?.instanceOf(HTMLElement)) return;

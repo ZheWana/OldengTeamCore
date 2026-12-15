@@ -115,6 +115,27 @@ try {
   const p = `app.plugins.plugins['team-core']`;
   const sync = `${p}.coordinator`;
   const snapshot = () => evaluate(`${sync}.snapshot()`);
+  const observeProgress = async operation => {
+    await evaluate(`(()=>{
+      const bar=document.querySelector('.team-core-status-progress'),status=bar.closest('.team-core-status');
+      const samples=[];
+      const observer=new MutationObserver(records=>{
+        for(const record of records) if(record.oldValue?.startsWith('同步进度 ')) samples.push(record.oldValue);
+        if(!bar.hidden && (!status.textContent.includes('同步中 '+bar.value+'%') || bar.max!==100 || !bar.getAttribute('aria-label')?.endsWith(status.title))) samples.push('mismatch');
+      });
+      observer.observe(bar,{attributes:true,attributeOldValue:true,attributeFilter:['aria-label']});
+      window.finishProgress=()=>{observer.disconnect();return samples};
+    })()`);
+    await operation();
+    const samples=await evaluate('window.finishProgress()');
+    assert.ok(!samples.includes('mismatch'),JSON.stringify(samples));
+    const values=samples.map(s=>Number(s.match(/(\d+)%/)[1]));
+    assert.equal(values[0],0);
+    assert.equal(values.at(-1),100);
+    assert.deepEqual(values,[...values].sort((a,b)=>a-b));
+    assert.ok(new Set(values).size>=4,JSON.stringify(samples));
+    return samples;
+  };
   const call = method => evaluate(`(async()=>{await ${sync}.${method}();return true})()`);
   const manual = async () => {
     await evaluate(`(()=>{globalThis.__e2eManual={done:false,error:null};${sync}.runManual().then(()=>{globalThis.__e2eManual.done=true},e=>{globalThis.__e2eManual={done:true,error:String(e)}});})()`);
@@ -202,7 +223,8 @@ try {
   });
   await run('initialize-real-git-and-exclude-private-files', async () => {
     admin = true;
-    await call('initializeEmptyRemote');
+    const stages=await observeProgress(()=>call('initializeEmptyRemote'));
+    assert.ok(stages.some(s=>s.includes('推送到远端')));
     assert.equal(head(desktop.vault), head(remote));
     assert.equal(git(remote, 'show', `HEAD:${note}`), '# Initial public\n');
     assert.doesNotMatch(tree(remote), /Secret\.md|data\.json/);
@@ -311,6 +333,11 @@ try {
     assert.equal(await evaluate(`(${p}.teamCoreSettings.pendingDeletionPaths??[]).includes('Temporary.md')`),false);
     assert.equal(head(remote),before);
     assert.ok(!rows().some(row=>row.path.endsWith('/git-receive-pack')));
+  });
+  await run('weighted-desktop-sync-status-and-details',async()=>{
+    const samples=await observeProgress(manual);
+    assert.ok(samples.some(s=>s.includes('合并远端更改')));
+    assert.ok(samples.some(s=>s.includes('更新本地同步状态 1/1：作者信息')));
   });
   await run('undo-private-edit-and-create-delete-without-sync',async rows=>{
     const previous=await evaluate(`(async()=>{
@@ -482,6 +509,51 @@ try {
     await until(async () => read(note) === original && !(await row()), 'discard restores Git baseline');
     assert.equal((await snapshot()).state, 'synced');
   }, [note]);
+
+  await run('local-changes-live-edit-undo-sync-and-private-toggle', async () => {
+    const counts = `Array.from(app.workspace.getLeavesOfType('team-core-local-changes')[0].view.containerEl.querySelectorAll('.team-core-lc-seg-count'),el=>Number(el.textContent))`;
+    const settled = (pub, priv) => until(() => evaluate(`(()=>{
+      const counts=${counts};
+      return counts.length===2 && counts[0]===${pub} && counts[1]===${priv} &&
+        document.querySelector('.team-core-status-text')?.textContent.includes('${pub || priv ? '有本地修改' : '已同步'}');
+    })()`),`live counts ${pub}/${priv} and status bar`);
+    await evaluate(`(async()=>{if(!app.workspace.getLeavesOfType('team-core-local-changes').length)await ${p}.openLocalChanges();return true})()`);
+    await settled(0,0);
+    const original=read(note);
+    await write(note,original+'temporary');
+    await settled(1,0);
+    await write(note,original);
+    await settled(0,0);
+    await write('Live.md','# live refresh\n');
+    await settled(1,0);
+    await manual();
+    await settled(0,0);
+    assert.equal(git(remote,'show','HEAD:Live.md'),'# live refresh\n');
+    const toggle=`[...(globalThis.activeDocument??document).querySelectorAll('.setting-item')].find(el=>el.querySelector('.setting-item-name')?.textContent.trim()==='启用私人笔记多端同步')?.querySelector('.checkbox-container')`;
+    try {
+      await evaluate(`(async()=>{await app.setting.open();await app.setting.openTabById('team-core');return true})()`);
+      for (const enabled of [true,false]) {
+        await until(()=>evaluate(`Boolean(${toggle})`),'private sync toggle');
+        await evaluate(`${toggle}.click()`);
+        await settled(0,enabled ? 1 : 0);
+        assert.equal(await evaluate(`${p}.teamCoreSettings.privateSyncEnabled`),enabled);
+      }
+      assert.equal(read(privateFile),secretBody);
+      assert.deepEqual((await snapshot()).localChangeAreas,[]);
+    } finally { await evaluate('app.setting.close();true'); }
+  });
+  await run('horizontal-mindmap-ribbon-and-tab', async () => {
+    const ribbon=`document.querySelector('.workspace-ribbon [aria-label*="打开知识库导图"]')`;
+    const shape=await evaluate(`(()=>{const el=${ribbon},root=el?.querySelector('rect')?.getBoundingClientRect();
+      return {svg:el?.querySelector('svg')?.outerHTML.slice(0,650),
+        leaves:[...el?.querySelectorAll('circle')??[]].filter(c=>c.getBoundingClientRect().left>root.right).length};})()`);
+    assert.equal(shape.leaves,3,JSON.stringify(shape));
+    await evaluate(`${ribbon}.click()`);
+    await until(()=>evaluate(`app.workspace.activeLeaf?.view.getViewType()==='team-core-mindmap'`),'mindmap opens');
+    assert.equal(await evaluate(`app.workspace.activeLeaf.view.getIcon()`),'team-core-mindmap-horizontal');
+    assert.equal(await evaluate(`app.commands.commands['team-core:open-mindmap'].icon`),'team-core-mindmap-horizontal');
+    await evaluate('app.workspace.activeLeaf.detach();true');
+  });
 
   const historyNote = 'History fixture.md';
   await run('commit-history-filters-file-and-expands-details', async () => {

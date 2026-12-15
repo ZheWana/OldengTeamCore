@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { timedBook,verifyReopen } from './e2e/book-speed.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -65,7 +66,10 @@ try {
     await evaluate('app.workspace.leftSplit.collapse();app.workspace.rightSplit.collapse()');
     await command('open-bookshelf');const target=`.tc-book[data-path="${card}"] .tc-book-title`;
     await wait(`!!${q(target)}`,'book card');assert.ok(!exists(asset));assert.deepEqual(requests,[]);
-    await click(target);await ready(1);assert.ok(requests.length>1 && requests.every(([method,key])=>method==='GET'&&key===hash));
+    const cold=await timedBook(evaluate,target,'PDF');await ready(1);assert.ok(requests.length>1 && requests.every(([method,key])=>method==='GET'&&key===hash));
+    assert.ok(cold.download);await btn('关闭阅读');await wait(`!${v}`,'PDF closed');
+    await command('open-bookshelf');await wait(`!!${q(target)}`,'book card');
+    report.data.reopen=verifyReopen(cold,await timedBook(evaluate,target,'PDF'),true);await ready(1);
     assert.ok(readFileSync(desktop.path(asset)).equals(pdf));
     assert.equal(await evaluate('app.workspace.activeLeaf.view.getViewType()'),'team-core-book-reader');
     await btn('目录');await ready(1);
@@ -179,18 +183,26 @@ try {
     await wait(`!!${q(anchor)}`,'reading view badge');
     await click(anchor);await ready(3);await wait(`!!${q('.tc-pdf-flash')}`,'reading view jump');
   });
+  await run('pdf-search-page-stream-and-return',async()=>{
+    await btn('目录');await click('.tc-book-tabs button:last-child');
+    await evaluate(`(()=>{const input=${q('.tc-book-search input')};input.value='The tide';input.dispatchEvent(new Event('input'))})()`);
+    await click('.tc-book-hit[data-index="0"]');await ready(1);
+    await btn('进度');await click('.tc-reader-return');await ready(3);await btn('进度');
+  });
   await run('mobile-390-alignment-and-team-bottom-sheet',async()=>{
     try {
       await send('Emulation.setDeviceMetricsOverride',{width:390,height:800,deviceScaleFactor:1,mobile:false});
-      await wait(`innerWidth===390&&${v}.clientWidth>340`,'narrow view');await btn('上一页');await ready(2);
-      report.data.mobileError=await aligned();await btn('全队共读');
+      await wait(`innerWidth===390&&${v}.clientWidth>340`,'narrow view');
+      await evaluate(`${v}.dispatchEvent(new MouseEvent('click',{clientX:195,clientY:400}))`);
+      await btn('进度');await evaluate(`(()=>{const input=${q('.tc-reader-progress input')};input.value=1667;input.dispatchEvent(new Event('change'))})()`);await ready(2);await btn('进度');
+      report.data.mobileError=await aligned();await btn('批注');await btn('团队共读');await btn('关闭批注');
       const bubble=await evaluate(`${q('.tc-ink-pink .tc-pdf-bubble')}.getBoundingClientRect().toJSON()`);
       assert.ok(bubble.left>await evaluate(`${line('The shoreline')}.getBoundingClientRect().right`));
       for(const type of ['mousePressed','mouseReleased']) await send('Input.dispatchMouseEvent',{type,x:bubble.x+bubble.width/2,y:bubble.y+bubble.height/2,button:'left',clickCount:1});
       await wait(`${d}.querySelector('.is-selected')?.textContent.includes('岸线')`,'mobile team bubble');
       assert.ok(await evaluate(`(()=>{const b=${d}.getBoundingClientRect();return b.width===390 && b.height===400 && b.bottom===800 && [${d},${q('.tc-reader-top')},${q('.tc-reader-bottom')}].every(el=>el.scrollWidth<=390)})()`));
       await desktop.screenshot('v020-pdf-390');assert.equal(read(peer),teammate);
-      await btn('关闭批注');await btn('连续滚动');await ready(2);await btn('目录');
+      await btn('关闭批注');await btn('排版');await btn('连续滚动');await ready(2);await btn('目录');
       assert.ok(await evaluate(`${v}.clientWidth>340 && ${q('.tc-pdf-goto input')}.offsetWidth>=80 && ${q('.tc-reader-toc')}.getBoundingClientRect().right>${v}.getBoundingClientRect().left`));
       await evaluate(`${q('.tc-pdf-goto input')}.value=12`);await click('.tc-pdf-goto button');await ready(12);
       assert.equal(await evaluate(`${q('.tc-reader [aria-label="下一页"]')}.disabled`),true);

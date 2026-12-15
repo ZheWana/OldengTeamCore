@@ -2,6 +2,7 @@ import { Component, MarkdownView, Notice, type App } from "obsidian";
 import { parseBookCard, type BookCard } from "../book-index";
 import type { Source } from "../book-annotations";
 import type { BookLibrary } from "../book-library";
+import { durationLabel } from "../reader-tools";
 import { progressLabel, type ReadingState } from "../reading-state";
 import { isManagedPath } from "../vault";
 import { BookArticleModal } from "./book-article-modal";
@@ -84,7 +85,8 @@ export class BookCardBanners extends Component {
         if (!stats.isConnected || view.file?.path !== book.path) return;
         const shared = notes.filter(n => n.scope === "public");
         const people = new Set(shared.map(n => n.author).filter(Boolean));
-        stats.setText(`共读 ${people.size} 人 · ${shared.filter(n => n.thought).length} 条想法`);
+        const minutes = this.library.readingMinutes(book.path);
+        stats.setText(`共读 ${people.size} 人 · ${shared.filter(n => n.thought).length} 条想法${minutes ? ` · 已读 ${durationLabel(minutes)}` : ""}`);
       }).catch(() => stats.setText("暂时无法读取共读统计"));
     }
     for (const [view, banner] of this.banners) {

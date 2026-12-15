@@ -2,11 +2,15 @@ import { ItemView, Notice, Platform, setIcon, type App, type ViewStateResult, ty
 import type { AnnotationBook, Annotation } from "../book-annotations";
 import { ReaderAnnotations } from "./reader-annotations";
 import { selectSentence, sentenceHandles } from "../reader-sentence";
-import { EpubBook, epubSource, type EpubChapter, type ReadingRange, type ReadingTarget, type TocEntry } from "../epub-reader";
+import { EpubBook, type EpubChapter, type ReadingRange, type ReadingTarget, type TocEntry } from "../epub-reader";
+import type { BookLease } from "../recent-books";
 import type { BookLibrary } from "../book-library";
 import type { ReadingPreferences, ReadingState } from "../reading-state";
+import { fonts, papers, paperStyle, type Paper } from "../reading-state";
 import { isPrivatePath, normalizeVaultPath } from "../vault";
-import { PdfReader, type PdfOutline } from "../pdf-reader";
+import { PdfBackend, PdfReader, type PdfOutline } from "../pdf-reader";
+import { ActiveReading, chapterPosition, durationLabel, immersive, ReaderJumps, type ReaderSpot, type SearchHit } from "../reader-tools";
+import { ReaderSearch, type SearchSource } from "./reader-search";
 
 export const READER_VIEW_TYPE = "team-core-book-reader";
 
@@ -17,6 +21,10 @@ export function blurAndroidEditor(doc: Document): void {
   const active = doc.activeElement;
   if (active?.instanceOf(HTMLElement) && (active.isContentEditable || active.matches("input, textarea"))) active.blur();
 }
+
+// Start the native stat as soon as a book is requested, while Obsidian builds
+// the new leaf. Scope the result to this opening only, never to a later reopen.
+const openingFiles=new WeakMap<WorkspaceLeaf,{path:string;stat:ReturnType<App["vault"]["adapter"]["stat"]>}>();
 
 export async function openBookReader(app: App, book: AnnotationBook, note?: Annotation): Promise<void> {
   blurAndroidEditor(activeDocument);
@@ -29,7 +37,14 @@ export async function openBookReader(app: App, book: AnnotationBook, note?: Anno
     await app.workspace.revealLeaf(leaf);
     app.workspace.setActiveLeaf(leaf,{focus:!Platform.isAndroidApp});
   }
-  else await leaf.setViewState({type:READER_VIEW_TYPE,active:true,state:{path:book.ebook, title:book.title, card:book.path}});
+  else {
+    const path=book.ebook;
+    if (path!==normalizeVaultPath(path) || path.startsWith(".") || !/\.(pdf|epub)$/i.test(path)) return;
+    const pending={path,stat:app.vault.adapter.stat(path).catch(()=>null)};
+    openingFiles.set(leaf,pending);
+    try { await leaf.setViewState({type:READER_VIEW_TYPE,active:true,state:{path,title:book.title,card:book.path}}); }
+    finally { if (openingFiles.get(leaf)===pending) openingFiles.delete(leaf); }
+  }
   if (note && leaf.view instanceof BookReaderView) await leaf.view.jump(note);
 }
 
@@ -43,6 +58,7 @@ function control(parent: HTMLElement, label: string, icon: string, action: () =>
 function saveError(): void { new Notice("无法保存本机阅读记录"); }
 
 export class BookReaderView extends ItemView {
+  private lease?:BookLease;
   private path = "";
   private title = "";
   private card = "";
@@ -68,6 +84,25 @@ export class BookReaderView extends ItemView {
   private saveTimer?: number;
   private dirty = false;
   private closed = false;
+  private compact = false;
+  private search?: ReaderSearch;
+  private progress!: HTMLElement;
+  private theme!: HTMLElement;
+  private slider!: HTMLInputElement;
+  private percent!: HTMLElement;
+  private minutes!: HTMLElement;
+  private count!: HTMLElement;
+  private back!: HTMLButtonElement;
+  private pill!: HTMLButtonElement;
+  private faintTitle!: HTMLElement;
+  private faintPage!: HTMLElement;
+  private pillTimer?: number;
+  private jumps = new ReaderJumps();
+  private clock = new ActiveReading();
+  private elapsed = 0;
+  private dragging = false;
+  private labels = new Map<number,string>();
+  private fullscreen?: () => void;
 
   constructor(leaf: WorkspaceLeaf, private library: BookLibrary, private local: ReadingState) {
     super(leaf);
@@ -80,34 +115,62 @@ export class BookReaderView extends ItemView {
 
   async setState(state: unknown, result: ViewStateResult): Promise<void> {
     await super.setState(state, result);
+    await this.loadBook(state);
+  }
+
+  private async loadBook(state:unknown,fromBinding=false):Promise<void> {
     if (this.closed || !state || typeof state !== "object") return;
     const { path, title, card } = state as Record<string, unknown>;
     if (typeof path !== "string" || !/\.(epub|pdf)$/i.test(path) || path !== normalizeVaultPath(path) || path.startsWith(".")) return;
-    if (isPrivatePath(path) && (typeof card!=="string" || !isPrivatePath(card) || this.library.annotations.book(card)?.ebook!==path)) return;
+    if (isPrivatePath(path) && (typeof card!=="string" || !isPrivatePath(card) || (!fromBinding && this.library.annotations.book(card)?.ebook!==path))) return;
     if (path === this.path && card === this.card && (this.current || this.pdfReady)) return;
+    // Overlap the native bridge round-trip with reader setup, still checking
+    // the actual file's size and mtime before using any cached data.
+    const adapter=this.app.vault.adapter;
+    const opening=openingFiles.get(this.leaf);
+    const pendingStat=opening?.path===path ? opening.stat : adapter.stat(path);
     void this.flush();
+    this.tick(false, true);
+    this.clock = new ActiveReading();
+    this.jumps = new ReaderJumps();
+    this.labels.clear();
+    this.closeTools();
+    this.pill.hidden = this.back.hidden = true;
+    this.contentEl.toggleClass("is-immersive", immersive(this.compact,"open"));
     this.disposePdf();
     this.disposeChapter();
+    void this.lease?.release();
+    this.lease=undefined;
     this.book = undefined;
     this.toc.empty();
+    this.search = new ReaderSearch(this.toc, () => this.searchSource(), hit => void this.searchJump(hit));
     this.path = path;
     this.contentEl.toggleClass("is-pdf",/\.pdf$/i.test(path));
     this.applyLayout();
     this.card = typeof card === "string" ? card : "";
+    this.elapsed = this.library.readingMinutes(this.card);
     this.annotations.bind(this.card ? {path:this.card, title:typeof title === "string" ? title : "", ebook:path} : undefined);
     this.title = typeof title === "string" ? title : "";
     this.heading.setText(this.getDisplayText());
+    this.contentEl.win.requestAnimationFrame(()=>this.fullscreen?.());
     this.viewport.setText("正在打开电子书…");
     const generation = ++this.generation;
     try {
-      if (!isPrivatePath(path)) await this.library.ensureAsset(path);
+      let stat = await pendingStat;
       if (generation !== this.generation) return;
-      const adapter = this.app.vault.adapter;
-      const stat = await adapter.stat(path);
+      if (!stat && !isPrivatePath(path)) {
+        this.viewport.setText("正在下载电子书…");
+        await this.library.ensureAsset(path);
+        if (generation !== this.generation) return;
+        this.viewport.setText("正在打开电子书…");
+        stat=await adapter.stat(path);
+      }
       if (stat?.type !== "file") throw new Error("未找到电子书文件");
       if (generation !== this.generation) return;
-      // Publishing/retracting a book moves its backing file while the tab stays open.
-      const source = epubSource(stat.size, () => adapter.getResourcePath(this.path), () => adapter.readBinary(this.path));
+      const lease=this.lease=this.library.recent.acquire(path,stat);
+      const {entry}=lease;
+      this.viewport.dataset.cache=lease.hit ? "hit" : "miss";
+      this.viewport.dataset.source=entry.source.direct ? "disk" : "adapter";
       const saved = this.local.get(path);
       if (/\.pdf$/i.test(path)) {
         const pdf = this.pdf = new PdfReader(this.viewport,()=>{
@@ -117,17 +180,22 @@ export class BookReaderView extends ItemView {
         },e=>this.failure(e));
         this.annotations.displayPdf(pdf);
         pdf.setAutoCrop(!!this.prefs.pdfAutoCrop);
-        const outline = await pdf.open(source,this.paged,saved?.page ?? 1,saved?.ratio ?? 0,this.prefs.pdfZoomMode==="fit"?1:this.prefs.pdfZoom);
+        const outline=this.search.outline;
+        await pdf.open(entry.pdf ??= new PdfBackend(entry.source),this.paged,saved?.page ?? 1,saved?.ratio ?? 0,this.prefs.pdfZoomMode==="fit"?1:this.prefs.pdfZoom,items=>{
+          if (generation===this.generation && pdf===this.pdf) this.pdfToc(outline,items,false);
+        });
         if (generation !== this.generation || pdf !== this.pdf) return;
-        this.pdfToc(this.toc,outline);
+        this.pdfToc(outline,[]);
+        this.tick(true);
         return;
       }
-      const book = await EpubBook.open(source);
+      const book = await (entry.epub ??= EpubBook.open(entry.source));
       if (generation !== this.generation) return;
       this.book = book;
       this.heading.setText(book.title || this.getDisplayText());
-      this.renderToc(this.toc, book.toc);
+      this.renderToc(this.search.outline, book.toc);
       await this.navigate({ spineIndex: Math.min(saved?.spineIndex ?? 0, book.spine.length - 1) }, saved?.ratio);
+      if (this.book === book) this.tick(true);
     } catch (error) { if (generation === this.generation) this.failure(error); }
   }
 
@@ -136,33 +204,38 @@ export class BookReaderView extends ItemView {
     root.empty();
     root.addClass("tc-reader");
     const top = root.createDiv({ cls: "tc-reader-top" });
-    control(top, "目录", "list-tree", () => {
-      this.annotations.close();
-      this.settings.hidden = true;
-      this.toc.hidden = !this.toc.hidden;
-    });
+    const contents = control(top, "目录", "list-tree", () => this.togglePanel(this.toc));
     this.heading = top.createEl("strong");
     this.mode = control(top, "切换阅读模式", "scroll-text", () => this.configure({ mode: this.paged ? "scrolled" : "paginated" }));
     this.columns = control(top, "切换单双栏", "columns-2", () => this.configure({ columns: this.prefs.columns === 1 ? 2 : 1 }));
-    this.annotations = this.addChild(new ReaderAnnotations(this.app,this.library,root,top,note=>this.jump(note),()=>{
-      this.settings.hidden = this.toc.hidden = true;
+    this.annotations = this.addChild(new ReaderAnnotations(this.app,this.library,root,top,note=>{this.remember();return this.jump(note);},()=>{
+      this.closeTools();
+    }));
+    this.register(this.library.onBindingChange(async(card,previous,path)=>{
+      if (this.card!==card || this.path!==previous || this.closed) return;
+      // processFrontMatter has committed the new hash; the metadata index can
+      // still report the old private binding until its next change event.
+      await this.loadBook({card,path,title:this.title},true);
+      this.app.workspace.requestSaveLayout();
     }));
     this.register(this.library.onBookMove((from, to) => {
       if (this.card !== from.path || this.path !== from.ebook) return;
       this.card = to.path;
       this.path = to.ebook;
+      this.lease?.entry.source.move(to.ebook);
       this.annotations.moved(to);
       this.app.workspace.requestSaveLayout();
     }));
-    control(top, "排版", "type", () => { this.annotations.close(); this.settings.hidden = !this.settings.hidden; this.toc.hidden = true; }).addClass("tc-epub-only");
+    const type = control(top, "排版", "type", () => this.togglePanel(this.settings));
+    type.addClass("tc-epub-only");
     this.columns.addClass("tc-epub-only");
     const pdfToggle = (key:"pdfAutoCrop"|"pdfDarkFilter", label:string, icon:string) => {
       const button = control(top,label,icon,()=>{
         const enabled = !this.prefs[key];
+        if (key === "pdfDarkFilter") { this.choosePaper(enabled ? "night" : "white"); return; }
         this.prefs = {...this.prefs,[key]:enabled};
         button.setAttr("aria-pressed",String(enabled));
-        if (key==="pdfAutoCrop") this.pdf?.setAutoCrop(enabled);
-        else root.toggleClass("is-pdf-dark",enabled);
+        this.pdf?.setAutoCrop(enabled);
         void this.local.configure({[key]:enabled}).catch(saveError);
       });
       button.addClass("tc-pdf-only");
@@ -181,12 +254,14 @@ export class BookReaderView extends ItemView {
     control(top, "关闭阅读", "x", () => this.leaf.detach());
     this.settings = root.createDiv({ cls: "tc-reader-settings" });
     this.settings.hidden = true;
-    const setting = (label: string, key: "fontSize" | "lineHeight" | "maxWidth", min: number, max: number, step: number) => {
-      const row = this.settings.createDiv({cls:"tc-type-row"});
+    const setting = (label: string, key: "fontSize" | "lineHeight" | "maxWidth" | "margin", min: number, max: number, step: number, ends?:[string,string]) => {
+      const row = this.settings.createDiv({cls:"tc-type-row tc-epub-only"});
+      row.dataset.setting = key;
       row.createSpan({text:label});
       const minus = control(row,`减小${label}`,"minus",()=>{input.stepDown();change();});
       const input = row.createEl("input", { type: "range", attr: { min, max, step, name: key, value: this.prefs[key],"aria-label":label } });
       const plus = control(row,`增大${label}`,"plus",()=>{input.stepUp();change();});
+      if (ends) { minus.setText(ends[0]); plus.setText(ends[1]); }
       const output = row.createEl("output", { text: String(this.prefs[key]) });
       const refresh = () => {
         minus.disabled = input.valueAsNumber<=min; plus.disabled = input.valueAsNumber>=max;
@@ -197,8 +272,15 @@ export class BookReaderView extends ItemView {
       input.oninput = change;refresh();
     };
     setting("字号", "fontSize", 14, 32, 1);
-    setting("行距", "lineHeight", 1.3, 2.5, 0.1);
+    setting("边距", "margin", 8, 40, 2,["小","大"]);
+    setting("行距", "lineHeight", 1.3, 2.5, 0.1,["紧","松"]);
     setting("行宽", "maxWidth", 420, 1200, 20);
+    const pills = this.settings.createDiv({cls:"tc-type-pills tc-epub-only"});
+    const font = pills.createEl("button",{attr:{"aria-label":"字体"}});
+    font.onclick = () => this.configure({font:this.prefs.font === "default" ? "sans" : this.prefs.font === "sans" ? "serif" : "default"});
+    const indent = pills.createEl("button",{attr:{"aria-label":"首行缩进"}});
+    indent.onclick = () => this.configure({indent:!this.prefs.indent});
+    pills.createEl("button",{attr:{"aria-label":"翻页方式"}}).onclick = () => this.mode.click();
     this.toc = root.createEl("nav", { cls: "tc-reader-toc", attr: { "aria-label": "章节目录" } });
     this.toc.hidden = true;
     this.viewport = root.createDiv({ cls: "tc-reader-viewport", attr: Platform.isAndroidApp ? { inputmode: "none" } : { tabindex: 0 } });
@@ -227,6 +309,19 @@ export class BookReaderView extends ItemView {
     control(zoom,"缩小","minus",()=>scale(-25));
     control(zoom,"适应宽度","move-horizontal",()=>scale(0));
     control(zoom,"放大","plus",()=>scale(25));
+    this.buildTools(top, bottom, contents, type, zoom);
+    const activity = () => this.tick(true);
+    for (const key of ["pointerdown","keydown","touchmove","wheel"] as const) this.registerDomEvent(root,key,activity,{capture:true,passive:true});
+    this.registerInterval(window.setInterval(()=>this.tick(),5000));
+    this.registerDomEvent(root.ownerDocument,"visibilitychange",()=>this.tick());
+    this.registerEvent(this.app.workspace.on("active-leaf-change",()=>this.tick()));
+    this.registerDomEvent(root.ownerDocument,"selectionchange",()=>{
+      const s = root.ownerDocument.getSelection();
+      if (!this.compact || !s || s.isCollapsed || !this.viewport.contains(s.anchorNode)) return;
+      this.closeTools();
+      this.pill.hidden = true;
+      root.toggleClass("is-immersive",immersive(this.compact,"select"));
+    });
     let amount = 0, previous = -Infinity, lastTurn = -Infinity;
     this.registerDomEvent(this.viewport,"wheel",event=>{
       if (!event.deltaY) return;
@@ -255,7 +350,7 @@ export class BookReaderView extends ItemView {
     this.registerDomEvent(root.ownerDocument, "keydown", event => {
       if (this.app.workspace.getActiveViewOfType(BookReaderView) !== this || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
       if ((event.target as Element)?.closest?.("input,textarea,select,[contenteditable=true]")) return;
-      if (event.key === "Escape") { this.annotations.close(); this.toc.hidden = this.settings.hidden = true; root.removeClass("is-immersive"); return; }
+      if (event.key === "Escape") { this.annotations.close(); this.closeTools(); root.removeClass("is-immersive"); return; }
       if (!["ArrowLeft", "ArrowRight", "PageDown", "PageUp"].includes(event.key)) return;
       event.preventDefault();
       this.turn(event.key === "ArrowLeft" || event.key === "PageUp" ? -1 : 1);
@@ -300,11 +395,12 @@ export class BookReaderView extends ItemView {
         if (dest) void this.navigate(dest);
         return;
       }
-      if (!this.settings.hidden || !this.toc.hidden) { this.settings.hidden = this.toc.hidden = true; return; }
+      if ([this.settings,this.toc,this.theme,this.progress].some(p=>!p.hidden)) { this.closeTools(); return; }
       if (!textTarget(event)) return;
       pending = {event,timer:root.win.setTimeout(()=>{
         pending = undefined;
-        if (!start && root.ownerDocument.getSelection()?.isCollapsed) root.classList.toggle("is-immersive");
+        const rect = this.viewport.getBoundingClientRect();
+        if (!start && root.ownerDocument.getSelection()?.isCollapsed) root.toggleClass("is-immersive",immersive(this.compact,"tap",root.hasClass("is-immersive"),(event.clientX-rect.left)/rect.width));
       },delay)};
     };
     // WebViews may omit the compatibility click immediately following a swipe.
@@ -349,7 +445,7 @@ export class BookReaderView extends ItemView {
     if (typeof root.showPopover === "function") {
       const narrow = root.win.matchMedia("(max-width: 640px)");
       const fullscreen = () => {
-        if (root.isConnected && narrow.matches && this.app.workspace.getActiveViewOfType(BookReaderView) === this) {
+        if (root.isConnected && (Platform.isMobile || narrow.matches) && this.app.workspace.getActiveViewOfType(BookReaderView) === this) {
           if (!root.matches(":popover-open")) {
             root.setAttribute("popover", "manual");
             root.showPopover();
@@ -357,11 +453,183 @@ export class BookReaderView extends ItemView {
         } else root.removeAttribute("popover");
       };
       this.registerEvent(this.app.workspace.on("active-leaf-change", fullscreen));
+      this.fullscreen = fullscreen;
       narrow.addEventListener("change", fullscreen);
-      this.register(() => { narrow.removeEventListener("change", fullscreen); root.removeAttribute("popover"); });
+      this.register(() => { this.fullscreen = undefined; narrow.removeEventListener("change", fullscreen); root.removeAttribute("popover"); });
       fullscreen();
     }
     return Promise.resolve();
+  }
+
+  private tick(interaction = false, stop = false): void {
+    const visible = !stop && !this.closed && !this.contentEl.ownerDocument.hidden && !!(this.current || this.pdfReady) &&
+      this.app.workspace.getActiveViewOfType(BookReaderView) === this;
+    const delta = this.clock.sample(Date.now(),visible,interaction);
+    if (!delta || !this.card) return;
+    const clock = this.clock;
+    void this.library.addReadingMinutes(this.card,this.path,delta).then(value=>{
+      if (clock !== this.clock) return;
+      this.elapsed = value;
+      this.minutes.setText(durationLabel(value));
+    }).catch(()=>new Notice("无法更新书卡阅读时长"));
+  }
+
+  private closeTools(): void {
+    this.search?.cancel();
+    this.toc.hidden = this.settings.hidden = this.progress.hidden = this.theme.hidden = true;
+    this.dragging = false;
+  }
+
+  private togglePanel(panel: HTMLElement): void {
+    const show = panel.hidden;
+    this.closeTools();
+    this.annotations.close();
+    this.pill.hidden = true;
+    if (!show) return;
+    panel.hidden = false;
+    if (panel === this.toc && this.search?.outline.hidden) panel.querySelector<HTMLButtonElement>(".tc-book-tabs button")?.click();
+    if (panel === this.progress) {
+      this.elapsed = this.library.readingMinutes(this.card);
+      this.minutes.setText(durationLabel(this.elapsed));
+      this.count.setText(`${this.annotations.noteCount} 条`);
+      this.update();
+    }
+  }
+
+  private buildTools(top:HTMLElement, bottom:HTMLElement, contents:HTMLButtonElement, type:HTMLButtonElement, zoom:HTMLElement): void {
+    const root = this.contentEl;
+    this.faintTitle = root.createSpan({cls:"tc-faint tc-faint-title"});
+    this.faintPage = root.createSpan({cls:"tc-faint tc-faint-page"});
+    this.theme = root.createDiv({cls:"tc-reader-sheet tc-reader-theme"});
+    const colors = this.theme.createDiv({cls:"tc-reader-colors"});
+    for (const id of Object.keys(papers) as Paper[]) {
+      const color = colors.createEl("button",{attr:{"data-paper":id,"aria-label":papers[id]}});
+      color.createEl("strong",{text:"Aa"});
+      color.createSpan({text:papers[id]});
+      color.onclick = () => this.choosePaper(id);
+    }
+    this.progress = root.createDiv({cls:"tc-reader-sheet tc-reader-progress"});
+    this.progress.hidden = this.theme.hidden = true;
+    const stats = this.progress.createDiv({cls:"tc-reader-stats"});
+    const stat = (label:string) => {
+      const cell = stats.createDiv();
+      cell.createSpan({text:label});
+      return cell.createEl("strong");
+    };
+    this.percent = stat("阅读进度"); this.minutes = stat("累计阅读时长"); this.count = stat("笔记");
+    this.slider = this.progress.createEl("input",{type:"range",attr:{min:0,max:10000,"aria-label":"阅读进度"}});
+    this.slider.oninput = () => {
+      this.dragging = true;
+      this.slider.setCssProps({"--tc-progress":`${this.slider.valueAsNumber/100}%`});
+      this.percent.setText(`${Math.round(this.slider.valueAsNumber/100)}%`);
+    };
+    this.slider.onchange = () => {
+      this.dragging = false;
+      const fraction = this.slider.valueAsNumber / 10000;
+      if (this.pdf && this.pdfReady) this.seek({index:Math.max(0,Math.round(fraction*this.pdf.count)-1),ratio:0});
+      else if (this.book) this.seek(chapterPosition(fraction,this.book.spine.length));
+    };
+    this.slider.onpointercancel = () => { this.dragging = false; this.update(); };
+    const jump = (parent:HTMLElement, cls:string) => {
+      const button = parent.createEl("button",{cls,text:"上次读到这里"});
+      button.hidden = true;
+      button.onclick = () => { if (this.jumps.jumpBackTarget) this.seek(this.jumps.jumpBackTarget); };
+      return button;
+    };
+    this.back = jump(this.progress,"tc-reader-return");
+    this.pill = jump(root,"tc-reader-pill");
+    const progress = control(bottom,"进度","sliders-horizontal",()=>this.togglePanel(this.progress));
+    const theme = control(top,"主题","palette",()=>this.togglePanel(this.theme));
+    const get = (label:string) => top.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+    const notes = get("批注"), team = get("全队共读"), crop = get("自动切白边"), dark = get("深色护眼"), close = get("关闭阅读");
+    const thumb = root.createDiv({cls:"tc-thumb"});
+    const keys = [contents,notes,progress,theme,type];
+    const captions = ["目录","笔记","进度","主题","排版"];
+    const layout = this.settings.createDiv({cls:"tc-reader-layout"});
+    const media = root.win.matchMedia("(max-width: 640px)");
+    const adapt = () => {
+      this.compact = Platform.isMobile || media.matches;
+      this.closeTools();
+      root.toggleClass("is-compact",this.compact);
+      root.toggleClass("is-immersive",immersive(this.compact,"open"));
+      setIcon(close,this.compact ? "arrow-left" : "x");
+      type.toggleClass("tc-epub-only",!this.compact);
+      keys.forEach((key,i)=>{
+        key.querySelector("span.tc-key-label")?.remove();
+        if (this.compact) key.createSpan({cls:"tc-key-label",text:captions[i]});
+      });
+      if (this.compact) {
+        top.prepend(close);
+        thumb.append(...keys);
+        layout.append(this.mode,this.columns,crop,zoom);
+        this.mode.addClass("tc-pdf-only");
+        this.mode.hidden = false;
+        this.mode.setText(this.paged ? "滚动" : "分页");
+        this.theme.append(dark);
+        this.annotations.compactTeam(true);
+      } else {
+        this.annotations.compactTeam(false);
+        this.mode.removeClass("tc-pdf-only");
+        setIcon(this.mode,this.paged ? "scroll-text" : "book-open");
+        top.prepend(contents);
+        this.heading.after(this.mode,this.columns,team,notes,type,crop,dark);
+        top.append(close);
+        bottom.append(zoom,progress);
+      }
+    };
+    adapt();
+    media.addEventListener("change",adapt);
+    this.register(()=>media.removeEventListener("change",adapt));
+  }
+
+  private remember(): void {
+    if (this.pdfReady && this.pdf) this.jumps.exchange({index:this.pdf.page-1,ratio:this.pdf.ratio,left:this.viewport.scrollLeft});
+    else if (this.current) this.jumps.exchange({index:this.current.spineIndex,ratio:this.ratio});
+    else return;
+    this.back.hidden = false;
+    this.pill.hidden = !this.progress.hidden;
+    this.contentEl.win.clearTimeout(this.pillTimer);
+    this.pillTimer = this.contentEl.win.setTimeout(()=>{this.pill.hidden=true;},6500);
+  }
+
+  private seek(spot:ReaderSpot): void {
+    this.remember();
+    if (this.pdfReady) this.pdf?.go(spot.index+1,undefined,spot.ratio,spot.left);
+    else void this.navigate({spineIndex:spot.index},spot.ratio);
+  }
+
+  private searchSource(): SearchSource | undefined {
+    const pdf = this.pdf, book = this.book, doc = this.contentEl.ownerDocument;
+    if (pdf && this.pdfReady) return {count:pdf.count,label:i=>`第 ${i+1} 页`,load:i=>pdf.searchText(i)};
+    if (book) return {count:book.spine.length,label:i=>this.labels.get(i) ?? `第 ${i+1} 章`,load:async i=>{
+      const chapter = await book.chapter(i,doc);
+      try { return chapter.root.textContent ?? ""; }
+      finally { chapter.dispose(); }
+    }};
+    return undefined;
+  }
+
+  private async searchJump(hit:SearchHit): Promise<void> {
+    this.closeTools();
+    if (this.pdfReady) { this.seek({index:hit.index,ratio:0}); return; }
+    this.remember();
+    const book = this.book;
+    await this.navigate({spineIndex:hit.index});
+    if (book !== this.book || this.current?.spineIndex !== hit.index) return;
+    const range = this.locate({spineIndex:hit.index,start:hit.start,end:hit.start+hit.match.length});
+    if (range) this.revealRange(range);
+  }
+
+  private showProgress(fraction:number,chapter:string,detail:string):void {
+    const text = `${Math.round(fraction*100)}%`;
+    this.faintTitle.setText(chapter);
+    this.faintPage.setText(detail || text);
+    if (!this.dragging) {
+      this.slider.valueAsNumber = Math.round(fraction*10000);
+      this.slider.setCssProps({"--tc-progress":text});
+      this.slider.setAttr("aria-valuetext",text);
+      this.percent.setText(text);
+    }
   }
 
   private get paged(): boolean { return this.prefs.mode === "paginated"; }
@@ -378,14 +646,34 @@ export class BookReaderView extends ItemView {
     return this.extent ? Math.min(1, Math.max(0, offset / this.extent)) : 0;
   }
 
+  private choosePaper(paper:Paper):void {
+    const change = paperStyle(paper);
+    this.prefs = {...this.prefs,...change};
+    this.applyLayout();
+    void this.local.configure(change).catch(saveError);
+  }
+
   private applyLayout(): void {
     const root = this.contentEl;
+    root.dataset.paper = this.prefs.paper;
+    root.dataset.font = this.prefs.font;
+    root.toggleClass("tc-indent",this.prefs.indent);
+    root.toggleClass("is-pdf-dark",!!this.prefs.pdfDarkFilter);
+    root.setCssProps({"--tc-page-margin":`${this.prefs.margin}px`});
+    root.querySelector('[aria-label="深色护眼"]')?.setAttr("aria-pressed",String(!!this.prefs.pdfDarkFilter));
+    this.theme.querySelectorAll("button[data-paper]").forEach(el=>el.setAttr("aria-pressed",String(el.getAttribute("data-paper")===this.prefs.paper)));
+    const [font,indent,mode] = Array.from(this.settings.querySelectorAll(".tc-type-pills button"));
+    font.setText(`字体 · ${fonts[this.prefs.font]}`);
+    indent.setText(`缩进 · ${this.prefs.indent ? "开" : "关"}`);
+    indent.setAttr("aria-pressed",String(this.prefs.indent));
+    mode.setText(this.paged ? "分页阅读" : "连续滚动");
     root.dataset.mode = this.prefs.mode;
     root.dataset.columns = String(this.prefs.columns);
     root.setCssProps({ "--tc-reader-size": `${this.prefs.fontSize}px`, "--tc-reader-line": String(this.prefs.lineHeight),
       "--tc-reader-width": `${this.prefs.maxWidth}px` });
     this.mode.setAttr("aria-label", this.paged ? "连续滚动" : "分页阅读");
-    setIcon(this.mode, this.paged ? "scroll-text" : "book-open");
+    if (this.compact) this.mode.setText(this.paged ? "滚动" : "分页");
+    else setIcon(this.mode, this.paged ? "scroll-text" : "book-open");
     this.columns.hidden = !this.paged;
     this.columns.setAttr("aria-pressed", String(this.prefs.columns === 2));
     this.previous.setAttr("aria-label", this.paged || root.hasClass("is-pdf") ? "上一页" : "上一章");
@@ -403,8 +691,8 @@ export class BookReaderView extends ItemView {
     this.position(this.ratio);
   }
 
-  private pdfToc(parent: HTMLElement, entries: PdfOutline[]): void {
-    if (parent === this.toc) {
+  private pdfToc(parent: HTMLElement, entries: PdfOutline[],showJump=true): void {
+    if (showJump && parent === this.search?.outline) {
       const row = parent.createEl("form",{cls:"tc-pdf-goto"});
       const count = this.pdf?.count ?? 1;
       const input = row.createEl("input",{type:"number",placeholder:`输入页码 (1-${count})`,attr:{min:1,max:count,"aria-label":"页码",inputmode:"numeric"}});
@@ -418,17 +706,19 @@ export class BookReaderView extends ItemView {
         e.preventDefault();
         if (!input.value) return;
         if (Platform.isAndroidApp) input.blur();
-        this.toc.hidden=true;
-        this.pdf?.go(input.valueAsNumber);
+        this.closeTools();
+        this.seek({index:input.valueAsNumber-1,ratio:0});
       };
     }
+    if (!entries.length) return;
     const list = parent.createEl("ol");
     for (const entry of entries) {
       const row = list.createEl("li");
       const button = row.createEl("button",{text:entry.title});
       button.disabled = !entry.dest;
       button.onclick = ()=>{
-        this.toc.hidden = true;
+        this.closeTools();
+        this.remember();
         void this.pdf?.destination(entry.dest).catch(()=>new Notice("无法定位该目录项"));
       };
       if (entry.items?.length) this.pdfToc(row,entry.items);
@@ -440,7 +730,8 @@ export class BookReaderView extends ItemView {
     for (const entry of entries) {
       const row = list.createEl("li");
       const button = row.createEl("button", { text: entry.label, attr: { "data-index": entry.spineIndex } });
-      button.onclick = () => { this.toc.hidden = true; void this.navigate(entry); };
+      if (!this.labels.has(entry.spineIndex)) this.labels.set(entry.spineIndex,entry.label);
+      button.onclick = () => { this.closeTools(); this.remember(); void this.navigate(entry); };
       if (entry.children.length) this.renderToc(row, entry.children);
     }
   }
@@ -468,12 +759,12 @@ export class BookReaderView extends ItemView {
       this.annotations.display(chapter);
       this.position(ratio, target.anchor);
       this.queueSave();
-      this.toc.querySelectorAll("button").forEach(el => el.toggleClass("is-active", Number(el.dataset.index) === target.spineIndex));
+      this.search?.outline.querySelectorAll("button").forEach(el => el.toggleClass("is-active", Number(el.dataset.index) === target.spineIndex));
       if (!Platform.isAndroidApp) this.viewport.focus({ preventScroll: true });
       for (const image of Array.from(chapter.root.querySelectorAll("img"))) {
         image.onload = () => { if (generation === this.generation) this.position(this.ratio); };
       }
-      await chapter.loadImages();
+      if (chapter.root.querySelector("img")) this.contentEl.win.requestAnimationFrame(()=>void chapter.loadImages());
     } catch (error) { if (generation === this.generation) this.failure(error); }
   }
 
@@ -494,7 +785,7 @@ export class BookReaderView extends ItemView {
     const active = [...this.chapters.values()].filter(c=>c.root.offsetTop<=v.scrollTop+1).sort((a,b)=>b.spineIndex-a.spineIndex)[0];
     if (active && active!==this.current) {
       this.current=active;this.trimWindow(1);
-      this.toc.querySelectorAll("button").forEach(el=>el.toggleClass("is-active",Number(el.dataset.index)===active.spineIndex));
+      this.search?.outline.querySelectorAll("button").forEach(el=>el.toggleClass("is-active",Number(el.dataset.index)===active.spineIndex));
     }
     this.preload();
   }
@@ -525,7 +816,7 @@ export class BookReaderView extends ItemView {
       for (const img of Array.from(next.root.querySelectorAll("img"))) img.onload=()=>{
         if (generation===this.generation && this.current && index<=this.current.spineIndex) this.position(this.ratio);
       };
-      await next.loadImages();
+      void next.loadImages();
     } catch { if (generation===this.generation) new Notice(`第 ${index+1} 章预载失败，可从目录重试`); }
     finally {pending.delete(index);}
   }
@@ -571,11 +862,13 @@ export class BookReaderView extends ItemView {
       this.previous.disabled = page===1;
       this.next.disabled = page===count;
       this.status.setText(`${page} / ${count} 页 · ${percent}%`);
+      this.showProgress(page/count,this.getDisplayText(),`${page} / ${count} 页`);
       this.viewport.toggleClass("is-zoomed",percent>100);
       return;
     }
     if (!this.current || !this.book) return;
     const index = this.current.spineIndex;
+    this.showProgress((index+this.ratio)/this.book.spine.length,this.labels.get(index) ?? `第 ${index+1} 章`,"");
     this.previous.disabled = index === 0 && (!this.paged || this.ratio === 0);
     this.next.disabled = index === this.book.spine.length - 1 && (!this.paged || this.ratio >= 1 || !this.extent);
     this.status.setText(`第 ${index + 1} / ${this.book.spine.length} 章 · ${Math.round(this.ratio * 100)}%`);
@@ -607,6 +900,10 @@ export class BookReaderView extends ItemView {
     if (this.current?.spineIndex !== note.spine) await this.navigate({spineIndex:note.spine});
     const range = this.locate({spineIndex:note.spine,start:note.start,end:note.end});
     if (!range || range.toString() !== note.quote) {new Notice("原文已变化，无法定位这条批注");return;}
+    this.revealRange(range);
+  }
+
+  private revealRange(range:Range):void {
     const v = this.viewport;
     const bounds = v.getBoundingClientRect();
     const rect = range.getClientRects()[0];
@@ -621,6 +918,9 @@ export class BookReaderView extends ItemView {
   }
 
   private failure(error: unknown): void {
+    this.lease?.discard();
+    void this.lease?.release();
+    this.lease=undefined;
     this.disposePdf();
     this.disposeChapter();
     this.viewport.setText(error instanceof Error ? error.message : "无法打开电子书");
@@ -642,13 +942,17 @@ export class BookReaderView extends ItemView {
     this.current = undefined;
   }
 
-  onClose(): Promise<void> {
+  async onClose(): Promise<void> {
     this.closed = true;
+    this.tick(false,true);
+    this.search?.cancel();
+    this.contentEl.win.clearTimeout(this.pillTimer);
     this.generation++;
     const saved = this.flush();
     this.disposePdf();
     this.disposeChapter();
     this.book = undefined;
-    return saved;
+    await Promise.all([saved,this.lease?.release()]);
+    this.lease=undefined;
   }
 }

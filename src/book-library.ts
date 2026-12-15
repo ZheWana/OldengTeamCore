@@ -1,8 +1,14 @@
 import { createSHA256 } from "hash-wasm";
+import { readMinutes } from "./reader-tools";
 import { annotationDraft, BookAnnotations, type AnnotationBook, type Source } from "./book-annotations";
 import { BookLookup } from "./book-lookup";
 import { Notice, type App, type TFile, type Vault } from "obsidian";
-import { bookAsset, parseBookCard, webUrl, type BookStatus } from "./book-index";
+import { bookAsset, parseBookCard, webUrl, type BookStatus, type BookCard } from "./book-index";
+import { RecentBooks } from "./recent-books";
+import { safeBookTitle } from "./book-title";
+import { EpubBook } from "./epub-reader";
+import { validatePdf } from "./pdf-reader";
+import { removeBook } from "./book-removal";
 import { requestConfirmation } from "./confirm";
 import { pastedImageTargetPath, createVaultAdapter, isImageAttachmentPath, isManagedPath, isPrivatePath, normalizeVaultPath, VAULT_TRANSFER_CHUNK_SIZE } from "./vault";
 import type { ReadingState } from "./reading-state";
@@ -52,6 +58,12 @@ export async function validateFile(file: File, kind: "cover" | "ebook"): Promise
   if (!String.fromCharCode(...header).startsWith(pdf ? "%PDF-" : "PK\x03\x04")) {
     throw new Error(`文件不是有效的 ${pdf ? "PDF" : "EPUB"}，请检查文件是否损坏或扩展名是否正确`);
   }
+  if (pdf) return validatePdf(file);
+  try {
+    await EpubBook.open({size:file.size,read:async(start,length)=>new Uint8Array(await file.slice(start,start+length).arrayBuffer())});
+  } catch(error) {
+    throw new Error(`不是有效的 EPUB：${error instanceof Error ? error.message : "缺少电子书目录"}`);
+  }
 }
 
 /** Stage outside the public assets tree. A partial file must never enter sync. */
@@ -94,9 +106,16 @@ async function importAsset(vault: Vault, file: File, card: string): Promise<stri
 }
 
 export class BookLibrary {
+  readonly recent:RecentBooks;
   readonly lookup = new BookLookup();
   readonly annotations: BookAnnotations;
   private readonly moveListeners = new Set<(from: AnnotationBook, to: AnnotationBook) => void>();
+  private readonly bindingListeners = new Set<(card:string,previous:string,next:string)=>Promise<void>>();
+
+  onBindingChange(listener:(card:string,previous:string,next:string)=>Promise<void>):()=>void {
+    this.bindingListeners.add(listener);
+    return ()=>this.bindingListeners.delete(listener);
+  }
 
   onBookMove(listener: (from: AnnotationBook, to: AnnotationBook) => void): () => void {
     this.moveListeners.add(listener);
@@ -105,12 +124,22 @@ export class BookLibrary {
   constructor(private readonly app: App, private readonly username: () => string,
     readonly ensureAsset: (path: string) => Promise<void>, private staged: () => Promise<void>, private reading: ReadingState) {
     this.annotations = new BookAnnotations(app, username, staged);
+    this.recent=new RecentBooks(app.vault.adapter);
+  }
+
+  async remove(book:BookCard,cleanup:boolean,closeReaders:()=>Promise<void>):Promise<void> {
+    this.card(book.path);
+    await removeBook(this.app,book,cleanup,async()=>{
+      await closeReaders();
+      if (book.ebook) this.recent.invalidate(book.ebook);
+    });
   }
 
   async create(input: BookInput): Promise<TFile> {
-    const title = input.title.trim().replace(/^《(.+)》$/, "$1").trim();
-    if (!title) throw new Error("请输入书名");
-    const path = notePath(this.app.vault, input.shared ? "书库" : "私人笔记/书库", `《${title.replace(/:/g,"：")}》`, !input.shared);
+    const raw = input.title.trim().replace(/^《(.+)》$/, "$1").trim();
+    if (!raw) throw new Error("请输入书名");
+    const title=safeBookTitle(raw);
+    const path = notePath(this.app.vault, input.shared ? "书库" : "私人笔记/书库", `《${title}》`, !input.shared);
     if (input.ebook) await validateFile(input.ebook, "ebook");
     if (input.cover) await validateFile(input.cover, "cover");
     const fm: Record<string, string | string[] | number> = { type: "book", title };
@@ -152,6 +181,10 @@ export class BookLibrary {
       if (fm.type !== "book" || current !== expected || (fm.ebook && !current)) throw new Error("书籍卡已变更，请检查电子书属性");
       fm.ebook = `[[${asset}]]`;
     });
+    if (expected && expected!==asset) {
+      this.recent.invalidate(expected);
+      await Promise.all([...this.bindingListeners].map(listener=>listener(path,expected,asset)));
+    }
   }
 
   async createArticle(bookPath: string, title: string, folder: string, draft = false): Promise<TFile> {
@@ -173,8 +206,17 @@ export class BookLibrary {
     const {vault,metadataCache} = this.app;
     const share = isPrivatePath(path);
     const dir = share ? "书库" : "私人笔记/书库";
+    const conflict=`${share?"公共":"私人"}书架已有同名书籍，请先重命名后再移动`;
+    const target=`${dir}/${file.basename}.md`;
+    const title=parseBookCard(path,metadataCache.getFileCache(file)?.frontmatter)?.title;
+    if (vault.getAbstractFileByPath(target) || vault.getMarkdownFiles().some(other=>{
+      if (other===file || isPrivatePath(other.path)===share) return false;
+      const book=parseBookCard(other.path,metadataCache.getFileCache(other)?.frontmatter);
+      return book && book.title===title;
+    })) throw new Error(conflict);
     const dest = notePath(vault,dir,file.basename,!share);
     const original = this.annotations.book(path);
+    const privateNotes=original ? this.annotations.privateReferences(original) : [];
     if (share) {
       const content = await vault.read(file);
       if (content.replace(/^(?:cover|ebook):\s*["']?\[\[私人笔记\/assets\/tc-sha256-[a-f0-9]{64}\.\w+\]\]["']?\s*$/gm, "").includes("私人笔记/")) throw new Error("请先移除书卡中的其他私人链接");
@@ -182,7 +224,8 @@ export class BookLibrary {
       throw new Error("公共笔记仍引用此书卡，请先撤回共读批注或解除公共引用，以免写入私人路径");
     }
     if (!vault.getFolderByPath(dir)) await vault.createFolder(dir);
-    if (file.path!==path || await vault.adapter.exists(dest)) throw new Error("书卡已移动或目标文件已存在");
+    if (file.path!==path) throw new Error("书卡已移动，请重试");
+    if (await vault.adapter.exists(dest)) throw new Error(conflict);
     await this.app.fileManager.renameFile(file,dest);
     await this.staged();
     if (file.path!==dest) throw new Error("书卡迁移失败，请检查附件");
@@ -190,12 +233,11 @@ export class BookLibrary {
       const before = original.ebook;
       const after = share ? before.replace(/^私人笔记\/assets\//,"assets/") : before.replace(/^assets\//,"私人笔记/assets/");
       const moved = { ...original, path: dest, ebook: after };
+      this.recent.invalidate(before);
+      this.recent.invalidate(after);
       for (const listener of this.moveListeners) listener(original, moved);
-      const progress = this.reading.get(before);
-      if (progress && before!==after) {
-        if (progress.page!==undefined) await this.reading.savePdf(after,progress.page,progress.ratio,progress.pageCount);
-        else await this.reading.save(after,progress.spineIndex,progress.ratio,progress.spineCount);
-      }
+      if (before!==after) await this.reading.relocate(before,after,await vault.adapter.exists(before));
+      await this.annotations.retargetPrivate(privateNotes,path,dest);
     }
     return dest;
   }
@@ -224,6 +266,23 @@ export class BookLibrary {
     await this.annotations.toggle(targetBook, source);
     new Notice(bookPrivate ? "已将书籍卡与批注一起共享到团队共读" : share ? "已共享批注到团队共读" : "已撤回为私密批注");
     return targetBook;
+  }
+
+  readingMinutes(path: string): number {
+    const file = path && this.app.vault.getFileByPath(path);
+    return file ? readMinutes(this.app.metadataCache.getFileCache(file)?.frontmatter?.reading_minutes) : 0;
+  }
+
+  async addReadingMinutes(path: string, ebook: string, minutes: number): Promise<number> {
+    const file = this.card(path);
+    let updated = 0;
+    await this.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
+      const card = parseBookCard(path, fm, (target, source) => this.app.metadataCache.getFirstLinkpathDest(target, source)?.path);
+      if (!card || card.ebook !== ebook) throw new Error("电子书绑定已变更");
+      updated = readMinutes(fm.reading_minutes) + minutes;
+      fm.reading_minutes = updated;
+    });
+    return updated;
   }
 
   private card(path: string): TFile {

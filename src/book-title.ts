@@ -24,6 +24,19 @@ export function stripEdition(title: string): string {
   return title.replace(EDITION_STRIP_RE, " ").replace(/\s+/g, " ").trim().replace(/[ -]+$/, "");
 }
 
+// Leave room for the annotation author and extension on byte-limited filesystems.
+export function safeBookTitle(value:string):string {
+  const cleaned=value.normalize("NFC").replace(/:/g,"：").replace(/[\\/*?"<>|#^[\]%]|\p{Cc}/gu," ").replace(/\s+/g," ").trim();
+  const encoder=new TextEncoder();
+  let title="",bytes=0;
+  for (const char of cleaned) {
+    bytes+=encoder.encode(char).length;
+    if (bytes>160) break;
+    title+=char;
+  }
+  return /[\p{L}\p{N}]/u.test(title) ? title.trim() : "未命名书籍";
+}
+
 export function cleanEbookFilename(filename: string) {
   let title = filename.replace(/\.(epub|pdf)$/i, "").replace(/_+/g, " ")
     .replace(/[（(【[][^()（）【】[\]]*(?:z[ -]?lib|1lib|anna'?s archive|libgen)[^()（）【】[\]]*[）)】\]]/gi, " ")

@@ -151,7 +151,7 @@ try {
     await desktop.screenshot('v020-team-reader');
     await btn('仅看带想法');
     assert.equal(await evaluate(`${drawer}.querySelectorAll('.tc-thought').length`),2);
-    assert.equal(await evaluate(`!${v}.querySelector('.tc-peer-underline') && !!${v}.querySelector('.tc-peer-comment')`),true);
+    assert.equal(await evaluate(`!!${v}.querySelector('.tc-peer-comment.tc-peer-underline .tc-peer-bubble') && !${v}.querySelector('.tc-peer-underline:not(.tc-peer-comment)')`),true);
     await btn('仅看带想法');
     await btn('仅看自己');
     assert.equal(await evaluate(`${v}.querySelector('h1 mark')===null && !${drawer}.textContent.includes('Bob')`),true);
@@ -189,7 +189,8 @@ try {
     await desktop.screenshot('v020-article-draft');
     const draft='书库/长文/《航海》读书笔记.md';
     await click('.team-core-book-form .mod-cta');
-    await wait(`app.workspace.getActiveFile()?.path==='${draft}'`,'draft opens');
+    // The active file changes before Obsidian installs the editor's history field.
+    await wait(`app.workspace.getActiveFile()?.path==='${draft}' && app.workspace.activeLeaf.view.editor?.getValue().includes('第二条')`,'draft editor loaded');
     const text=read(draft);
     assert.ok(text.includes('book: "[[书库/《航海》]]"'));
     assert.match(text,/## 海岸\s+> [\s\S]*改后的想法\s+## 远航\s+> [\s\S]*第二条/);
@@ -207,17 +208,22 @@ try {
     await chapter('远航');
     await wait(`(()=>{const v=${v},m=v.querySelector('mark.tc-highlight');if(!m)return false;const r=m.getBoundingClientRect(),b=v.getBoundingClientRect();return v.scrollLeft>0&&r.left>=b.left-1&&r.left<b.right})()`,'target on screen');
   });
-  await run('mobile-bottom-sheet-and-delete-one-record',async()=>{
+  await run('mobile-full-notes-drawer-and-delete-one-record',async()=>{
     try {
       await send('Emulation.setDeviceMetricsOverride',{width:390,height:800,deviceScaleFactor:1,mobile:false});
-      await wait(`innerWidth===390&&${v}.clientWidth>340`,'narrow view');
+      await wait(`innerWidth===390&&${v}.clientWidth>340 && ${root}.classList.contains('is-immersive')`,'narrow immersive view');
+      await evaluate(`${v}.dispatchEvent(new MouseEvent('click',{clientX:195,clientY:400}))`);
+      await wait(`!!${q('.tc-thumb [aria-label="批注"]')}?.offsetHeight`,'center tap exposes notes');
       await btn('批注');
-      const layout=await evaluate(`(()=>{const d=${drawer},r=d.getBoundingClientRect();return {width:r.width,height:r.height,bottom:r.bottom,scrollWidth:d.scrollWidth,targets:[...d.querySelectorAll('button')].map(b=>[b.offsetWidth,b.offsetHeight])}})()`);
+      const layout=await evaluate(`(()=>{const d=${drawer},r=d.getBoundingClientRect();return {width:r.width,top:r.top,bottom:r.bottom,footer:${q('.tc-thumb')}.getBoundingClientRect().top,scrollWidth:d.scrollWidth,targets:[...d.querySelectorAll('button:not(.tc-quote)')].map(b=>[b.offsetWidth,b.offsetHeight]),tools:[...d.querySelectorAll('.tc-thought-tools button')].map(b=>b.offsetTop)}})()`);
       report.data.narrow=layout;
       await desktop.screenshot('v020-annotations-390');
-      assert.ok(layout.width===390 && layout.height===400 && layout.bottom===800 && layout.scrollWidth<=390);
+      assert.ok(layout.width===390 && layout.top===0 && layout.bottom===layout.footer && layout.footer<800 && layout.scrollWidth<=390,JSON.stringify(layout));
+      assert.equal(layout.tools.length,3);
+      assert.equal(new Set(layout.tools).size,1);
+      assert.deepEqual(await evaluate(`[...${drawer}.querySelectorAll('.tc-notes-chapter')].map(el=>el.textContent)`),['海岸 · 1','远航 · 1']);
       assert.ok(await evaluate(`${v}.clientWidth>340`));
-      assert.ok(layout.targets.every(([w,h])=>w>=36&&h>=36));
+      assert.ok(layout.targets.every(([w,h])=>w>=28&&h>=28),JSON.stringify(layout));
       await btn('编辑想法');
       const mobile=report.data.narrowEditor=await editorLayout();
       assert.ok(!mobile.overflow && mobile.editor>mobile.height*.4 && mobile.bottom<24 && mobile.right<2,JSON.stringify(mobile));

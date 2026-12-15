@@ -16,6 +16,18 @@ export async function pdfComfort({evaluate,wait,btn},number,words) {
       paper:c.getContext('2d').getImageData(2,2,1,1).data[0]};
   })()`;
   const before=await evaluate(stats);
+  const papers={};
+  for (const id of ['paper','green','white']) {
+    await evaluate(`document.querySelector('.tc-reader-colors button[data-paper="${id}"]').click()`);
+    const sample=papers[id]=await evaluate(stats);
+    assert.equal(sample.markFilter,'none');
+    assert.equal(sample.color,before.color);
+    assert.equal(sample.paper,before.paper);
+    assert.deepEqual(sample.rect,before.rect);
+    if(id==='white')assert.equal(sample.filter,'none');
+    else assert.match(sample.filter,/sepia/);
+  }
+  assert.notEqual(papers.paper.filter,papers.green.filter);
   await evaluate(`(()=>{window.cropFrames={count:0,blank:0};const sample=()=>{
     const c=${page}?.querySelector('canvas');if(!c?.width||!c.height||!c.offsetWidth)cropFrames.blank++;
     if(++cropFrames.count<50)requestAnimationFrame(sample);
@@ -42,5 +54,5 @@ export async function pdfComfort({evaluate,wait,btn},number,words) {
   }
   await btn('自动切白边');
   await wait(ready,'re-enable crop');
-  return {before,cropped,restored,frames};
+  return {before,papers,cropped,restored,frames};
 }

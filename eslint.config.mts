@@ -7,6 +7,7 @@ export default defineConfig(
     "node_modules/",
     "dist/",
     "clipper-extension/",
+    "docs/",
     "esbuild.config.mjs",
     "scripts/",
     "tests/",

@@ -7,6 +7,7 @@ interface ConfirmationOptions {
   warning?: string;
   confirmText?: string;
   destructive?: boolean;
+  cleanup?: {label:string; checked:boolean};
 }
 
 export interface DeletionRestoreItem {
@@ -62,6 +63,14 @@ class ConfirmationModal extends Modal {
     if (this.options.details?.length) {
       const details = this.contentEl.createDiv({ cls: "team-core-confirm-list", attr: { role: "list" } });
       for (const detail of this.options.details) details.createDiv({ text: detail, cls: "team-core-confirm-list-item", attr: { role: "listitem" } });
+    }
+    const cleanup=this.options.cleanup;
+    if (cleanup) {
+      const label=this.contentEl.createEl("label",{cls:"tc-book-cleanup"});
+      const input=label.createEl("input",{type:"checkbox"});
+      input.checked=cleanup.checked;
+      input.onchange=()=>{cleanup.checked=input.checked;};
+      label.createSpan({text:cleanup.label});
     }
     if (this.options.warning) this.contentEl.createEl("p", { text: this.options.warning, cls: "team-core-confirm-note" });
     const actions = this.contentEl.createDiv("team-core-confirm-actions");

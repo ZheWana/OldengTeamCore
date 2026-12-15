@@ -1,9 +1,16 @@
 import { ItemView, Menu, Scope, TFile, WorkspaceLeaf, setIcon, setTooltip } from "obsidian";
 import { AGENTS_GUIDE_PATH, PRIVATE_FOLDER } from "../constants";
 import { isAssetPath, isPrivatePath } from "../vault";
-import { MINDMAP_VIEW_TYPE } from "./shared";
+import { MINDMAP_ICON, MINDMAP_VIEW_TYPE } from "./shared";
 
 export { MINDMAP_VIEW_TYPE };
+
+// addIcon has a 100-unit viewBox; draw in Lucide's 24-unit coordinate system.
+export const MINDMAP_SVG = `<g transform="scale(${100 / 24})" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M7 12h10M8 12c5 0 2-8 7-8h2M8 12c5 0 2 8 7 8h2"/>
+  <rect x="2" y="9.5" width="5" height="5" rx="1.5"/>
+  <circle cx="19.5" cy="4" r="2.5"/><circle cx="19.5" cy="12" r="2.5"/><circle cx="19.5" cy="20" r="2.5"/>
+</g>`;
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const BRANCH_COLORS = [
@@ -97,7 +104,7 @@ export class TeamCoreMindmapView extends ItemView {
 
   getViewType(): string { return MINDMAP_VIEW_TYPE; }
   getDisplayText(): string { return "知识库导图"; }
-  getIcon(): string { return "git-fork"; }
+  getIcon(): string { return MINDMAP_ICON; }
 
   onOpen(): Promise<void> {
     this.setupScope();
