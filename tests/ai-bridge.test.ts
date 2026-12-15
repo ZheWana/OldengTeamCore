@@ -1,4 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
+import { createServer } from "node:http";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { PromptQueue, replaceSelection } from "../src/ai-events";
+import { renderWatchEventsScript } from "../src/ai-workspace";
+import { callAiBridgeTool } from "../src/ai-bridge";
 import { TFile, type App } from "obsidian";
 import { AuthorDisplayService } from "../src/author-display";
 import {
@@ -9,6 +19,8 @@ import {
   type AiBridgeContext
 } from "../src/ai-bridge";
 import {
+  copyExternalAiPrompt,
+  externalAiPrompt,
   renderAgentsMarkdown,
   renderClaudeMdPointer,
   renderMcpConfigJson,
@@ -77,9 +89,14 @@ function createMockAiContext(overrides: Partial<TeamCoreSettings> = {}) {
   const app = {
     vault: {
       configDir: ".obsidian-custom",
+      getConfig: () => "none",
       getMarkdownFiles: () => [...files.values()].map((entry) => entry.file),
       getAbstractFileByPath: (p: string) => files.get(p)?.file ?? null,
       read: async (file: TFile) => files.get(file.path)?.content ?? "",
+      process: async (file: TFile, update: (body: string) => string) => {
+        const entry = files.get(file.path)!;
+        return entry.content = update(entry.content);
+      },
       create: async (p: string, content: string) => {
         const created = makeTFile(p, content.length, Date.now());
         files.set(p, { file: created, content });
@@ -148,13 +165,182 @@ function createMockAiContext(overrides: Partial<TeamCoreSettings> = {}) {
   return { ctx, settings, files, setAuthors, clearAuthors, triggerPublicSync, triggerPrivateSync, refreshAuthorDisplays };
 }
 
+describe("MCP 2.0", () => {
+  const path = "技术笔记/DDR.md";
+  const selection = { text: "DDR", fromLine: 1, toLine: 1, beforeContext: "# ", afterContext: "\n" };
+
+  it("bounds replay, soft consumes, preserves the cursor on clear and purges revoked private prompts", () => {
+    let allowed = true;
+    const q = new PromptQueue(() => allowed);
+    for (let i = 0; i < 51; i++) q.push(path, String(i), null);
+    expect(q.get(1)).toBeUndefined();
+    expect(q.poll(0, true, false)).toHaveLength(50);
+    expect(q.poll(50)).toMatchObject([{ id: 51, consumedAt: expect.any(Number) }]);
+    expect(q.poll(50)).toEqual([]);
+    expect(q.poll(50, false)).toHaveLength(1);
+    q.clear();
+    const receive = vi.fn();
+    q.watch(51, receive);
+    expect(q.push(path, "one", selection)).toEqual({ id: 52, delivered: true });
+    expect(q.push(`${PRIVATE_FOLDER}/a.md`, "two", null).delivered).toBe(false);
+    expect(receive).toHaveBeenCalledTimes(1);
+    allowed = false;
+    expect(q.poll()).toMatchObject([{ id: 52 }]);
+    expect(() => q.push(`${PRIVATE_FOLDER}/a.md`, "three", null)).toThrow();
+    allowed = true;
+    expect(q.get(53)).toBeUndefined();
+  });
+
+  it("wakes the generated CLI on an authenticated SSE frame across processes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bridge-test-"));
+    let sent = 0;
+    const server = createServer((req, res) => {
+      if (req.url !== "/events/stream?after_id=7" || req.headers.authorization !== "Bearer fixture") { res.writeHead(401).end(); return; }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(": heartbeat\n\n");
+      sent = performance.now();
+      res.write('data: {"id":8,"prompt":"修改"}\n\n');
+    });
+    try {
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const { port } = server.address() as { port: number };
+      await writeFile(join(dir, "ai-bridge.json"), JSON.stringify({ port, token: "fixture" }));
+      await writeFile(join(dir, "watch-events.mjs"), renderWatchEventsScript());
+      const { stdout } = await promisify(execFile)(process.execPath, [join(dir, "watch-events.mjs"), "--after-id", "7", "--timeout", "0"], { timeout: 4000 });
+      expect(JSON.parse(stdout)).toEqual({ id: 8, prompt: "修改" });
+      expect(performance.now() - sent).toBeLessThan(1000);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reanchors across line drift, rejects ambiguity and preserves changes made during preview", async () => {
+    const { ctx, files } = createMockAiContext();
+    ctx.events = new PromptQueue(() => false);
+    const { id } = ctx.events.push(path, "fix", selection);
+    const entry = files.get(path)!;
+    entry.content = "DDR\r\n# DDR\r\n";
+    expect(() => replaceSelection(entry.content.repeat(2), selection, "X")).toThrow(/不唯一/);
+    const propose = () => callAiBridgeTool(ctx, "propose_note_edit", { event_id: id, replacement: "RAM" });
+    ctx.preview = async () => false;
+    expect(await propose()).toMatchObject({ accepted: false });
+    expect(entry.content).toBe("DDR\r\n# DDR\r\n");
+    ctx.preview = async () => { entry.content += "new"; return true; };
+    await expect(propose()).rejects.toMatchObject({ code: "conflict" });
+    expect(entry.content).toContain("new");
+    ctx.preview = async () => true;
+    expect(await propose()).toMatchObject({ accepted: true, pending_sync: true });
+    expect(entry.content).toBe("DDR\r\n# RAM\r\nnew");
+  });
+
+  it.each([path, `${PRIVATE_FOLDER}/草稿.md`])("hashes the entire note during partial reads and blocks stale appends for %s", async target => {
+    const { ctx, files } = createMockAiContext({ aiBridgeAllowPrivateNotes: true });
+    const entry = files.get(target)!;
+    entry.content = "# a\n```\n# b\n```\n# b\nbody\n## child\n# c";
+    const sha256 = createHash("sha256").update(entry.content).digest("hex");
+    const suffix = target === path ? "note" : "private_note";
+    expect(await callAiBridgeTool(ctx, "get_note_info", { path: target })).toMatchObject({ sha256 });
+    expect(await callAiBridgeTool(ctx, `read_${suffix}`, { path: target, heading: "b" })).toMatchObject({ sha256, content: "# b\nbody\n## child" });
+    expect(await callAiBridgeTool(ctx, `read_${suffix}`, { path: target, start_line: 5, end_line: 6 })).toMatchObject({ sha256, content: "# b\nbody" });
+    const args = { path: target, mode: "append", content: "!", expected_sha256: sha256 };
+    expect(await callAiBridgeTool(ctx, `write_${suffix}`, args)).toMatchObject({ pending_sync: true });
+    const result = await handleAiMcpRequest(ctx, { jsonrpc: "2.0", id: 42, method: "tools/call", params: { name: `write_${suffix}`, arguments: args } });
+    expect(result?.result).toMatchObject({ isError: true, structuredContent: { error_code: "conflict" } });
+    expect(entry.content.endsWith("c!")).toBe(true);
+  });
+
+  it("returns stable pagination, full totals and explicit end cursors", async () => {
+    const { ctx } = createMockAiContext({ aiBridgeAllowPrivateNotes: true });
+    await callAiBridgeTool(ctx, "write_private_note", { path: "b", content: "x" });
+    await callAiBridgeTool(ctx, "set_note_authors", { paths: ["技术笔记/FPGA.md"], authors: [UNCLAIMED_AUTHOR] });
+    for (const tool of ["search_notes", "list_private_notes", "list_unclaimed_notes"]) {
+      const first = await callAiBridgeTool(ctx, tool, { limit: 1 });
+      const last = await callAiBridgeTool(ctx, tool, { limit: 1, offset: 1 });
+      expect(first).toMatchObject({ total_matched: 2, truncated: true, next_offset: 1 });
+      expect(last).toMatchObject({ total_matched: 2, truncated: false, next_offset: null });
+      expect((first as { notes: unknown[] }).notes).not.toEqual((last as { notes: unknown[] }).notes);
+    }
+  });
+
+  it("restricts history to public commits and passes only the exact pending note to discard", async () => {
+    const { ctx } = createMockAiContext();
+    const oid = "a".repeat(40);
+    const log = vi.fn(async () => []);
+    ctx.history = () => ({ log, readRevision: async () => "past" });
+    await callAiBridgeTool(ctx, "get_note_history", { path, limit: 5 });
+    expect(log).toHaveBeenCalledWith(path, 5);
+    expect(await callAiBridgeTool(ctx, "read_note_revision", { path, oid })).toMatchObject({ content: "past" });
+    await expect(callAiBridgeTool(ctx, "read_note_revision", { path: `${PRIVATE_FOLDER}/a.md`, oid })).rejects.toThrow();
+    const item = { path, area: "public", category: "documents", status: "added" } as const;
+    ctx.getLocalChangeSnapshot = async () => ({ publicChanges: [item], privateChanges: [], privateSyncEnabled: false });
+    ctx.discard = vi.fn(async () => "removed");
+    await expect(callAiBridgeTool(ctx, "discard_local_change", { path: "other.md" })).rejects.toThrow();
+    await callAiBridgeTool(ctx, "discard_local_change", { path });
+    expect(ctx.discard).toHaveBeenCalledExactlyOnceWith(item);
+  });
+
+  it("reports a fallback to local trash and refuses an unknown deletion policy", async () => {
+    const { ctx, files } = createMockAiContext();
+    Object.assign(ctx.app.vault, { getConfig: () => "unknown" });
+    await expect(callAiBridgeTool(ctx, "trash_note", { path })).rejects.toMatchObject({ code: "unavailable" });
+    expect(files.has(path)).toBe(true);
+    Object.assign(ctx.app.vault, { getConfig: () => "system" });
+    Object.assign(ctx.app.vault.adapter, { trashSystem: async () => false, trashLocal: async (target: string) => { files.delete(target); } });
+    expect(await callAiBridgeTool(ctx, "trash_note", { path })).toMatchObject({ destination: ".trash", recoverable: true });
+    expect(files.has(path)).toBe(false);
+  });
+
+  it("rechecks private permission after a user has reviewed the diff", async () => {
+    const { ctx, settings, files } = createMockAiContext({ aiBridgeAllowPrivateNotes: true });
+    const target = `${PRIVATE_FOLDER}/草稿.md`;
+    const original = files.get(target)!.content;
+    ctx.preview = async () => { settings.aiBridgeAllowPrivateNotes = false; return true; };
+    await expect(callAiBridgeTool(ctx, "propose_note_edit", { path: target, replacement: "unexpected" })).rejects.toMatchObject({ code: "permission_denied" });
+    expect(files.get(target)!.content).toBe(original);
+  });
+
+  it("marks all tools, requires explicit unpublish and returns confirmation or conflict without waiting", async () => {
+    const { ctx } = createMockAiContext({ aiBridgeAllowPrivateNotes: true });
+    for (const tool of AI_BRIDGE_TOOLS) expect(tool.annotations).toMatchObject({ readOnlyHint: expect.any(Boolean), destructiveHint: expect.any(Boolean), idempotentHint: expect.any(Boolean) });
+    const move = { source_path: path, target_path: `${PRIVATE_FOLDER}/a.md` };
+    await expect(callAiBridgeTool(ctx, "move_note", move)).rejects.toThrow(/allow_unpublish/);
+    expect(await callAiBridgeTool(ctx, "move_note", { ...move, allow_unpublish: true })).toMatchObject({ affected_backlinks: 1 });
+    ctx.triggerPublicSync = async () => "confirmation_required";
+    await expect(callAiBridgeTool(ctx, "trigger_sync")).rejects.toMatchObject({ code: "confirmation_required" });
+    ctx.getSnapshot = () => ({ state: "conflict", pendingFiles: [] });
+    await expect(callAiBridgeTool(ctx, "trigger_sync")).rejects.toMatchObject({ code: "conflict" });
+  });
+});
+
 describe("AI workspace config & local MCP bridge", () => {
+  it("copies a single vault-specific handoff with the complete listen and edit cycle", async () => {
+    const writeText = vi.fn(async (_text: string) => {});
+    const notify = vi.fn();
+    await copyExternalAiPrompt("协作库 A", { writeText }, notify);
+    expect(writeText).toHaveBeenCalledTimes(1);
+    const text = writeText.mock.calls[0][0];
+    expect(text).toMatch(/oldeng-team-core.*协作库 A.*poll_obsidian_events.*watch_obsidian_events.*后台.*poll_obsidian_events.*propose_note_edit.*Diff.*expected_sha256.*discard_local_change.*继续挂起监听。$/);
+    expect(text).not.toMatch(/[\r\n]/);
+    expect(text).toMatch(/主旨是什么.*对话中回答.*绝不修改笔记或调用 `propose_note_edit`.*仅当用户明确要求.*才优先调用 `propose_note_edit`/);
+    expect(externalAiPrompt("协作库 B")).not.toContain("协作库 A");
+    expect(notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("粘贴"));
+  });
+
+  it("reports a rejected clipboard write without a success notice", async () => {
+    const notify = vi.fn();
+    await copyExternalAiPrompt("测试", { writeText: async () => { throw new Error("denied"); } }, notify);
+    expect(notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("复制失败"));
+  });
+
   it("renders AGENTS.md, CLAUDE.md, .mcp.json, and stdio shim without hardcoded configDir or secrets", () => {
     const agents = renderAgentsMarkdown({ authorDisplayMappings: { wangzhe: "王哲", fjc: "冯骥川" } }, ".custom-cfg");
     expect(agents).toContain("`wangzhe` | 王哲");
     expect(agents).toContain("`fjc` | 冯骥川");
     expect(agents).toContain(PRIVATE_FOLDER);
     expect(agents).toContain(".custom-cfg/plugins/team-core/mcp-stdio.mjs");
+    expect(agents).toContain("如何与 Obsidian 实时协作");
 
     const mcpJson = JSON.parse(renderMcpConfigJson(".custom-cfg")) as {
       mcpServers: Record<string, { command: string; args: string[] }>;

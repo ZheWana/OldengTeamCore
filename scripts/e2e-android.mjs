@@ -21,6 +21,7 @@ const adbBytes = (...args) => execFileSync('adb', ['-s', serial, ...args], { max
 const adb = (...args) => adbBytes(...args).toString().trim();
 const shell = command => adb('shell', command);
 const report = { serial, errors:[], screenshots:[], probes:[] };
+const boardOnly = process.argv.includes('--kanban');
 const epub = Buffer.from(fixtureEpub({padding:9500000}));
 const pdf = Buffer.from(fixturePdf());
 const small = prefix => Array.from({length:10}, (_,i) => [`${prefix}-${i}.md`, Buffer.from(`${prefix} ${i}\n`)]);
@@ -77,8 +78,9 @@ async function checkKeyboard(step, editor = null) {
 async function imeLayout(name,...selectors) {
   await delay(450);
   const frame = shell('dumpsys window displays').split('\n').find(l=>/type=ime frame=.*visible=true/.test(l));
-  const match = frame?.match(/frame=\[0,(\d+)\]\[1080,1920\]/);
-  assert.ok(match && +match[1]<1800,`${name}: no visible nonzero IME: ${frame}`);
+  const match = frame?.match(/frame=\[0,(\d+)\]\[(\d+),(\d+)\]/);
+  if (match) assert.deepEqual(match.slice(2).map(Number),report.screen);
+  assert.ok(match && +match[1]<report.screen[1]-120,`${name}: no visible nonzero IME: ${frame}`);
   const layout = await evaluate(`(()=>{
     const env=document.createElement('div');env.style.height='env(keyboard-inset-height,0px)';document.body.append(env);
     const envHeight=env.offsetHeight;env.remove();
@@ -106,7 +108,7 @@ async function composeLayout(name) {
 async function tapAt(selector, fraction = .5) {
   await visible(selector);
   const [x,y] = await evaluate(`(()=>{const b=${q(selector)}.getBoundingClientRect();return [b.x+b.width*${fraction},b.y+b.height/2].map(n=>Math.round(n*devicePixelRatio))})()`);
-  assert.ok(x>0 && x<1080 && y>0 && y<1920,selector);
+  assert.ok(x>0 && x<report.screen[0] && y>0 && y<report.screen[1],selector);
   shell(`input tap ${x} ${y}`);
 }
 
@@ -209,7 +211,7 @@ async function shot(name, foreground = []) {
   }
   const bytes = adbBytes('exec-out','screencap','-p');
   assert.equal(bytes.toString('ascii',1,4),'PNG');
-  assert.deepEqual([bytes.readUInt32BE(16),bytes.readUInt32BE(20)],[1080,1920]);
+  assert.deepEqual([bytes.readUInt32BE(16),bytes.readUInt32BE(20)],report.screen);
   const file = join(shots,`mumu-${name}.png`);
   writeFileSync(file,bytes);
   report.screenshots.push(file);
@@ -218,7 +220,11 @@ async function shot(name, foreground = []) {
 
 async function prepare() {
   assert.equal(shell('getprop ro.build.version.release'),'15');
-  assert.match(shell('wm size'),/1080x1920/);
+  const size = shell('wm size').match(/(\d+)x(\d+)$/);
+  assert.ok(size, 'MuMu display size');
+  report.screen = size.slice(1).map(Number);
+  if (boardOnly) assert.ok(report.screen[0] >= 1080 && report.screen[1] >= 1920 && report.screen[1] > report.screen[0]);
+  else assert.deepEqual(report.screen, [1080,1920]);
   const pkg = shell('dumpsys package md.obsidian');
   assert.match(pkg,/versionCode=404\b/);
   assert.match(pkg,/versionName=1\.15\.1\b/);
@@ -258,8 +264,15 @@ async function prepare() {
       put(`书库/批注/海岸航记-${author}.md`,`---\ntype: book-annotation\nbook: "[[书库/海岸航记]]"\nauthor: ${author}\n---\n## 远航\n> ${sentence}\n<!-- team-core-loc: ${JSON.stringify(loc)} -->\n${thought}\n<!-- team-core-end -->\n`);
     }
     put('书库/键盘测试看板.md','---\nkanban-plugin: board\n---\n\n## 待办\n\n- [ ] 观察潮汐\n');
+    if (boardOnly) put('书库/键盘测试看板.md', [
+      '---','kanban-plugin: board','---','','## 灵感','','- [ ] 收集航海故事 #选题','- [ ] 整理海图 #笔记',
+      '','## 在读','','- [ ] [[书库/海岸航记|海岸航记]] #阅读','- [ ] 记录灯塔与潮汐的关系 #笔记','- [ ] 整理第二章摘录 #阅读','- [x] 查阅近海航线图 #笔记',
+      '','## 读完','','- [x] 写下本周读书小结 #阅读','','## 归档区','','%% kanban:settings','```',
+      JSON.stringify({'team-core-lane-colors':['#e59632','#139780','#805ad5','#65829f'],'list-collapse':[false,true,false,false],'lane-widths':{'在读':900}}),'```','%%',''
+    ].join('\n'));
     put('.obsidian/community-plugins.json',JSON.stringify(['team-core']));
     put(`${pluginDir}/data.json`,JSON.stringify({autoSync:false,aiBridgeEnabled:false,gitUrl:'',gitUsername:'MuMu',privateSyncEnabled:true,
+      ...(boardOnly ? {readingProgress:{'assets/ocean.epub':{spineIndex:1,spineCount:4,ratio:.52,updatedAt:Date.now()}}} : {}),
       privateSyncProvider:'s3',privateS3Endpoint:endpoint,privateS3Region:'us-east-1',privateS3Bucket:'fixture',
       privateS3Prefix:'',privateS3AccessKey:'fixture',privateS3SecretKey:'fixture-secret'}));
     for(const file of ['main.js','manifest.json','styles.css']) copyFileSync(join('dist',file),join(stage,pluginDir,file));
@@ -455,14 +468,115 @@ async function bookInputs(draft=false) {
   await cancelModal();
 }
 
+async function phoneBoard() {
+  const path='书库/键盘测试看板.md';
+  const open=async file=>{
+    await wait(`!!app.vault.getFileByPath(${JSON.stringify(file)})`,'indexed '+file);
+    await evaluate(`app.workspace.getLeaf(false).openFile(app.vault.getFileByPath(${JSON.stringify(file)}),{active:true})`);
+  };
+  await open('书库/海岸航记.md');
+  await wait(`app.workspace.activeLeaf.view.getViewType()==='markdown'`,'phone note');
+  report.entries=await evaluate(`(()=>{
+    const commands=Object.keys(app.commands.commands).filter(id=>id.startsWith('team-core:'));
+    const ribbon=app.workspace.leftRibbon;
+    const labels=Object.values(ribbon?.items||{}).map(item=>item.title||item.name).filter(Boolean);
+    const view=app.workspace.activeLeaf.view;
+    return {commands,labels,note:view.file.path,header:!!view.containerEl.querySelector('.team-core-switch-outline-mindmap-action'),bridge:app.plugins.plugins['team-core'].getAiBridgeRuntimeInfo().running};
+  })()`);
+  console.log('Phone entries',report.entries);
+  assert.equal(report.entries.header,false);
+  assert.equal(report.entries.bridge,false);
+  assert.ok(report.entries.commands.includes('team-core:open-kanban'));
+  assert.ok(!report.entries.commands.some(id=>/mindmap|send-to-ai|external-ai|ai-queue/.test(id)));
+  assert.ok(report.entries.labels.includes('打开看板'));
+  assert.ok(!report.entries.labels.some(label=>/导图|发送给 AI/.test(label)));
+  await open(path);
+  const pill='.tc-lane-pill', card='.team-core-kanban-card', more='.tc-card-more', bar='.tc-kanban-reading';
+  const counts=()=>evaluate(`Array.from(document.querySelectorAll('.tc-lane-total'),el=>Number(el.textContent))`);
+  const select=async title=>{
+    await click(`${pill}[aria-label="${title}"]`);
+    await visible(`${pill}[aria-pressed="true"][aria-label="${title}"]`);
+    assert.equal(await evaluate(`document.querySelectorAll('.team-core-kanban-lane').length`),1);
+  };
+  await select('灵感');
+  assert.deepEqual(await counts(),[2,4,1,0]);
+  await select('在读');
+  await visible(bar);
+  report.board=await evaluate(`(()=>{
+    const lane=${q('.team-core-kanban-lane')}, tools=${q('.team-core-kanban-toolbar')}, active=${q('.tc-lane-pill[aria-pressed=true]')};
+    return {width:innerWidth,lane:lane.clientWidth,card:${q(card)}.clientWidth,toolbarOverflow:tools.scrollWidth-tools.clientWidth,accent:getComputedStyle(active.querySelector('.team-core-kanban-lane-dot')).backgroundColor,progress:${q(bar)}.textContent,percent:${q('.team-core-kanban-note-tracker.is-book .team-core-kanban-progress-bar')}.getAttribute('aria-valuenow'),cards:document.querySelectorAll('${card}').length};
+  })()`);
+  console.log('Phone layout',report.board);
+  assert.ok(report.board.lane>=report.board.width*.9 && report.board.card>=report.board.width*.8);
+  assert.equal(report.board.toolbarOverflow,0);
+  assert.equal(report.board.accent,'rgb(19, 151, 128)');
+  assert.equal(report.board.cards,4);
+  assert.equal(report.board.percent,'38');
+  const swatches = '.team-core-kanban-swatch';
+  const visibleColors = () => evaluate(`Array.from(document.querySelectorAll('${swatches}')).filter(e=>e.getClientRects().length).length`);
+  report.board.initialSwatches = await visibleColors();
+  assert.equal(report.board.initialSwatches,0,'palette must be closed before tapping');
+  await wait(`!document.querySelector('.notice')`,'notices cleared');
+  await shot('v022-mobile-kanban',[pill+'[aria-pressed=true]',bar,more,'.team-core-kanban-add-card-btn']);
+  await tapAt('.team-core-kanban-color-stripe');
+  await visible(swatches);
+  report.board.openSwatches = await visibleColors();
+  assert.equal(report.board.openSwatches,8);
+  await click(swatches+'[aria-label="#3b82f6"]');
+  await wait(`!${q(swatches)}?.getClientRects().length`,'palette closes after choosing a color');
+  await wait(`getComputedStyle(${q('.tc-lane-pill[aria-pressed=true] .team-core-kanban-lane-dot')}).backgroundColor==='rgb(59, 130, 246)'`,'updated lane color');
+  report.board.finalSwatches = await visibleColors();
+  assert.equal(report.board.finalSwatches,0);
+  console.log('Phone palette',report.board.initialSwatches,report.board.openSwatches,report.board.finalSwatches);
+  const filter=async text=>evaluate(`(()=>{const e=${q('.team-core-kanban-search')};e.value=${JSON.stringify(text)};e.dispatchEvent(new Event('input',{bubbles:true}))})()`);
+  await filter('灯塔');
+  assert.deepEqual(await counts(),[0,1,0,0]);
+  await filter('');
+  await click('.team-core-kanban-filter-pill');
+  assert.ok((await counts())[1]<4);
+  await click('.team-core-kanban-filter-pill.is-active');
+  await click('.team-core-kanban-checkbox');
+  assert.ok(await evaluate(`${q('.team-core-kanban-checkbox')}.checked`));
+  await click('.team-core-kanban-checkbox');
+  await click(more);
+  await menuItem('下移');
+  await wait(`${q(card)}.innerText.includes('灯塔')`,'reordered card');
+  await click(more);
+  await menuItem('移动到列');
+  await visible('.tc-move-target');
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.tc-move-target'),el=>el.textContent)`),['灵感','读完','归档区']);
+  await shot('v022-mobile-move',['.tc-move-target']);
+  await click('.tc-move-target');
+  assert.deepEqual(await counts(),[3,3,1,0]);
+  await select('灵感');
+  assert.ok(await evaluate(`${q('.team-core-kanban-cards')}.innerText.includes('灯塔')`));
+  await select('在读');
+  for(const [mode,title] of [['list','列表视图'],['table','表格视图'],['board','看板视图']]) {
+    await evaluate(`app.workspace.activeLeaf.view.containerEl.querySelector('[aria-label^="切换视图形态"]').click()`);
+    await menuItem(title);
+    await visible('.team-core-kanban-body.mode-'+mode);
+  }
+  await visible('.tc-lane-pill[aria-pressed=true][aria-label="在读"]');
+  await wait(`(async()=>{const text=await app.vault.read(app.vault.getFileByPath(${JSON.stringify(path)}));return text.includes('灯塔') && text.indexOf('灯塔')<text.indexOf('## 在读') && text.includes('kanban-plugin: board')})()`,'move saved to Markdown');
+  await open('书库/海岸航记.md');
+  await open(path);
+  await visible('.tc-lane-pill[aria-pressed=true][aria-label="在读"]');
+  assert.deepEqual(await counts(),[3,3,1,0]);
+  report.board.savedCounts=await counts();
+}
+
 async function kanbanInputs() {
-  await evaluate(`app.workspace.getLeaf('tab').openFile(app.vault.getFileByPath('书库/键盘测试看板.md'),{active:true})`);
+  if (!boardOnly) await evaluate(`app.workspace.getLeaf('tab').openFile(app.vault.getFileByPath('书库/键盘测试看板.md'),{active:true})`);
   await wait(`!!${q('.team-core-kanban-lane')}`,'fixture board');
   const check = async (name,card)=>{
     const selector=card?'.team-core-kanban-native-editor .cm-content, .team-core-kanban-modal-textarea':'.team-core-kanban-prompt-input';
     await visible(selector);
     await delay(500);
-    await evaluate(`${q(selector)}.focus()`);
+    if (boardOnly) {
+      const [x,y] = await evaluate(`(()=>{const e=${q(selector)},r=e.getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2].map(v=>Math.round(v*devicePixelRatio))})()`);
+      assert.ok(x>0 && x<report.screen[0] && y>0 && y<report.screen[1]);
+      shell(`input tap ${x} ${y}`);
+    } else await evaluate(`${q(selector)}.focus()`);
     await checkKeyboard(name,selector);
     await cdp.send('Input.insertText',{text:'测试'});
     await imeLayout(name,card?'.team-core-kanban-native-editor':selector,'.modal button.mod-cta');
@@ -470,7 +584,8 @@ async function kanbanInputs() {
   };
   await click('.team-core-kanban-add-card-btn');
   await check('add-card',true);
-  await evaluate(`${q('.team-core-kanban-card')}.dispatchEvent(new MouseEvent('dblclick',{bubbles:true}))`);
+  await click('.tc-card-more');
+  await menuItem('编辑卡片');
   await check('edit-card',true);
   await click('.team-core-kanban-toolbar-right button:nth-child(2)');
   await check('new-lane',false);
@@ -859,25 +974,33 @@ async function mobileProgress() {
 try {
   enableKeyboard();
   await prepare();
-  await probe('私人笔记/assets/ocean.epub',epub);
-  await probe('私人笔记/assets/tide.pdf',pdf);
-  try {
-    await mobileProgress();
-    mock.verify(uploads);
-    for(const [path,data] of downloads) assert.equal(digest(adbBytes('exec-out',`cat '${root}/私人笔记/${path}'`)),digest(data),path);
-  } catch(error) {
-    report.syncFailure=String(error);
-    console.error(error.message,await evaluate(`document.querySelector('.notice-container')?.innerText`));
-    throw error;
+  if (boardOnly) {
+    await phoneBoard();
+    await kanbanInputs();
+    assert.deepEqual(report.errors,[]);
+    console.log('PASS MuMu Android 15 phone board, restored focus, entry visibility and IME');
+  } else {
+    await probe('私人笔记/assets/ocean.epub',epub);
+    await probe('私人笔记/assets/tide.pdf',pdf);
+    try {
+      await mobileProgress();
+      mock.verify(uploads);
+      for(const [path,data] of downloads) assert.equal(digest(adbBytes('exec-out',`cat '${root}/私人笔记/${path}'`)),digest(data),path);
+    } catch(error) {
+      report.syncFailure=String(error);
+      console.error(error.message,await evaluate(`document.querySelector('.notice-container')?.innerText`));
+      throw error;
+    }
+    await readers();
+    await kanbanInputs();
+    report.boundaries=await bookBoundaries(evaluate);
+    for (const {cold,warm} of Object.values(report.reopen)) verifyReopen(cold,warm);
+    assert.ok(!report.syncFailure,report.syncFailure);
+    assert.deepEqual(report.errors,[]);
+    console.log('Verified Android readers and private sync',mock.stats);
   }
-  await readers();
-  await kanbanInputs();
-  report.boundaries=await bookBoundaries(evaluate);
-  for (const {cold,warm} of Object.values(report.reopen)) verifyReopen(cold,warm);
-  assert.ok(!report.syncFailure,report.syncFailure);
-  assert.deepEqual(report.errors,[]);
-  console.log('Verified Android readers and private sync',mock.stats);
 } catch(error) {
+  if (boardOnly && cdp) console.error(shell('dumpsys window displays').split('\n').filter(l=>l.includes('type=ime frame=')),shell('dumpsys input_method').split('\n').filter(l=>l.includes('mInputShown')).slice(0,2));
   if(cdp) console.error(await evaluate(`({vault:window.app?.vault?.getName(),modal:document.querySelector('.modal')?.innerText.slice(0,180),buttons:[...document.querySelectorAll('button')].map(b=>b.ariaLabel||b.textContent).slice(-32),cards:[...document.querySelectorAll('.tc-book')].map(c=>[c.dataset.path,c.offsetLeft,c.querySelector('img')?.naturalWidth]),notices:document.querySelector('.notice-container')?.innerText})`).catch(()=>null));
   console.error(report.errors,mock.stats);
   report.failure = String(error);
@@ -895,7 +1018,7 @@ try {
       assert.equal(shell('settings get secure show_ime_with_hard_keyboard'),originalImeSetting);
     }
   }
-  writeFileSync(join(reports,'mumu-android.json'),JSON.stringify(report,null,2));
+  writeFileSync(join(reports,boardOnly?'mumu-kanban-355.json':'mumu-android.json'),JSON.stringify(report,null,2));
   if(forward) adb('forward','--remove',`tcp:${forward}`);
   if(reverse) adb('reverse','--remove',reverse);
 }

@@ -1,7 +1,7 @@
 import type { App } from "obsidian";
 import { ASSETS_PREFIX, FILE_AUTHORS_PATH, PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
 import type { TeamCoreSettings } from "./types";
-import { ensureAgentsGuide } from "./agents-guide";
+import { ensureAgentsGuide, NOTE_EDIT_INTENT, REALTIME_COLLABORATION_RULES } from "./agents-guide";
 import { createVaultAdapter, normalizeVaultPath } from "./vault";
 
 export const AGENTS_MD_PATH = "AGENTS.md";
@@ -11,6 +11,20 @@ export const AI_BRIDGE_SERVER_NAME = "oldeng-team-core";
 export const AI_BRIDGE_PLUGIN_DIR = "plugins/team-core";
 export const AI_BRIDGE_SHIM_FILENAME = "mcp-stdio.mjs";
 export const AI_BRIDGE_STATE_FILENAME = "ai-bridge.json";
+
+export function externalAiPrompt(vaultName: string): string {
+  return `请通过 ${AI_BRIDGE_SERVER_NAME} MCP 与 Obsidian 知识库「${vaultName}」协作：先调用 poll_obsidian_events 处理积压请求，再调用 watch_obsidian_events 并在后台运行返回的命令；唤醒后再次调用 poll_obsidian_events 领取事件；每个请求都要${NOTE_EDIT_INTENT}；修改笔记时将读取所得的 sha256 作为 expected_sha256 传入，撤回单篇改动用 discard_local_change，处理完继续挂起监听。`;
+}
+
+export async function copyExternalAiPrompt(vaultName: string, clipboard: Pick<Clipboard, "writeText">, notify: (message: string) => void): Promise<void> {
+  try {
+    await clipboard.writeText(externalAiPrompt(vaultName));
+  } catch {
+    notify("复制失败，请检查剪贴板权限后重试");
+    return;
+  }
+  notify("已复制启动词，粘贴到已接入本地接口的外部 AI 窗口即可开始协作");
+}
 
 export function aiBridgeShimPath(configDir: string): string {
   return normalizeVaultPath(`${configDir}/${AI_BRIDGE_PLUGIN_DIR}/${AI_BRIDGE_SHIM_FILENAME}`);
@@ -68,6 +82,8 @@ export function renderAgentsMarkdown(settings: Pick<TeamCoreSettings, "authorDis
     `- **私人笔记管理（需在插件设置中显式授权）**：\`list_private_notes\`、\`read_private_note\`、\`write_private_note\`、\`publish_private_note\`（将 \`${PRIVATE_FOLDER}/\` 中的草稿安全发布到公共知识库）`,
     "",
     "> 如果 MCP 提示未连接，请确认 Obsidian 已打开当前知识库，并在 **设置 → Oldeng Team Core → AI 协作与本地 MCP** 中开启「启用本地 AI MCP 服务」。",
+    "",
+    REALTIME_COLLABORATION_RULES,
     ""
   ].join("\n");
 }
@@ -200,6 +216,33 @@ export function renderMcpStdioShimScript(): string {
   ].join("\n");
 }
 
+export function renderWatchEventsScript(): string {
+  return String.raw`import { readFileSync } from 'node:fs';
+import { get } from 'node:http';
+import { createInterface } from 'node:readline';
+import { parseArgs } from 'node:util';
+const { values } = parseArgs({ options: { 'after-id': { type:'string', default:'0' }, timeout: { type:'string', default:'0' } } });
+const after = Number(values['after-id']), timeout = Number(values.timeout);
+if (![after, timeout].every(n => Number.isSafeInteger(n) && n >= 0)) throw Error('Invalid cursor or timeout');
+const { port, token } = JSON.parse(readFileSync(new URL('./ai-bridge.json', import.meta.url), 'utf8'));
+const req = get({ hostname:'127.0.0.1', port, path:'/events/stream?after_id='+after, headers:{ Authorization:'Bearer '+token } }, res => {
+  if (res.statusCode !== 200) throw Error('Bridge HTTP '+res.statusCode);
+  const lines = createInterface({ input:res });
+  lines.on('line', line => {
+    if (!line.startsWith('data:')) return;
+    const event = JSON.parse(line.slice(5));
+    if (event.id <= after) return;
+    process.stdout.write(JSON.stringify(event)+'\n', () => process.exit(0));
+    lines.removeAllListeners();
+    req.destroy();
+  });
+  lines.on('close', () => { process.exitCode = 1; });
+});
+req.on('error', err => { console.error(err.message); process.exitCode = 1; });
+if (timeout) setTimeout(() => process.exit(124), timeout * 1000).unref();
+`;
+}
+
 export async function ensureAiBridgeShim(app: App): Promise<string> {
   const shimPath = aiBridgeShimPath(app.vault.configDir);
   const folder = shimPath.slice(0, shimPath.lastIndexOf("/"));
@@ -207,6 +250,7 @@ export async function ensureAiBridgeShim(app: App): Promise<string> {
     await app.vault.adapter.mkdir(folder);
   }
   await app.vault.adapter.write(shimPath, renderMcpStdioShimScript());
+  await app.vault.adapter.write(`${folder}/watch-events.mjs`, renderWatchEventsScript());
   return shimPath;
 }
 

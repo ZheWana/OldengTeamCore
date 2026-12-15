@@ -1,4 +1,5 @@
-import { AbstractInputSuggest, Notice, PluginSettingTab, Setting, TFile, setIcon, setTooltip, type App, type Plugin, type SettingDefinition, type SettingDefinitionItem } from "obsidian";
+import { AbstractInputSuggest, Notice, Platform, PluginSettingTab, Setting, TFile, setIcon, setTooltip, type App, type Plugin, type SettingDefinition, type SettingDefinitionItem } from "obsidian";
+import { desktopTools } from "../mobile-board";
 import { exportPrivateSettings, exportSettings, importPrivateSettings, importSettings } from "../config";
 import type { TeamCoreSettings } from "../types";
 import { createVaultAdapter, isPrivatePath } from "../vault";
@@ -111,7 +112,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       this.group("团队视图", [this.teamViewsDefinition()]),
       this.group("灵感收件箱", this.inboxTargetDefinitions()),
       this.group("私人笔记多端同步", this.privateSyncDefinitions()),
-      this.group("AI 协作与本地接口", this.aiBridgeDefinitions()),
+      ...(desktopTools(Platform) ? [this.group("AI 协作与本地接口", this.aiBridgeDefinitions())] : []),
       this.group("诊断与排错", [this.diagnosticsDefinition()]),
       this.group("高级设置", [this.advancedToggleDefinition()])
     ];
@@ -158,10 +159,10 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     this.addToggleControl(new Setting(containerEl).setName("按需下载附件").setDesc("默认开启。平时同步不会一次性下载所有历史大图，只有你点开带图笔记时才会自动加载，打开速度更快、更省空间。"), "lazyAttachments");
     this.addDownloadAllAttachmentsAction(new Setting(containerEl).setName("下载全部远端附件").setDesc("一次性把云端所有历史图片和附件都下载到本机，方便断网离线浏览。"));
     new Setting(containerEl).setName("团队视图").setHeading();
-    this.addTeamViewsActions(new Setting(containerEl).setName("打开团队视图").setDesc("快速打开知识库导图、团队看板、本机未同步改动或历史提交记录。"));
+    this.addTeamViewsActions(new Setting(containerEl).setName("打开团队视图").setDesc(this.teamViewsDescription()));
     this.renderInboxTargetSettings(containerEl);
     this.renderPrivateSyncSettings(containerEl);
-    this.renderAiBridgeSettings(containerEl);
+    if (desktopTools(Platform)) this.renderAiBridgeSettings(containerEl);
     new Setting(containerEl).setName("诊断与排错").setHeading();
     this.addDiagnosticsActions(new Setting(containerEl).setName("诊断日志").setDesc("遇到报错或同步卡住时，点这里导出日志发给管理员排查（已自动隐藏密码和正文，不会泄露隐私）。"));
     new Setting(containerEl).setName("高级设置").setHeading();
@@ -412,17 +413,21 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   private teamViewsDefinition(): SettingDefinition {
     return {
       name: "打开团队视图",
-      desc: "快速打开知识库导图、团队看板、本机未同步改动或历史提交记录。",
-      aliases: ["知识库导图", "思维导图", "团队看板", "本地修改", "提交历史"],
+      desc: this.teamViewsDescription(),
+      aliases: [...(desktopTools(Platform) ? ["知识库导图", "思维导图"] : []), "团队看板", "本地修改", "提交历史"],
       render: (setting) => this.addTeamViewsActions(setting)
     };
+  }
+
+  private teamViewsDescription(): string {
+    return desktopTools(Platform) ? "快速打开知识库导图、团队看板、本机未同步改动或历史提交记录。" : "快速打开看板、团队看板、本机未同步改动或历史提交记录。";
   }
 
   private addTeamViewsActions(setting: Setting): void {
     setting.addButton((button) => {
       button.setButtonText("看板").onClick(() => void this.teamPlugin.openKanban());
     });
-    setting.addButton((button) => {
+    if (desktopTools(Platform)) setting.addButton((button) => {
       button.setButtonText("知识库导图").onClick(() => void this.teamPlugin.openMindmap());
       const icon = button.buttonEl.createSpan({ cls: "text-icon" });
       setIcon(icon, MINDMAP_ICON);

@@ -1,5 +1,7 @@
 import { ButtonComponent, FuzzySuggestModal, MarkdownView, Modal, Notice, Platform, Plugin, TFile, TFolder, WorkspaceLeaf, addIcon, removeIcon, setIcon, setTooltip, type App, type FuzzyMatch } from "obsidian";
 import { MINDMAP_ICON } from "./ui/shared";
+import { desktopTools } from "./mobile-board";
+import { MobileRestoredView } from "./ui/mobile-restored-view";
 import { MINDMAP_SVG } from "./ui/mindmap-view";
 import { DEFAULT_SETTINGS, type SyncSnapshot, type TeamCoreSettings } from "./types";
 import { MobileSyncSession, progressDetail } from "./sync-progress";
@@ -20,7 +22,11 @@ import { AGENTS_GUIDE_PATH, FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER, UN
 import { SerializedPluginData } from "./persistence";
 import { QuickAuthorModal } from "./quick-author-modal";
 import { LocalAiBridgeServer, type AiBridgeRuntimeInfo } from "./ai-bridge";
-import { AGENTS_MD_PATH, CLAUDE_MD_PATH, PROJECT_MCP_CONFIG_PATH, syncAiWorkspaceFiles } from "./ai-workspace";
+import { captureSelection, conflict } from "./ai-events";
+import { AiPromptModal } from "./ui/ai-prompt-modal";
+import { FileDiffPreviewModal } from "./ui/local-changes-view";
+import type { Editor } from "obsidian";
+import { AGENTS_MD_PATH, CLAUDE_MD_PATH, PROJECT_MCP_CONFIG_PATH, copyExternalAiPrompt, syncAiWorkspaceFiles } from "./ai-workspace";
 import { encodeClipperPairingCode, generateClipperToken } from "./clipper-bridge";
 import { InboxReceipts, pullRemoteInboxToPrivateNote } from "./inbox-pull";
 import { createDefaultKanbanMarkdown, isKanbanBoardFrontmatter } from "./kanban-parser";
@@ -59,6 +65,7 @@ export default class TeamCorePlugin extends Plugin {
   private persistentData!: SerializedPluginData;
   private restartRequiredModalOpen = false;
   private aiBridge!: LocalAiBridgeServer;
+  private readonly aiPreviews = new Map<FileDiffPreviewModal, string>();
   private inboxReceipts!: InboxReceipts;
   private books!: BookLibrary;
   private pullingQqInbox = false;
@@ -129,7 +136,26 @@ export default class TeamCorePlugin extends Plugin {
       getAuthorService: () => this.authorService,
       getAuthorDisplay: () => this.authorDisplayService(),
       getLocalChangeSnapshot: () => this.coordinator.getLocalChangeSnapshot(),
-      triggerPublicSync: async () => { await this.coordinator.runManual(); },
+      triggerPublicSync: async () => {
+        let required = false;
+        await this.coordinator.runManual(() => { required = true; });
+        return required ? "confirmation_required" : undefined;
+      },
+      history: () => new GitRepository(createVaultAdapter(this.app.vault.adapter), this.teamCoreSettings, this.logger, this.app.vault.configDir),
+      discard: item => this.coordinator.discardLocalChange(item),
+      checkEditor: (path, body) => {
+        for (const { view } of this.app.workspace.getLeavesOfType("markdown")) {
+          if (view instanceof MarkdownView && view.file?.path === path && view.getMode() === "source" && view.editor.getValue() !== body.replace(/\r\n/g, "\n")) conflict("编辑器有未保存的修改，请稍后重试");
+        }
+      },
+      preview: (path, before, after, summary) => new Promise<boolean>(decide => {
+        const modal = new FileDiffPreviewModal(this.app, path, before, after, { summary, decide: accepted => {
+          this.aiPreviews.delete(modal);
+          decide(accepted);
+        } });
+        this.aiPreviews.set(modal, path);
+        modal.open();
+      }),
       triggerPrivateSync: async () => { await this.coordinator.syncPrivateNotes(); },
       refreshAuthorDisplays: () => this.refreshAuthorDisplays(),
       onAttachmentImported: (path) => {
@@ -137,6 +163,31 @@ export default class TeamCorePlugin extends Plugin {
       },
       logger: this.logger
     });
+    const desktop = desktopTools(Platform);
+    if (desktop) {
+      this.addCommand({ id: "send-to-ai", name: "发送给 AI", editorCallback: (editor, view) => this.sendToAi(editor, view.file) });
+      const copyLabel = "复制外部 AI 协作启动词";
+      const canCopy = () => this.teamCoreSettings.aiBridgeEnabled && this.getAiBridgeRuntimeInfo().running;
+      const copyPrompt = () => {
+        if (canCopy()) void copyExternalAiPrompt(this.app.vault.getName(), navigator.clipboard, message => new Notice(message));
+      };
+      this.addCommand({
+        id: "copy-external-ai-prompt", name: copyLabel,
+        checkCallback: checking => {
+          if (!canCopy()) return false;
+          if (!checking) copyPrompt();
+          return true;
+        }
+      });
+      this.registerEvent(this.app.workspace.on("editor-menu", (menu, editor, view) => {
+        menu.addItem(item => item.setTitle("发送给 AI").setIcon("send").onClick(() => this.sendToAi(editor, view.file)));
+        if (canCopy()) menu.addItem(item => item.setTitle(copyLabel).setIcon("copy").onClick(copyPrompt));
+      }));
+      this.addCommand({ id: "clear-ai-queue", name: "清空 AI 队列", callback: () => {
+        this.aiBridge.events.clear();
+        new Notice("已清空 AI 队列");
+      } });
+    }
     this.addSettingTab(new TeamCoreSettingTab(this.app, this));
     this.registerView(DASHBOARD_VIEW_TYPE, (leaf) => new TeamCoreDashboardView(
       leaf,
@@ -161,9 +212,15 @@ export default class TeamCorePlugin extends Plugin {
         return () => this.snapshotListeners.delete(listener);
       }
     ));
-    addIcon(MINDMAP_ICON, MINDMAP_SVG);
-    this.register(() => removeIcon(MINDMAP_ICON));
-    this.registerView(MINDMAP_VIEW_TYPE, (leaf) => new TeamCoreMindmapView(leaf));
+    if (desktop) {
+      addIcon(MINDMAP_ICON, MINDMAP_SVG);
+      this.register(() => removeIcon(MINDMAP_ICON));
+      this.registerView(MINDMAP_VIEW_TYPE, (leaf) => new TeamCoreMindmapView(leaf));
+    } else {
+      for (const type of [MINDMAP_VIEW_TYPE, OUTLINE_MINDMAP_VIEW_TYPE]) {
+        this.registerView(type, leaf => new MobileRestoredView(leaf, type));
+      }
+    }
     const reading = new ReadingState(storedData, this.persistentData);
     this.books = new BookLibrary(this.app, () => this.teamCoreSettings.gitUsername, (path) => this.coordinator.ensurePublicAsset(path),()=>this.coordinator.awaitStaging(),reading);
     const recent=this.books.recent;
@@ -180,7 +237,7 @@ export default class TeamCorePlugin extends Plugin {
       onOpenAsMarkdown: async (targetLeaf) => this.openKanbanLeafAsMarkdown(targetLeaf),
       onPullInbox: async () => this.pullQqInbox(true)
     }));
-    this.registerView(OUTLINE_MINDMAP_VIEW_TYPE, (leaf) => new OutlineMindmapView(leaf, {
+    if (desktop) this.registerView(OUTLINE_MINDMAP_VIEW_TYPE, (leaf) => new OutlineMindmapView(leaf, {
       savePastedImages: (images, sourceFile) => this.coordinator.savePastedImages(images, sourceFile),
       onSwitchToMarkdown: (targetLeaf, file) => this.openOutlineLeafAsMarkdown(targetLeaf, file)
     }));
@@ -207,7 +264,7 @@ export default class TeamCorePlugin extends Plugin {
         event.stopPropagation();
       }
     }, true);
-    this.addRibbonIcon(MINDMAP_ICON, "打开知识库导图", () => void this.openMindmap());
+    if (desktop) this.addRibbonIcon(MINDMAP_ICON, "打开知识库导图", () => void this.openMindmap());
     this.addRibbonIcon("kanban", "打开看板", () => void this.openKanban());
     this.addRibbonIcon("library", "打开书架", () => void this.openBookshelf());
     this.addCommand({ id: "open-bookshelf", name: "打开书架", callback: () => void this.openBookshelf() });
@@ -223,8 +280,10 @@ export default class TeamCorePlugin extends Plugin {
     this.addCommand({ id: "clone-remote", name: "从远端知识库导入", callback: () => void this.confirmClone() });
     this.addCommand({ id: "pull-qq-inbox", name: "拉取灵感收件箱", callback: () => void this.pullQqInbox(true) });
     this.addCommand({ id: "open-kanban", name: "打开看板", callback: () => void this.openKanban() });
-    this.addCommand({ id: "toggle-outline-mindmap", name: "切换大纲导图撰文视图", callback: () => void this.toggleOutlineMindmapView() });
-    this.addCommand({ id: "open-mindmap", name: "打开知识库导图", icon: MINDMAP_ICON, callback: () => void this.openMindmap() });
+    if (desktop) {
+      this.addCommand({ id: "toggle-outline-mindmap", name: "切换大纲导图撰文视图", callback: () => void this.toggleOutlineMindmapView() });
+      this.addCommand({ id: "open-mindmap", name: "打开知识库导图", icon: MINDMAP_ICON, callback: () => void this.openMindmap() });
+    }
     this.addCommand({ id: "open-dashboard", name: "打开团队看板", callback: () => void this.openDashboard() });
     this.addCommand({ id: "open-local-changes", name: "打开本地修改", callback: () => void this.openLocalChanges() });
     this.addCommand({ id: "open-commit-history", name: "打开提交历史", callback: () => void this.openCommitHistory() });
@@ -258,7 +317,7 @@ export default class TeamCorePlugin extends Plugin {
         .setTitle(isBoard ? "用看板视图打开" : "转为看板视图打开")
         .setIcon("kanban")
         .onClick(() => void this.openFileInKanban(file)));
-      menu.addItem((item) => item
+      if (desktop) menu.addItem((item) => item
         .setTitle("以大纲导图撰文打开")
         .setIcon("network")
         .onClick(() => void this.openFileInOutlineMindmap(file)));
@@ -330,6 +389,7 @@ export default class TeamCorePlugin extends Plugin {
     if (this.mobileSyncProgressOpenTimer !== undefined) window.clearTimeout(this.mobileSyncProgressOpenTimer);
     this.mobileSyncProgressOpenTimer = undefined;
     this.coordinator?.stop();
+    for (const modal of this.aiPreviews.keys()) modal.close();
     void this.aiBridge?.stop();
     document.querySelectorAll(".team-core-switch-kanban-action").forEach((el) => el.remove());
   }
@@ -342,13 +402,38 @@ export default class TeamCorePlugin extends Plugin {
     await this.syncAiBridgeState();
   }
 
+  private sendToAi(editor: Editor, file: TFile | null): void {
+    if (!file || file.extension !== "md") return;
+    const path = file.path;
+    if (!this.aiBridge.getRuntimeInfo().running) { new Notice("请先在设置中启用本地 AI 服务"); return; }
+    if (isPrivatePath(path) && !this.teamCoreSettings.aiBridgeAllowPrivateNotes) { new Notice("未授权 AI 访问私人笔记"); return; }
+    const selection = captureSelection(editor);
+    const modal = new AiPromptModal(this.app, file, prompt => {
+      if (file.path !== path || this.app.vault.getAbstractFileByPath(path) !== file) conflict();
+      const { id, delivered } = this.aiBridge.enqueue(path, prompt, selection);
+      if (delivered) { new Notice("已送达 AI"); return; }
+      const message = createFragment();
+      message.createSpan({ text: `已加入 AI 队列（#${id}） ` });
+      message.createEl("button", { text: "复制指针" }).onclick = () => {
+        void navigator.clipboard.writeText(`oldeng-team-core: poll_obsidian_events(after_id=${id - 1}, unread_only=false, mark_consumed=false) #${id}`).then(() => new Notice("已复制指针"));
+      };
+      new Notice(message, 9000);
+    });
+    modal.setTitle(selection ? "发送选区给 AI" : "发送整篇笔记给 AI");
+    modal.open();
+  }
+
   getAiBridgeRuntimeInfo(): AiBridgeRuntimeInfo {
     return this.aiBridge?.getRuntimeInfo() ?? { running: false };
   }
 
   async syncAiBridgeState(): Promise<void> {
     if (!this.aiBridge) return;
-    if (Platform.isDesktop && this.teamCoreSettings.aiBridgeEnabled) {
+    const settings = this.teamCoreSettings;
+    for (const [modal, path] of this.aiPreviews) {
+      if (!settings.aiBridgeEnabled || !settings.aiBridgeAllowWrite || (isPrivatePath(path) && !settings.aiBridgeAllowPrivateNotes)) modal.close();
+    }
+    if (desktopTools(Platform) && this.teamCoreSettings.aiBridgeEnabled) {
       try {
         await this.aiBridge.start();
       } catch (error) {
@@ -772,7 +857,7 @@ export default class TeamCorePlugin extends Plugin {
       { category: "私人笔记", label: "仅同步私人笔记", description: "只通过你的个人网盘同步「私人笔记/」，不影响团队知识库", keywords: "private sync", run: () => void this.syncPrivateNotes() },
       { category: "私人笔记", label: "从远端导入私人笔记", description: "只把个人网盘里新写的私人笔记拉下来，不改动云端", keywords: "private pull", run: () => void this.pullPrivateNotes() },
       { category: "私人笔记", label: "重置私人笔记并重新同步", description: "清空本机「私人笔记/」并从个人网盘完整恢复", keywords: "private reset", run: () => void this.confirmPrivateRemoteOverwrite() },
-      { category: "AI 与诊断", label: "生成知识库 AI 规范与目录级配置", description: "手动重新生成本机 AI 规范与接入配置文件", keywords: "ai agents", run: () => void this.generateAiWorkspaceConfig() },
+      ...(desktopTools(Platform) ? [{ category: "AI 与诊断", label: "生成知识库 AI 规范与目录级配置", description: "手动重新生成本机 AI 规范与接入配置文件", keywords: "ai agents", run: () => void this.generateAiWorkspaceConfig() }] : []),
       { category: "AI 与诊断", label: "导出诊断日志", description: "导出不含密码和正文的排查日志，方便发给管理员定位问题", keywords: "diagnostics log export", run: () => void this.exportDiagnosticsFile() },
       { category: "AI 与诊断", label: "复制诊断信息", description: "复制脱敏诊断摘要到剪贴板发给管理员", keywords: "diagnostics copy", run: () => void this.copyDiagnostics() },
       { category: "管理员", label: "初始化并同步当前知识库", description: "仅限管理员建全新空团队库时用；普通成员请用「从远端知识库导入」", keywords: "init admin", run: () => void this.confirmInitialize() },
@@ -927,7 +1012,7 @@ export default class TeamCorePlugin extends Plugin {
       const file = leaf.view.file;
 
       const existingOutline = actionsEl.querySelector<HTMLElement>(".team-core-switch-outline-mindmap-action");
-      if (!file) {
+      if (!file || !desktopTools(Platform)) {
         existingOutline?.remove();
       } else if (!existingOutline) {
         const outlineBtn = createEl("button", {

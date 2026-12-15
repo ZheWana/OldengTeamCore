@@ -7,6 +7,9 @@ import type { PluginLogger } from "./logger";
 import type { LocalChangeSnapshot, SyncSnapshot, TeamCoreSettings } from "./types";
 import { assetPathForHash, isAssetPath, isConfigPath, isImageAttachmentPath, isManagedPath, isPrivatePath, normalizeVaultPath } from "./vault";
 import { aiBridgeStatePath, ensureAiBridgeShim, ensureProjectMcpConfig } from "./ai-workspace";
+import { BridgeError, PromptQueue, conflict, nonnegative, noteSection, replaceSelection, type PromptSelection } from "./ai-events";
+import type { LocalChangeItem } from "./types";
+import type { GitRepository } from "./git";
 import {
   buildClipperContext,
   CLIPPER_PREFERRED_PORT,
@@ -16,7 +19,7 @@ import {
 } from "./clipper-bridge";
 
 const SUPPORTED_PROTOCOLS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
-const SERVER_INFO = { name: "oldeng-team-core", version: "1.0.0" };
+const SERVER_INFO = { name: "oldeng-team-core", version: "2.0.0" };
 const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_IMPORT_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 export const MCP_SHRINK_GUARD_MIN_CHARS = 500;
@@ -40,14 +43,13 @@ function assertWithinMutationBurstBudget(ctx: AiBridgeContext): void {
   mutationTimestampsByContext.set(ctx, recent);
 }
 
-async function assertNoUnintendedTruncation(
-  app: App,
+function assertNoUnintendedTruncation(
+  previous: string,
   file: TFile,
   nextContent: string,
   allowLargeShrink: boolean
-): Promise<void> {
+): void {
   if (allowLargeShrink) return;
-  const previous = await app.vault.read(file);
   if (previous.length < MCP_SHRINK_GUARD_MIN_CHARS) return;
   if (nextContent.length < previous.length * MCP_SHRINK_GUARD_MIN_RATIO) {
     const pct = Math.round((1 - nextContent.length / previous.length) * 100);
@@ -64,7 +66,12 @@ export interface AiBridgeContext {
   getAuthorService: () => FileAuthorService;
   getAuthorDisplay: () => AuthorDisplayService;
   getLocalChangeSnapshot: () => Promise<LocalChangeSnapshot>;
-  triggerPublicSync: () => Promise<void>;
+  triggerPublicSync: () => Promise<void | "confirmation_required">;
+  events?: PromptQueue;
+  history?: () => Pick<GitRepository, "log" | "readRevision">;
+  discard?: (item: LocalChangeItem) => Promise<string>;
+  preview?: (path: string, before: string, after: string, summary: string) => Promise<boolean>;
+  checkEditor?: (path: string, body: string) => void;
   triggerPrivateSync: () => Promise<void>;
   refreshAuthorDisplays: () => void;
   onAttachmentImported?: (path: string) => void;
@@ -98,7 +105,27 @@ interface McpToolDefinition {
   inputSchema: Record<string, unknown>;
 }
 
-export const AI_BRIDGE_TOOLS: readonly McpToolDefinition[] = [
+const offset = { type: "integer", minimum: 0, default: 0 };
+const pathArg = { type: "string", description: "Vault-relative Markdown path" };
+const expected_sha256 = { type: "string", pattern: "^[a-fA-F0-9]{64}$", description: "SHA-256 of the full note. A mismatch returns conflict." };
+const sections = {
+  start_line: { type: "integer", minimum: 1, description: "1-based inclusive" },
+  end_line: { type: "integer", minimum: 1, description: "1-based inclusive" },
+  heading: { type: "string", description: "First exact ATX heading, including subsections. Alternative to line numbers. Hash always covers full note." }
+};
+const definitions: McpToolDefinition[] = [
+  { name: "poll_obsidian_events", description: "Immediately collect queued prompts. Consumed events remain replayable in the last 50.",
+    inputSchema: { type: "object", properties: { after_id: offset, unread_only: { type: "boolean", default: true }, mark_consumed: { type: "boolean", default: true } }, additionalProperties: false } },
+  { name: "watch_obsidian_events", description: "Return a one-shot background command. Run it outside MCP, then poll to acknowledge the event.",
+    inputSchema: { type: "object", properties: { after_id: offset }, additionalProperties: false } },
+  { name: "propose_note_edit", description: "Preview replacement for the event selection or entire note in Obsidian. Only explicit acceptance saves it.",
+    inputSchema: { type: "object", properties: { event_id: { type: "integer", minimum: 1 }, path: pathArg, replacement: { type: "string" }, summary: { type: "string" }, expected_sha256 }, required: ["replacement"], anyOf: [{ required: ["path"] }, { required: ["event_id"] }], additionalProperties: false } },
+  { name: "discard_local_change", description: "Discard a single pending Markdown change, restoring baseline or removing a new file.",
+    inputSchema: { type: "object", properties: { path: pathArg }, required: ["path"], additionalProperties: false } },
+  { name: "get_note_history", description: "Read local Git commits for one public note.",
+    inputSchema: { type: "object", properties: { path: pathArg, limit: { type: "integer", minimum: 1, maximum: 200 } }, required: ["path"], additionalProperties: false } },
+  { name: "read_note_revision", description: "Read a public Markdown note at a full Git commit OID without checkout.",
+    inputSchema: { type: "object", properties: { path: pathArg, oid: { type: "string", pattern: "^[0-9a-f]{40}$" } }, required: ["path", "oid"], additionalProperties: false } },
   {
     name: "get_vault_overview",
     description: "Get Team Core sync state, pending changes count, conflicts, current user, member name mappings, private sync status, and AI Bridge permissions.",
@@ -127,7 +154,7 @@ export const AI_BRIDGE_TOOLS: readonly McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Public Markdown note path (outside private/assets/config folders)." }
+        ...sections, path: { type: "string", description: "Public Markdown note path (outside private/assets/config folders)." }
       },
       required: ["path"],
       additionalProperties: false
@@ -139,7 +166,7 @@ export const AI_BRIDGE_TOOLS: readonly McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Target public Markdown path (outside private/assets/config folders)." },
+        expected_sha256, path: { type: "string", description: "Target public Markdown path (outside private/assets/config folders)." },
         content: { type: "string", description: "Markdown content to write or append." },
         mode: { type: "string", enum: ["overwrite", "append", "create_only"], description: "Write mode (default: 'overwrite')." },
         authors: { type: "array", items: { type: "string" }, description: "Optional explicit authors to assign." },
@@ -151,11 +178,11 @@ export const AI_BRIDGE_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: "search_notes",
-    description: "Search notes by title/path query, full-text content_query, tag, author name, or broken unresolved links using Obsidian metadataCache.",
+    description: "Search notes by path, body, tag, author or unresolved links. Author matches public notes only. Body snippets: first 3 matching lines per note, trimmed to 160 characters each.",
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string", description: "Optional case-insensitive substring match against path or basename." },
+        offset, query: { type: "string", description: "Optional case-insensitive substring match against path or basename." },
         content_query: { type: "string", description: "Optional case-insensitive full-text search against Markdown body; returns matching line snippets." },
         tag: { type: "string", description: "Optional tag filter (with or without leading '#')." },
         author: { type: "string", description: "Optional author display name or raw Git username filter (public notes)." },
@@ -185,6 +212,7 @@ export const AI_BRIDGE_TOOLS: readonly McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
+        allow_unpublish: { type: "boolean", description: "Required for public to private moves." },
         source_path: { type: "string", description: "Existing Markdown note path." },
         target_path: { type: "string", description: "Destination Markdown note path." }
       },
@@ -194,7 +222,7 @@ export const AI_BRIDGE_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: "trash_note",
-    description: "Safely move a Markdown note to Obsidian's local trash (.trash/) instead of permanently deleting it.",
+    description: "Delete according to the vault setting: system trash, .trash, or permanent deletion. Returns destination and recoverable.",
     inputSchema: {
       type: "object",
       properties: {
@@ -210,7 +238,7 @@ export const AI_BRIDGE_TOOLS: readonly McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
-        folder: { type: "string", description: "Optional folder prefix filter." },
+        offset, folder: { type: "string", description: "Optional folder prefix filter." },
         limit: { type: "integer", minimum: 1, maximum: 500 }
       },
       additionalProperties: false
@@ -258,7 +286,7 @@ export const AI_BRIDGE_TOOLS: readonly McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
-        folder: { type: "string", description: `Optional subfolder inside '${PRIVATE_FOLDER}/'.` },
+        offset, folder: { type: "string", description: `Optional subfolder inside '${PRIVATE_FOLDER}/'.` },
         query: { type: "string", description: "Optional case-insensitive path/title filter." },
         limit: { type: "integer", minimum: 1, maximum: 200 }
       },
@@ -271,7 +299,7 @@ export const AI_BRIDGE_TOOLS: readonly McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
-        path: { type: "string", description: `Path inside '${PRIVATE_FOLDER}/' (prefix optional).` }
+        ...sections, path: { type: "string", description: `Path inside '${PRIVATE_FOLDER}/' (prefix optional).` }
       },
       required: ["path"],
       additionalProperties: false
@@ -283,7 +311,7 @@ export const AI_BRIDGE_TOOLS: readonly McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
-        path: { type: "string", description: `Target Markdown path inside '${PRIVATE_FOLDER}/' (prefix optional).` },
+        expected_sha256, path: { type: "string", description: `Target Markdown path inside '${PRIVATE_FOLDER}/' (prefix optional).` },
         content: { type: "string", description: "Markdown content to write or append." },
         mode: { type: "string", enum: ["overwrite", "append", "create_only"], description: "Write mode (default: 'overwrite')." },
         allow_large_shrink: { type: "boolean", description: "Required when intentionally shrinking an existing note (>=500 chars) by more than 70%." }
@@ -321,6 +349,14 @@ export const AI_BRIDGE_TOOLS: readonly McpToolDefinition[] = [
     }
   }
 ];
+
+export const AI_BRIDGE_TOOLS = definitions.map(tool => {
+  const readOnlyHint = /^(read_|list_|get_|search_|watch_)/.test(tool.name);
+  return { ...tool, annotations: {
+    readOnlyHint, destructiveHint: !readOnlyHint && !["poll_obsidian_events", "import_attachment"].includes(tool.name),
+    idempotentHint: readOnlyHint || ["set_note_authors", "clear_note_authors", "import_attachment"].includes(tool.name)
+  } };
+});
 
 function assertNoTraversal(rawPath: string): void {
   const segments = rawPath.replace(/\\/g, "/").split("/");
@@ -385,13 +421,13 @@ function extractTags(cache: CachedMetadata | null | undefined): string[] {
 
 function requireWritePermission(settings: TeamCoreSettings): void {
   if (!settings.aiBridgeAllowWrite) {
-    throw new Error("当前已限制为只读模式。请在 Obsidian 的 Oldeng Team Core 设置中开启「允许 AI 执行写操作与同步」。");
+    throw new BridgeError("permission_denied", "当前已限制为只读模式。请在 Obsidian 的 Oldeng Team Core 设置中开启「允许 AI 执行写操作与同步」。");
   }
 }
 
 function requirePrivatePermission(settings: TeamCoreSettings): void {
   if (!settings.aiBridgeAllowPrivateNotes) {
-    throw new Error(`当前未授权 AI 访问“${PRIVATE_FOLDER}/”。请在 Obsidian 的 Oldeng Team Core 设置中开启「允许 AI 管理私人笔记」。`);
+    throw new BridgeError("permission_denied", `当前未授权 AI 访问“${PRIVATE_FOLDER}/”。请在 Obsidian 的 Oldeng Team Core 设置中开启「允许 AI 管理私人笔记」。`);
   }
 }
 
@@ -508,11 +544,123 @@ function listBacklinks(app: App, targetPath: string): string[] {
   return backlinks.sort();
 }
 
+function page(total: number, start: number, limit: number) {
+  const more = start + limit < total;
+  return { total_matched: total, truncated: more, next_offset: more ? start + limit : null };
+}
+
+const digest = (text: string) => sha256Hex(new TextEncoder().encode(text));
+
+async function checkHash(body: string, expected: unknown): Promise<void> {
+  if (expected !== undefined && (typeof expected !== "string" || expected.toLowerCase() !== await digest(body))) conflict();
+}
+
+function checkedPath(ctx: AiBridgeContext, raw: unknown): string {
+  if (typeof raw !== "string" || !raw.trim()) throw new BridgeError("invalid_arguments", "缺少必需参数：path");
+  assertNoTraversal(raw);
+  if (!isPrivatePath(normalizeVaultPath(raw.trim()))) return resolvePublicMarkdownPath(raw, ctx.app.vault.configDir);
+  requirePrivatePermission(ctx.getSettings());
+  return resolvePrivateMarkdownPath(raw);
+}
+
+function checkWrite(ctx: AiBridgeContext, path: string) {
+  const settings = ctx.getSettings();
+  if (!settings.aiBridgeEnabled) throw new BridgeError("permission_denied", "AI 服务已关闭");
+  requireWritePermission(settings);
+  if (isPrivatePath(path)) requirePrivatePermission(settings);
+}
+
+async function saveExisting(ctx: AiBridgeContext, file: TFile, path: string, before: string, after: string) {
+  await ctx.app.vault.process(file, current => {
+    checkWrite(ctx, path);
+    if (file.path !== path || current !== before || ctx.app.vault.getAbstractFileByPath(path) !== file) conflict();
+    ctx.checkEditor?.(path, before);
+    return after;
+  });
+}
+
+async function writeMarkdown(ctx: AiBridgeContext, targetPath: string, content: string, args: Record<string, unknown>) {
+  const file = ctx.app.vault.getAbstractFileByPath(targetPath);
+  if (!isVaultFile(file)) {
+    if (args.expected_sha256 !== undefined) conflict();
+    await ensureParentFolder(ctx.app, targetPath);
+    checkWrite(ctx, targetPath);
+    await ctx.app.vault.create(targetPath, content);
+    return "created";
+  }
+  const before = await ctx.app.vault.read(file);
+  await checkHash(before, args.expected_sha256);
+  if (args.mode === "create_only") throw new BridgeError("conflict", `笔记已存在（mode=create_only）：${targetPath}`);
+  const append = args.mode === "append";
+  if (!append && !isPrivatePath(targetPath)) assertNoUnintendedTruncation(before, file, content, args.allow_large_shrink === true);
+  await saveExisting(ctx, file, targetPath, before, append ? before + content : content);
+  return append ? "appended" : "updated";
+}
+
+async function propose(ctx: AiBridgeContext, args: Record<string, unknown>) {
+  requireWritePermission(ctx.getSettings());
+  const event = args.event_id === undefined ? undefined : ctx.events?.get(nonnegative(args.event_id));
+  if (args.event_id !== undefined && !event) throw new BridgeError("not_found", "事件已过期或不可访问");
+  const path = checkedPath(ctx, args.path ?? event?.path);
+  if (event && event.path !== path) conflict("事件与笔记路径不符");
+  if (typeof args.replacement !== "string") throw new BridgeError("invalid_arguments", "缺少 replacement");
+  if (!ctx.preview) throw new BridgeError("unavailable", "无法打开预览");
+  const file = ctx.app.vault.getAbstractFileByPath(path);
+  if (!isVaultFile(file)) throw new BridgeError("not_found", "未找到笔记");
+  const before = await ctx.app.vault.read(file);
+  await checkHash(before, args.expected_sha256);
+  const after = event?.selection ? replaceSelection(before, event.selection, args.replacement) : args.replacement;
+  if (!isPrivatePath(path)) {
+    assertWithinMutationBurstBudget(ctx);
+    await validatePublicNoteImageLinks(ctx.app, after);
+  }
+  checkWrite(ctx, path);
+  ctx.checkEditor?.(path, before);
+  if (!await ctx.preview(path, before, after, typeof args.summary === "string" ? args.summary : "")) return { path, accepted: false, pending_sync: false };
+  if (event && ctx.events?.get(event.id) !== event) conflict("事件已失效");
+  await saveExisting(ctx, file, path, before, after);
+  return { path, accepted: true, pending_sync: true };
+}
+
 export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args: Record<string, unknown> = {}): Promise<unknown> {
   const settings = ctx.getSettings();
   const display = ctx.getAuthorDisplay();
 
   switch (name) {
+    case "poll_obsidian_events": {
+      const events = ctx.events?.poll(nonnegative(args.after_id), args.unread_only !== false, args.mark_consumed !== false) ?? [];
+      return { events, count: events.length };
+    }
+    case "watch_obsidian_events": {
+      const adapter = ctx.app.vault.adapter as { getBasePath?: () => string };
+      const base = adapter.getBasePath?.() ?? ".";
+      const script = `${base}/${aiBridgeStatePath(ctx.app.vault.configDir).replace(/ai-bridge\.json$/, "watch-events.mjs")}`;
+      if (/["`$\r\n]/.test(script)) throw new BridgeError("invalid_path", "请在知识库目录手动启动 watch-events.mjs");
+      return { command: `node "${script}" --after-id ${nonnegative(args.after_id)} --timeout 0` };
+    }
+    case "propose_note_edit": return propose(ctx, args);
+    case "discard_local_change": {
+      requireWritePermission(settings);
+      const path = checkedPath(ctx, args.path);
+      if (!ctx.discard) throw new BridgeError("unavailable", "无法撤回");
+      if (ctx.getSnapshot().state === "conflict") conflict("请先处理冲突");
+      const changes = await ctx.getLocalChangeSnapshot();
+      const item = (isPrivatePath(path) ? changes.privateChanges : changes.publicChanges).find(c => c.path === path);
+      if (!item) throw new BridgeError("not_found", "没有此笔记的待撤回变更");
+      checkWrite(ctx, path);
+      assertWithinMutationBurstBudget(ctx);
+      return { path, action: await ctx.discard(item) };
+    }
+    case "get_note_history":
+    case "read_note_revision": {
+      const path = resolvePublicMarkdownPath(typeof args.path === "string" ? args.path : "", ctx.app.vault.configDir);
+      if (!ctx.history) throw new BridgeError("unavailable", "历史不可用");
+      if (name === "get_note_history") return { path, commits: await ctx.history().log(path, Math.min(200, Math.max(1, nonnegative(args.limit, 20)))) };
+      if (typeof args.oid !== "string" || !/^[a-f0-9]{40}$/.test(args.oid)) throw new BridgeError("invalid_arguments", "请提供完整提交 OID");
+      const content = await ctx.history().readRevision(args.oid, path);
+      if (content === undefined) throw new BridgeError("not_found", "未找到该历史版本");
+      return { path, oid: args.oid, content, sha256: await digest(content) };
+    }
     case "get_vault_overview": {
       const snapshot = ctx.getSnapshot();
       const changes = await ctx.getLocalChangeSnapshot().catch(() => ({
@@ -556,8 +704,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
       const rawPath = typeof args.path === "string" ? args.path.trim() : "";
       if (!rawPath) throw new Error("缺少必需参数：path");
       assertNoTraversal(rawPath);
-      const normalized = normalizeVaultPath(rawPath);
-      if (isPrivatePath(normalized)) requirePrivatePermission(settings);
+      const normalized = checkedPath(ctx, rawPath);
       const file = ctx.app.vault.getAbstractFileByPath(normalized);
       if (!isVaultFile(file)) throw new Error(`未找到笔记：${normalized}`);
       const cache = ctx.app.metadataCache.getFileCache(file);
@@ -572,6 +719,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
       return {
         path: file.path,
         basename: file.basename,
+        sha256: await digest(await ctx.app.vault.read(file)),
         is_private: isPrivatePath(file.path),
         size: file.stat.size,
         mtime: file.stat.mtime,
@@ -608,7 +756,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
         tags: extractTags(cache),
         frontmatter: cache?.frontmatter ?? null,
         headings: (cache?.headings ?? []).map((h) => ({ level: h.level, heading: h.heading })),
-        content
+        sha256: await digest(content), ...noteSection(content, args)
       };
     }
 
@@ -618,29 +766,9 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
       const rawPath = typeof args.path === "string" ? args.path : "";
       const content = typeof args.content === "string" ? args.content : undefined;
       if (content === undefined) throw new Error("缺少必需参数：content");
-      const mode = args.mode === "append" || args.mode === "create_only" ? args.mode : "overwrite";
       const targetPath = resolvePublicMarkdownPath(rawPath, ctx.app.vault.configDir);
       await validatePublicNoteImageLinks(ctx.app, content);
-      const existing = ctx.app.vault.getAbstractFileByPath(targetPath);
-      let action: "created" | "updated" | "appended";
-
-      if (isVaultFile(existing)) {
-        if (mode === "create_only") {
-          throw new Error(`公共笔记已存在（mode=create_only）：${targetPath}`);
-        }
-        if (mode === "append") {
-          await ctx.app.vault.append(existing, content);
-          action = "appended";
-        } else {
-          await assertNoUnintendedTruncation(ctx.app, existing, content, args.allow_large_shrink === true);
-          await ctx.app.vault.modify(existing, content);
-          action = "updated";
-        }
-      } else {
-        await ensureParentFolder(ctx.app, targetPath);
-        await ctx.app.vault.create(targetPath, content);
-        action = "created";
-      }
+      const action = await writeMarkdown(ctx, targetPath, content, args);
 
       const explicitAuthors = Array.isArray(args.authors)
         ? args.authors.filter((a): a is string => typeof a === "string" && a.trim().length > 0)
@@ -652,6 +780,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
       return {
         path: targetPath,
         action,
+        pending_sync: true,
         ...(explicitAuthors.length ? { authors: explicitAuthors.map((a) => display.display(a)) } : {})
       };
     }
@@ -681,6 +810,8 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
         ? await ctx.getAuthorService().getAuthorsByPaths(candidates.filter((f) => !isPrivatePath(f.path)).map((f) => f.path)).catch(() => new Map<string, string[]>())
         : undefined;
 
+      const start = nonnegative(args.offset);
+      let total = 0;
       const results: Array<{
         path: string;
         basename: string;
@@ -692,7 +823,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
         matches?: Array<{ line: number; snippet: string }>;
       }> = [];
 
-      for (const file of candidates) {
+      for (const file of candidates.sort((a, b) => a.path.localeCompare(b.path))) {
         if (query && !file.path.toLowerCase().includes(query) && !file.basename.toLowerCase().includes(query)) continue;
         const cache = ctx.app.metadataCache.getFileCache(file);
         const tags = extractTags(cache);
@@ -723,6 +854,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
           if (!found.length) continue;
           matches = found;
         }
+        if (total++ < start || results.length >= limit) continue;
         results.push({
           path: file.path,
           basename: file.basename,
@@ -733,10 +865,9 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
           ...(displayAuthors ? { authors: displayAuthors } : {}),
           ...(matches ? { matches } : {})
         });
-        if (results.length >= limit) break;
       }
 
-      return { total_returned: results.length, notes: results };
+      return { ...page(total, start, limit), total_returned: results.length, notes: results };
     }
 
     case "list_folders": {
@@ -784,6 +915,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
       const sourceIsPrivate = isPrivatePath(sourceNorm);
       const targetIsPrivate = isPrivatePath(targetNorm);
       if (sourceIsPrivate || targetIsPrivate) requirePrivatePermission(settings);
+      if (!sourceIsPrivate && targetIsPrivate && args.allow_unpublish !== true) throw new BridgeError("confirmation_required", "公共笔记移入私人目录需显式传入 allow_unpublish: true");
       if (sourceIsPrivate && !targetIsPrivate) {
         throw new Error("将私人草稿发布到公共知识库请使用 publish_private_note 工具。");
       }
@@ -800,8 +932,9 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
         throw new Error(`目标路径已存在文件：${targetPath}`);
       }
       await ensureParentFolder(ctx.app, targetPath);
+      const affected_backlinks = listBacklinks(ctx.app, sourcePath).length;
       await ctx.app.fileManager.renameFile(sourceFile, targetPath);
-      return { moved_from: sourcePath, moved_to: targetPath };
+      return { moved_from: sourcePath, moved_to: targetPath, affected_backlinks };
     }
 
     case "trash_note": {
@@ -818,8 +951,17 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
         : resolvePublicMarkdownPath(normalized, ctx.app.vault.configDir);
       const file = ctx.app.vault.getAbstractFileByPath(targetPath);
       if (!isVaultFile(file)) throw new Error(`未找到笔记：${targetPath}`);
-      await ctx.app.fileManager.trashFile(file);
-      return { trashed_path: targetPath };
+      const vault = ctx.app.vault as typeof ctx.app.vault & { getConfig?: (key: string) => unknown };
+      const mode = vault.getConfig?.("trashOption");
+      let destination: "system" | ".trash" | "permanent";
+      if (mode === "system" || mode === "local") {
+        if (mode === "system" && await vault.adapter.trashSystem(targetPath)) destination = "system";
+        else { await vault.adapter.trashLocal(targetPath); destination = ".trash"; }
+      } else if (mode === "none") {
+        await ctx.app.fileManager.trashFile(file);
+        destination = "permanent";
+      } else throw new BridgeError("unavailable", "无法确定回收站设置，未删除笔记");
+      return { trashed_path: targetPath, destination, recoverable: destination === "system" || destination === ".trash" };
     }
 
     case "list_unclaimed_notes": {
@@ -839,9 +981,10 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
           return authors.length === 1 && authors[0] === UNCLAIMED_AUTHOR;
         })
         .sort((a, b) => a.path.localeCompare(b.path));
+      const start = nonnegative(args.offset);
       return {
-        total_unclaimed: unclaimed.length,
-        notes: unclaimed.slice(0, limit).map((file) => ({
+        ...page(unclaimed.length, start, limit), total_unclaimed: unclaimed.length,
+        notes: unclaimed.slice(start, start + limit).map((file) => ({
           path: file.path,
           basename: file.basename,
           mtime: file.stat.mtime
@@ -884,11 +1027,20 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
           throw new Error("未启用私人笔记多端同步，无法执行私人同步。");
         }
       }
+      const checkSync = (completed = false) => {
+        const snapshot = ctx.getSnapshot();
+        if (completed && (snapshot.state === "error" || snapshot.state === "offline")) throw new BridgeError("sync_failed", "同步未成功，请检查 Obsidian 的同步状态");
+        if (snapshot.state === "conflict") conflict("同步存在冲突，请在 Obsidian 中解决");
+        if (snapshot.state === "syncing") throw new BridgeError("busy", "已有同步进行中，请检查 Obsidian");
+      };
+      checkSync();
       if (target === "public" || target === "both") {
-        await ctx.triggerPublicSync();
+        if (await ctx.triggerPublicSync() === "confirmation_required") throw new BridgeError("confirmation_required", "请在 Obsidian 中手动同步并确认变更");
+        checkSync(true);
       }
       if (target === "private" || target === "both") {
         await ctx.triggerPrivateSync();
+        checkSync(true);
       }
       return {
         synced: target,
@@ -916,11 +1068,12 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
           if (query && !file.path.toLowerCase().includes(query) && !file.basename.toLowerCase().includes(query)) return false;
           return true;
         })
-        .sort((a, b) => b.stat.mtime - a.stat.mtime);
+        .sort((a, b) => b.stat.mtime - a.stat.mtime || a.path.localeCompare(b.path));
 
+      const start = nonnegative(args.offset);
       return {
-        total_private_notes: files.length,
-        notes: files.slice(0, limit).map((file) => ({
+        ...page(files.length, start, limit), total_private_notes: files.length,
+        notes: files.slice(start, start + limit).map((file) => ({
           path: file.path,
           basename: file.basename,
           size: file.stat.size,
@@ -945,7 +1098,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
         mtime: file.stat.mtime,
         tags: extractTags(cache),
         frontmatter: cache?.frontmatter ?? null,
-        content
+        sha256: await digest(content), ...noteSection(content, args)
       };
     }
 
@@ -955,25 +1108,8 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
       const rawPath = typeof args.path === "string" ? args.path : "";
       const content = typeof args.content === "string" ? args.content : undefined;
       if (content === undefined) throw new Error("缺少必需参数：content");
-      const mode = args.mode === "append" || args.mode === "create_only" ? args.mode : "overwrite";
       const targetPath = resolvePrivateMarkdownPath(rawPath);
-      const existing = ctx.app.vault.getAbstractFileByPath(targetPath);
-
-      if (isVaultFile(existing)) {
-        if (mode === "create_only") {
-          throw new Error(`私人笔记已存在（mode=create_only）：${targetPath}`);
-        }
-        if (mode === "append") {
-          await ctx.app.vault.append(existing, content);
-        } else {
-          await ctx.app.vault.modify(existing, content);
-        }
-        return { path: targetPath, action: mode === "append" ? "appended" : "updated" };
-      }
-
-      await ensureParentFolder(ctx.app, targetPath);
-      await ctx.app.vault.create(targetPath, content);
-      return { path: targetPath, action: "created" };
+      return { path: targetPath, action: await writeMarkdown(ctx, targetPath, content, args), pending_sync: true };
     }
 
     case "import_attachment": {
@@ -1108,12 +1244,15 @@ export async function handleAiMcpRequest(ctx: AiBridgeContext, msg: JsonRpcReque
           }
         };
       } catch (error) {
+        const error_code = error instanceof BridgeError ? error.code : "tool_error";
+        const failure = { error_code, status: error_code, message: error instanceof Error ? error.message : String(error) };
         return {
           jsonrpc: "2.0",
           id,
           result: {
             isError: true,
-            content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }]
+            error_code, structuredContent: failure,
+            content: [{ type: "text", text: JSON.stringify(failure) }]
           }
         };
       }
@@ -1138,6 +1277,8 @@ interface NodeIncomingMessage {
 }
 
 interface NodeServerResponse {
+  write(body: string): boolean;
+  on(event: "close", listener: () => void): void;
   writeHead(status: number, headers?: Record<string, string>): void;
   end(body?: string): void;
 }
@@ -1199,7 +1340,17 @@ export class LocalAiBridgeServer {
   private port: number | undefined;
   private token = "";
 
-  constructor(private readonly ctx: AiBridgeContext) {}
+  private readonly streams = new Set<NodeServerResponse>();
+  readonly events: PromptQueue;
+
+  constructor(private readonly ctx: AiBridgeContext) {
+    this.events = ctx.events = new PromptQueue(() => ctx.getSettings().aiBridgeAllowPrivateNotes);
+  }
+
+  enqueue(path: string, prompt: string, selection: PromptSelection | null) {
+    if (!this.server || !this.ctx.getSettings().aiBridgeEnabled) throw new Error("请先启用本地 AI MCP 服务");
+    return this.events.push(checkedPath(this.ctx, path), prompt, selection);
+  }
 
   getRuntimeInfo(): AiBridgeRuntimeInfo {
     const stateFile = aiBridgeStatePath(this.ctx.app.vault.configDir);
@@ -1213,6 +1364,7 @@ export class LocalAiBridgeServer {
   }
 
   async start(): Promise<AiBridgeRuntimeInfo> {
+    this.events.purgeDenied();
     if (this.server && this.port) return this.getRuntimeInfo();
     const http = desktopHttp();
     if (!http) return { running: false };
@@ -1277,6 +1429,8 @@ export class LocalAiBridgeServer {
     this.server = undefined;
     this.port = undefined;
     this.token = "";
+    this.events.clear();
+    for (const stream of this.streams) stream.end();
     if (server) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -1371,12 +1525,27 @@ export class LocalAiBridgeServer {
       return;
     }
 
-    if (authHeader !== `Bearer ${this.token}`) {
+    if (!this.token || authHeader !== `Bearer ${this.token}`) {
       res.writeHead(401, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Unauthorized" }));
       return;
     }
 
+    if (req.method === "GET" && urlPath === "/events/stream") {
+      const after = Number(new URLSearchParams(req.url?.split("?")[1]).get("after_id") ?? 0);
+      if (!Number.isSafeInteger(after) || after < 0) { res.writeHead(400); res.end(); return; }
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+      res.write(": ready\n\n");
+      this.streams.add(res);
+      const timer = window.setInterval(() => res.write(": heartbeat\n\n"), 15_000);
+      const off = this.events.watch(after, event => res.end(`data: ${JSON.stringify(event)}\n\n`));
+      res.on("close", () => {
+        window.clearInterval(timer);
+        this.streams.delete(res);
+        off();
+      });
+      return;
+    }
     if (req.method !== "POST" || urlPath !== "/mcp") {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Not Found" }));

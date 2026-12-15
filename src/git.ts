@@ -1510,6 +1510,12 @@ export class GitRepository {
     }
   }
 
+  async readRevision(oid: string, filepath: string): Promise<string | undefined> {
+    if (isPrivatePath(filepath) || !/^[a-f0-9]{40}$/.test(oid)) return undefined;
+    await git.readCommit({ fs: this.fs, dir: "", oid });
+    return this.readBlobText(oid, filepath);
+  }
+
   async log(filepath?: string, depth?: number, since?: number): Promise<CommitSummary[]> {
     // Private notes are intentionally outside Git. The active editor can be
     // private immediately after a successful sync, so never ask

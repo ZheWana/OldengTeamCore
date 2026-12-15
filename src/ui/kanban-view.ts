@@ -1,4 +1,5 @@
-import { FuzzySuggestModal, MarkdownRenderer, Menu, Modal, Notice, Scope, TFile, TextFileView, WorkspaceLeaf, setIcon, setTooltip, type App, type FuzzyMatch } from "obsidian";
+import { FuzzySuggestModal, MarkdownRenderer, Menu, Modal, Notice, Platform, Scope, TFile, TextFileView, WorkspaceLeaf, setIcon, setTooltip, type App, type FuzzyMatch } from "obsidian";
+import { focusedLane, moveMobileCard } from "../mobile-board";
 import { PRIVATE_FOLDER } from "../constants";
 import { linkedBookProgress, parseBookCard } from "../book-index";
 import type { ReadingState } from "../reading-state";
@@ -320,6 +321,22 @@ class TextPromptModal extends Modal {
 export class TeamCoreKanbanView extends TextFileView {
   private board: KanbanBoard = parseKanbanMarkdown("");
   private searchQuery = "";
+  private selectedLane?: KanbanLane;
+  private laneStorageKey(): string { return `team-core:kanban-focus:${this.file?.path ?? ""}`; }
+
+  private laneIndex(): number {
+    if (!Platform.isMobile || this.board.viewMode !== "board") return 0;
+    const current = this.selectedLane ? this.board.lanes.indexOf(this.selectedLane) : -1;
+    if (current >= 0) return current;
+    const index = focusedLane(this.board.lanes, this.app.loadLocalStorage(this.laneStorageKey()));
+    this.selectedLane = this.board.lanes[index];
+    return index;
+  }
+
+  private rememberLane(lane: KanbanLane): void {
+    this.selectedLane = lane;
+    if (this.file) this.app.saveLocalStorage(this.laneStorageKey(), { title: lane.title, index: this.board.lanes.indexOf(lane) });
+  }
   private activeTag = "";
   private dragSource: { laneIdx: number; cardIdx: number } | null = null;
   private cancelCardSort?: () => void;
@@ -373,7 +390,7 @@ export class TeamCoreKanbanView extends TextFileView {
       if (document.querySelector(".modal-container")) return;
       if (!this.board.lanes.length) return;
       event.preventDefault();
-      this.openCreateCardModal(0);
+      this.openCreateCardModal(this.laneIndex());
       return false;
     });
     this.registerDomEvent(window, "keydown", (event: KeyboardEvent) => {
@@ -385,7 +402,7 @@ export class TeamCoreKanbanView extends TextFileView {
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
-      this.openCreateCardModal(0);
+      this.openCreateCardModal(this.laneIndex());
     }, true);
     this.buildShell();
     this.register(this.callbacks.reading.subscribe(() => this.refreshBookProgress()));
@@ -419,6 +436,7 @@ export class TeamCoreKanbanView extends TextFileView {
   }
 
   private commitBoardChange(): void {
+    if (Platform.isMobile && this.selectedLane && this.board.lanes.includes(this.selectedLane)) this.rememberLane(this.selectedLane);
     this.data = serializeKanbanMarkdown(this.board);
     this.requestSave();
     this.updateModeActionIcon();
@@ -435,6 +453,7 @@ export class TeamCoreKanbanView extends TextFileView {
     const container = this.contentEl;
     container.empty();
     container.addClass("team-core-kanban-view");
+    container.toggleClass("tc-phone-board", Platform.isMobile);
 
     const toolbar = container.createDiv({ cls: "team-core-kanban-toolbar" });
     const left = toolbar.createDiv({ cls: "team-core-kanban-toolbar-left" });
@@ -452,7 +471,7 @@ export class TeamCoreKanbanView extends TextFileView {
       this.renderBoard();
     });
 
-    this.tagBarEl = left.createDiv({ cls: "team-core-kanban-tag-bar" });
+    this.tagBarEl = (Platform.isMobile ? container : left).createDiv({ cls: "team-core-kanban-tag-bar" });
 
     const right = toolbar.createDiv({ cls: "team-core-kanban-toolbar-right" });
     this.addToolbarButton(right, "inbox", "拉取灵感", () => {
@@ -461,6 +480,7 @@ export class TeamCoreKanbanView extends TextFileView {
     this.addToolbarButton(right, "plus", "新建列", () => {
       new TextPromptModal(this.app, "新建看板列", "输入列名称，例如：待办", "", (title) => {
         this.board.lanes.push({ id: `lane-${Date.now()}`, title, collapsed: false, cards: [] });
+        if (Platform.isMobile) this.rememberLane(this.board.lanes[this.board.lanes.length - 1]);
         this.commitBoardChange();
       }).open();
     });
@@ -482,7 +502,8 @@ export class TeamCoreKanbanView extends TextFileView {
     btn.type = "button";
     const iconSpan = btn.createSpan({ cls: "team-core-kanban-tool-btn-icon" });
     setIcon(iconSpan, icon);
-    btn.createSpan({ text: label });
+    if (Platform.isMobile) btn.setAttribute("aria-label", label);
+    else btn.createSpan({ text: label });
     btn.addEventListener("click", onClick);
   }
 
@@ -504,6 +525,7 @@ export class TeamCoreKanbanView extends TextFileView {
         }
       }
     }
+    if (Platform.isMobile && !counts.has(this.activeTag)) this.activeTag = "";
     if (!counts.size) return;
     const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
     for (const [tag, count] of sorted) {
@@ -546,14 +568,38 @@ export class TeamCoreKanbanView extends TextFileView {
     }
   }
 
+  private renderPills(container: HTMLElement, index: number): void {
+    const strip = container.createDiv({ cls: "tc-lane-pills", attr: { "aria-label": "切换看板列" } });
+    this.board.lanes.forEach((lane, i) => {
+      const button = strip.createEl("button", { cls: "tc-lane-pill", attr: { "aria-pressed": String(i === index), "aria-label": lane.title } });
+      button.style.setProperty("--lane-accent", lane.color ?? LANE_ACCENTS[i % LANE_ACCENTS.length]);
+      button.createSpan({ cls: "team-core-kanban-lane-dot" });
+      button.createSpan({ cls: "tc-lane-label", text: lane.title });
+      button.createSpan({ cls: "tc-lane-total", text: String(lane.cards.filter(card => this.matchesFilter(card)).length) });
+      button.onclick = () => {
+        if (i === index) return;
+        this.rememberLane(lane);
+        this.renderBoard();
+      };
+      if (i === index) window.requestAnimationFrame(() => {
+        if (button.isConnected) strip.scrollLeft = button.offsetLeft - (strip.clientWidth - button.offsetWidth) / 2;
+      });
+    });
+  }
+
   private renderLanesMode(container: HTMLElement): void {
+    const single = Platform.isMobile && this.board.viewMode === "board";
+    const selected = this.laneIndex();
+    if (single) this.renderPills(container, selected);
     const track = container.createDiv({ cls: "team-core-kanban-lanes" });
     const isBoard = this.board.viewMode === "board";
     this.board.lanes.forEach((lane, laneIdx) => {
+      if (single && laneIdx !== selected) return;
       const accent = lane.color ?? LANE_ACCENTS[laneIdx % LANE_ACCENTS.length];
-      const laneEl = track.createDiv({ cls: `team-core-kanban-lane${lane.collapsed ? " is-collapsed" : ""}${lane.width && !lane.collapsed ? " has-custom-width" : ""}` });
+      const collapsed = !single && lane.collapsed;
+      const laneEl = track.createDiv({ cls: `team-core-kanban-lane${collapsed ? " is-collapsed" : ""}${lane.width && !collapsed && !single ? " has-custom-width" : ""}` });
       laneEl.style.setProperty("--lane-accent", accent);
-      if (lane.width && !lane.collapsed && this.board.viewMode === "board") {
+      if (!single && lane.width && !lane.collapsed && this.board.viewMode === "board") {
         laneEl.style.setProperty("--lane-width", `${lane.width}px`);
       }
 
@@ -566,6 +612,7 @@ export class TeamCoreKanbanView extends TextFileView {
         lane.collapsed = !lane.collapsed;
         this.commitBoardChange();
       });
+      if (single) collapseBtn.remove();
       if (isBoard) this.addLaneColorPicker(titleGroup, laneEl, lane, accent);
       else titleGroup.createSpan({ cls: "team-core-kanban-lane-dot" });
       titleGroup.createSpan({ cls: "team-core-kanban-lane-title", text: lane.title });
@@ -580,7 +627,7 @@ export class TeamCoreKanbanView extends TextFileView {
       setIcon(quickAddBtn, "plus");
       setTooltip(quickAddBtn, "在此列添加卡片");
       quickAddBtn.addEventListener("click", () => {
-        lane.collapsed = false;
+        if (!single) lane.collapsed = false;
         this.openCreateCardModal(laneIdx);
       });
 
@@ -590,11 +637,11 @@ export class TeamCoreKanbanView extends TextFileView {
       setTooltip(menuBtn, "列操作");
       menuBtn.addEventListener("click", (event) => this.openLaneMenu(event, lane, laneIdx));
 
-      if (lane.collapsed) return;
+      if (collapsed) return;
 
       const cardsWrap = laneEl.createDiv({ cls: "team-core-kanban-cards" });
       cardsWrap.dataset.laneIdx = String(laneIdx);
-      this.bindLaneDropZone(cardsWrap, laneIdx, lane.cards.length);
+      if (!Platform.isMobile) this.bindLaneDropZone(cardsWrap, laneIdx, lane.cards.length);
 
       for (const { card, cardIdx } of visibleCards) {
         this.renderCard(cardsWrap, card, laneIdx, cardIdx);
@@ -604,18 +651,18 @@ export class TeamCoreKanbanView extends TextFileView {
       footerAdd.type = "button";
       const plusIcon = footerAdd.createSpan({ cls: "team-core-kanban-tool-btn-icon" });
       setIcon(plusIcon, "plus");
-      footerAdd.createSpan({ text: "添加卡片" });
+      footerAdd.createSpan({ text: Platform.isMobile ? "新建卡片" : "添加卡片" });
       footerAdd.addEventListener("click", () => {
         this.openCreateCardModal(laneIdx);
       });
 
-      if (this.board.viewMode === "board") {
+      if (isBoard && !single) {
         const resizer = laneEl.createDiv({ cls: "team-core-kanban-lane-resizer" });
         setTooltip(resizer, "拖动调整列宽（双击恢复自适应）", { placement: "top" });
         this.bindLaneResizer(resizer, laneEl, lane);
       }
     });
-    if (isBoard && this.board.lanes.length > 1) this.bindLaneSorting(track);
+    if (isBoard && !single && this.board.lanes.length > 1) this.bindLaneSorting(track);
   }
 
   private bindLaneSorting(track: HTMLElement): void {
@@ -771,17 +818,24 @@ export class TeamCoreKanbanView extends TextFileView {
     });
     button.createSpan({ cls: "team-core-kanban-lane-dot" });
     setTooltip(button, "设置列颜色");
-    // Native popovers escape lane overflow and handle outside clicks and Escape.
-    const picker = laneEl.createDiv({
+    // Older Android WebViews render unsupported popovers inline, even when closed.
+    const dialog = Platform.isMobile ? new Modal(this.app) : null;
+    const picker = dialog ? dialog.contentEl : laneEl.createDiv({
       cls: "team-core-kanban-color-picker",
       attr: { popover: "auto", role: "group", "aria-label": "列颜色" }
     });
-    button.popoverTargetElement = picker;
     const stripe = laneEl.createEl("button", { cls: "team-core-kanban-color-stripe", attr: { type: "button", "aria-label": `调整色带：${lane.title}` } });
-    stripe.popoverTargetElement = picker;
+    if (dialog) {
+      dialog.setTitle("设置列颜色");
+      button.onclick = stripe.onclick = () => dialog.open();
+    } else {
+      button.popoverTargetElement = picker;
+      stripe.popoverTargetElement = picker;
+    }
     setTooltip(stripe, "设置列颜色");
     const selectColor = (color?: string) => {
-      picker.hidePopover();
+      if (dialog) dialog.close();
+      else picker.hidePopover();
       if (lane.color === color) return;
       lane.color = color;
       this.commitBoardChange();
@@ -803,6 +857,13 @@ export class TeamCoreKanbanView extends TextFileView {
     input.addEventListener("change", () => selectColor(input.value));
     const reset = actions.createEl("button", { text: "恢复默认", attr: { type: "button" } });
     reset.addEventListener("click", () => selectColor());
+    if (dialog) {
+      dialog.onClose = () => {
+        input.value = accent;
+        laneEl.style.setProperty("--lane-accent", accent);
+      };
+      return;
+    }
     picker.addEventListener("beforetoggle", (event) => {
       if (event.newState === "closed") {
         input.value = accent;
@@ -1076,7 +1137,7 @@ export class TeamCoreKanbanView extends TextFileView {
     const key = `${laneIdx}:${cardIdx}`;
     const cardEl = parent.createDiv({ cls: `team-core-kanban-card${card.done ? " is-done" : ""}` });
     cardEl.dataset.cardIdx = String(cardIdx);
-    cardEl.addEventListener("pointerdown", event => this.startCardSort(event, cardEl, laneIdx, cardIdx));
+    if (!Platform.isMobile) cardEl.addEventListener("pointerdown", event => this.startCardSort(event, cardEl, laneIdx, cardIdx));
     cardEl.addEventListener("dblclick", (event) => {
       const target = event.target as HTMLElement | null;
       if (target?.closest("a, button, input, .team-core-kanban-note-tracker")) return;
@@ -1166,18 +1227,56 @@ export class TeamCoreKanbanView extends TextFileView {
     this.renderLinkedNoteTracker(contentWrap, card, sourcePath);
 
     const actions = cardEl.createDiv({ cls: "team-core-kanban-card-actions" });
-    this.addCardAction(actions, "pencil", "编辑卡片", () => {
+    const menu = Platform.isMobile ? new Menu() : null;
+    const source = this.board.lanes[laneIdx];
+    const action = (icon: string, title: string, run: () => void) => {
+      if (!menu) { this.addCardAction(actions, icon, title, run); return; }
+      menu.addItem(item => item.setTitle(title).setIcon(icon).onClick(() => {
+        if (this.board.lanes[laneIdx]?.cards[cardIdx] === card) run();
+      }));
+    };
+    action("pencil", "编辑卡片", () => {
       this.openEditCardModal(laneIdx, cardIdx);
     });
-    this.addCardAction(actions, "link", "关联已有文章", () => {
+    if (menu) {
+      const more = actions.createEl("button", { cls: "clickable-icon tc-card-more", attr: { "aria-label": "卡片操作" } });
+      setIcon(more, "more-horizontal");
+      more.onclick = event => menu.showAtMouseEvent(event);
+      if (this.board.lanes.length > 1) action("move-right", "移动到列", () => {
+        const picker = new Modal(this.app);
+        picker.setTitle("移动到列");
+        this.board.lanes.forEach((lane, i) => {
+          if (lane === source) return;
+          const row = picker.contentEl.createEl("button", { cls: "tc-move-target" });
+          row.style.setProperty("--lane-accent", lane.color ?? LANE_ACCENTS[i % LANE_ACCENTS.length]);
+          row.createSpan({ cls: "team-core-kanban-lane-dot" });
+          row.createSpan({ text: lane.title });
+          row.onclick = () => {
+            picker.close();
+            if (moveMobileCard(this.board, source, card, lane)) this.commitBoardChange();
+            else new Notice("看板已更新，请重新选择卡片");
+          };
+        });
+        picker.open();
+      });
+      for (const direction of [-1, 1]) {
+        let index = cardIdx + direction;
+        while (source.cards[index] && !this.matchesFilter(source.cards[index])) index += direction;
+        const neighbor = source.cards[index];
+        if (neighbor) action(direction < 0 ? "arrow-up" : "arrow-down", direction < 0 ? "上移" : "下移", () => {
+          if (moveMobileCard(this.board, source, card, source, neighbor)) this.commitBoardChange();
+        });
+      }
+    }
+    action("link", "关联已有文章", () => {
       new NoteSuggestModal(this.app, (picked) => {
         this.linkNoteToCard(laneIdx, cardIdx, picked);
       }).open();
     });
-    this.addCardAction(actions, "file-plus", "转为独立笔记", () => {
+    action("file-plus", "转为独立笔记", () => {
       void this.promoteCardToNote(laneIdx, cardIdx);
     });
-    this.addCardAction(actions, "trash-2", "删除卡片", () => {
+    action("trash-2", "删除卡片", () => {
       this.board.lanes[laneIdx].cards.splice(cardIdx, 1);
       this.commitBoardChange();
     });

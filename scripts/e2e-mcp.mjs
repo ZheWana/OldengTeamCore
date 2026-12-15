@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { parseArgs } from 'node:util';
-import { createDesktop, createReport, desktopOptions, startMcp } from './e2e/desktop.mjs';
+import { parseArgs, promisify } from 'node:util';
+import { execFile } from 'node:child_process';
+import { createDesktop, createReport, desktopOptions, startMcp, until } from './e2e/desktop.mjs';
 
 const { values: options } = parseArgs({ options: desktopOptions });
 if (options.help) {
@@ -62,9 +63,40 @@ try {
   desktop.put(longNote, original);
   desktop.put(privateNote, privateText);
   desktop.put(collision, '# Existing public note\n');
-  const { evaluate } = await desktop.start({ aiBridgeAllowWrite: false, aiBridgeAllowPrivateNotes: false });
+  desktop.put('References.md', '# References\n\n#fixturePromptTag\n');
+  const { evaluate, send } = await desktop.start({ aiBridgeAllowWrite: false, aiBridgeAllowPrivateNotes: false });
   const settings = `app.plugins.plugins['team-core'].teamCoreSettings`;
   mcp = await startMcp(desktop);
+  await run('external-ai-prompt-command-gating-and-clipboard', async () => {
+    const result = await evaluate(`(async()=>{
+      const config=${settings};
+      const command=app.commands.commands['team-core:copy-external-ai-prompt'];
+      const clipboard=navigator.clipboard;
+      const original=Object.getOwnPropertyDescriptor(clipboard,'writeText');
+      const enabled=config.aiBridgeEnabled;
+      const writes=[];
+      Object.defineProperty(clipboard,'writeText',{configurable:true,value:async text=>{writes.push(text)}});
+      try {
+        config.aiBridgeEnabled=false;
+        const hidden=command.checkCallback(true)===false;
+        command.checkCallback(false);
+        config.aiBridgeEnabled=true;
+        const visible=command.checkCallback(true)===true;
+        app.commands.executeCommandById(command.id);
+        await Promise.resolve();
+        return {hidden,visible,writes,name:app.vault.getName(),title:command.name};
+      } finally {
+        config.aiBridgeEnabled=enabled;
+        if(original) Object.defineProperty(clipboard,'writeText',original);
+        else delete clipboard.writeText;
+      }
+    })()`);
+    assert.ok(result.hidden && result.visible);
+    assert.ok(result.title.includes('复制外部 AI 协作启动词'));
+    assert.equal(result.writes.length,1);
+    assert.ok(result.writes[0].includes(result.name));
+    assert.match(result.writes[0],/poll_obsidian_events.*watch_obsidian_events.*propose_note_edit.*expected_sha256.*discard_local_change/);
+  });
   await report.test('http-bridge-auth-jsonrpc-cors-and-body-boundaries', async () => {
     const state = JSON.parse(readText('.obsidian/plugins/team-core/ai-bridge.json'));
     const base = `http://127.0.0.1:${state.port}`;
@@ -127,8 +159,9 @@ try {
   });
   await run('stdio-handshake-and-tool-contract', async () => {
     const names = mcp.tools.map(tool => tool.name);
-    assert.equal(names.length, 18);
-    assert.equal(new Set(names).size, 18);
+    assert.equal(names.length, 24);
+    assert.equal(new Set(names).size, 24);
+    assert.ok(mcp.tools.every(t => typeof t.annotations?.readOnlyHint === 'boolean'));
     for (const [name, required] of [
       ['move_note', ['source_path', 'target_path']],
       ['publish_private_note', ['source_path', 'target_path']],
@@ -200,7 +233,7 @@ try {
   const shortDraft = '# 短草稿\n';
   await run('private-draft-write-and-attachment-survive-public-burst', async () => {
     assert.equal((await tool('read_private_note', { path: privateNote })).content, privateText);
-    assert.deepEqual(await tool('write_private_note', { path: privateNote, content: shortDraft }), { path: privateNote, action: 'updated' });
+    assert.deepEqual(await tool('write_private_note', { path: privateNote, content: shortDraft }), { path: privateNote, action: 'updated', pending_sync: true });
     assert.equal(readText(privateNote), shortDraft);
     const args = { base64_data: png.toString('base64'), filename: 'fixture.png', scope: 'private' };
     for (const deduplicated of [false, true]) {
@@ -272,13 +305,16 @@ try {
 
     await tool('write_note', { path: moveSource, content: '# Move me\n', mode: 'create_only' });
     assert.deepEqual(await tool('move_note', { source_path: moveSource, target_path: moveTarget }), {
-      moved_from: moveSource, moved_to: moveTarget,
+      moved_from: moveSource, moved_to: moveTarget, affected_backlinks: 0,
     });
     assert.equal(readText(moveSource), null);
     assert.equal(readText(moveTarget), '# Move me\n');
 
     await tool('write_note', { path: trashTarget, content: '# Trash me\n', mode: 'create_only' });
-    assert.deepEqual(await tool('trash_note', { path: trashTarget }), { trashed_path: trashTarget });
+    const trash = await tool('trash_note', { path: trashTarget });
+    assert.equal(trash.trashed_path, trashTarget);
+    assert.ok(['system','.trash','permanent'].includes(trash.destination), JSON.stringify(trash));
+    assert.equal(trash.recoverable, trash.destination !== 'permanent');
     assert.equal(readText(trashTarget), null);
 
     const publicAttachment = await tool('import_attachment', {
@@ -307,6 +343,79 @@ try {
     assert.equal(readText('Public/Traversal.md'), null);
     assert.equal(readText('Public/Escape.md'), null);
   }, [modeTarget, moveSource, moveTarget, trashTarget, 'assets/tc-sha256-' + hash + '.png']);
+  const editor = '.team-core-ai-prompt .cm-editor .cm-content[contenteditable=true]';
+  const focused = () => until(() => evaluate(`document.activeElement.matches('${editor}')`), 'native AI editor autofocus');
+  const enter = async (shift = false) => {
+    const key = { key:'Enter', code:'Enter', windowsVirtualKeyCode:13, nativeVirtualKeyCode:13, modifiers:shift ? 8 : 0 };
+    await send('Input.dispatchKeyEvent', { type:'rawKeyDown', ...key });
+    await send('Input.dispatchKeyEvent', { type:'keyUp', ...key });
+  };
+  await run('mcp-2-editor-sse-replay-diff-and-optimistic-lock', async () => {
+    const plugin = `app.plugins.plugins['team-core']`;
+    const { command } = await tool('watch_obsidian_events', {});
+    const script = /^node "(.+watch-events\.mjs)" --after-id 0 --timeout 0$/.exec(command)?.[1];
+    assert.ok(script && existsSync(script));
+    const wake = promisify(execFile)(process.execPath, [script, '--after-id', '0', '--timeout', '10'], {timeout: 12000}).catch(e=>({error:e.message}));
+    await until(()=>evaluate(`${plugin}.aiBridge.streams.size===1`),'authenticated event stream');
+    await evaluate(`(async()=>{const leaf=app.workspace.getLeaf(true);await leaf.openFile(app.vault.getAbstractFileByPath('Start.md'),{state:{mode:'source'}});leaf.view.editor.setSelection({line:0,ch:2},{line:0,ch:9});return app.commands.executeCommandById('team-core:send-to-ai')})()`);
+    await focused();
+    await send('Input.insertText', { text:'**改标题**' });
+    await until(()=>evaluate(`!!document.querySelector('${editor} .cm-strong')`),'Markdown emphasis highlighted');
+    await enter(true);
+    await send('Input.insertText', { text:'保留正文' });
+    await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true,bubbles:true,cancelable:true}))`);
+    assert.equal((await tool('poll_obsidian_events',{mark_consumed:false})).count,0);
+    await focused();
+    const start = performance.now();
+    await enter();
+    const result=await wake;
+    report.data.wakeMs=Math.round(performance.now()-start);
+    assert.ok(result.stdout,result.error);
+    const event=JSON.parse(result.stdout);
+    assert.equal(event.prompt,'**改标题**\n保留正文');
+    assert.equal(event.selection.text,'Fixture');
+    assert.equal((await tool('poll_obsidian_events',{})).events[0].id,event.id);
+    assert.equal((await tool('poll_obsidian_events',{})).count,0);
+    const {sha256}=await tool('read_note',{path:'Start.md',start_line:1,end_line:1});
+    for (const decision of ['拒绝','接受']) {
+      const pending=tool('propose_note_edit',{event_id:event.id,replacement:'Changed',expected_sha256:sha256});
+      const button=`[...document.querySelectorAll('.team-core-lc-preview-modal button')].find(el=>el.textContent==='${decision}')`;
+      await until(()=>evaluate(`Boolean(${button})`),'AI diff '+decision);
+      assert.equal(readText('Start.md'),'# Fixture\n');
+      await evaluate(`${button}.click();true`);
+      assert.equal((await pending).accepted,decision==='接受');
+    }
+    await tool('write_note',{path:'Start.md',content:'stale',expected_sha256:sha256},/conflict/);
+    assert.equal(readText('Start.md'),'# Changed\n');
+    await evaluate(`app.workspace.activeLeaf.view.editor.setCursor({line:0,ch:0});app.commands.executeCommandById('team-core:send-to-ai')`);
+    await focused();
+    await send('Input.insertText', { text:'整篇修改' });
+    await enter();
+    await until(()=>evaluate(`Array.from(document.querySelectorAll('.notice button')).some(el=>el.textContent==='复制指针')`),'queued prompt pointer');
+    const queued=await tool('poll_obsidian_events',{mark_consumed:false});
+    assert.equal(queued.count,1);
+    assert.equal(queued.events[0].type,'note_prompt');
+    assert.equal(queued.events[0].prompt,'整篇修改');
+    await evaluate(`app.commands.executeCommandById('team-core:clear-ai-queue')`);
+    assert.equal((await tool('poll_obsidian_events',{unread_only:false})).count,0);
+  }, ['Start.md']);
+  await run('native-ai-editor-link-and-tag-completion', async () => {
+    await evaluate(`app.commands.executeCommandById('team-core:send-to-ai')`);
+    await focused();
+    for (const [prefix, expected] of [['[[Referen','References'], [' #fixturePro','fixturePromptTag']]) {
+      await send('Input.insertText', {text:prefix});
+      await until(()=>evaluate(`Array.from(document.querySelectorAll('.suggestion-container')).some(el=>el.offsetHeight && el.innerText.includes('${expected}'))`), `native completion ${expected}`);
+      await enter();
+      await until(()=>evaluate(`document.querySelector('${editor}')?.textContent.includes('${expected}')`),`accepted ${expected} without sending`);
+    }
+    assert.equal((await tool('poll_obsidian_events',{})).count,0);
+    await enter();
+    await until(()=>evaluate(`!document.querySelector('${editor}')`),'native editor dismissed');
+    const { events }=await tool('poll_obsidian_events',{});
+    assert.equal(events.length,1);
+    assert.match(events[0].prompt,/\[\[References\]\]\s+#fixturePromptTag/);
+    assert.equal(readText('Start.md'),'# Changed\n');
+  }, ['Start.md']);
 } catch (error) {
   report.error(error);
 } finally {

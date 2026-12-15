@@ -828,8 +828,14 @@ export class SyncCoordinator {
     }
   }
 
-  async runManual(): Promise<void> {
+  async runManual(onConfirmationRequired?: () => void): Promise<void> {
     await this.awaitStaging();
+    if (onConfirmationRequired) {
+      if (this.state === "conflict") return;
+      if (this.running) { onConfirmationRequired(); return; }
+      await this.runCycle(true, onConfirmationRequired);
+      return;
+    }
     this.logger.debug("Manual synchronization requested", {
       state: this.state,
       pendingFiles: this.pendingFiles.size,
@@ -1238,13 +1244,13 @@ export class SyncCoordinator {
     return result;
   }
 
-  async runCycle(force: boolean): Promise<void> {
+  async runCycle(force: boolean, onConfirmationRequired?: () => void): Promise<void> {
     // A view refresh or local journal check is not itself a synchronization.
     while (this.running && this.activeSyncRunId === undefined) await this.running.catch(() => undefined);
     if (this.running) return this.running;
     if (!force && !this.settings().autoSync) return;
     if (!force && this.debounceTimer !== undefined) return;
-    this.running = this.executeCycle().finally(() => { this.running = undefined; });
+    this.running = this.executeCycle(onConfirmationRequired).finally(() => { this.running = undefined; });
     return this.running;
   }
 
@@ -1634,7 +1640,7 @@ export class SyncCoordinator {
     });
   }
 
-  private async executeCycle(): Promise<void> {
+  private async executeCycle(onConfirmationRequired?: () => void): Promise<void> {
     const syncRunId = ++this.syncRunSequence;
     const previousSyncRunId = this.activeSyncRunId;
     this.activeSyncRunId = syncRunId;
@@ -1664,7 +1670,7 @@ export class SyncCoordinator {
       if (!(await git.exists())) {
         this.logger.debug("Synchronization cycle stopped: Git is uninitialized", { syncRunId });
         this.recoveryCommitPending ||= recoveryCommitPending;
-        if (settings.privateSyncEnabled && settings.privateSyncWithTeam) {
+        if (!onConfirmationRequired && settings.privateSyncEnabled && settings.privateSyncWithTeam) {
           await this.executePrivateNotesSync(vault);
         } else this.progress = undefined;
         this.setState("uninitialized");
@@ -1762,7 +1768,8 @@ export class SyncCoordinator {
         );
         deletionGroups.moves = pendingMoves;
         this.logger.warn("Synchronization requires change confirmation", { syncRunId, ...deletionGroups, deletionCandidateCount: deletionCandidates.length });
-        const decision = this.callbacks.confirmRemoteDeletions
+        onConfirmationRequired?.();
+        const decision = !onConfirmationRequired && this.callbacks.confirmRemoteDeletions
           ? await this.callbacks.confirmRemoteDeletions(deletionGroups)
           : { confirmed: false, restorePaths: [] };
         if (!decision.confirmed) {
@@ -1797,7 +1804,8 @@ export class SyncCoordinator {
           syncRunId,
           changes: configurationUpdateChanges
         });
-        const confirmed = this.callbacks.confirmPublicConfigurationChanges
+        onConfirmationRequired?.();
+        const confirmed = !onConfirmationRequired && this.callbacks.confirmPublicConfigurationChanges
           ? await this.callbacks.confirmPublicConfigurationChanges(configurationUpdateChanges)
           : false;
         if (!confirmed) {
@@ -1881,7 +1889,7 @@ export class SyncCoordinator {
         }
       }
       this.advanceProgress("作者信息");
-      if (settings.privateSyncEnabled && settings.privateSyncWithTeam) {
+      if (!onConfirmationRequired && settings.privateSyncEnabled && settings.privateSyncWithTeam) {
         await this.executePrivateNotesSync(vault);
       }
       this.lastSyncAt = Date.now();

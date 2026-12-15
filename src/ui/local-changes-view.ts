@@ -113,14 +113,16 @@ function computeUnifiedDiff(oldText: string, newText: string, contextLines = 3):
   return { lines, added, removed };
 }
 
-class FileDiffPreviewModal extends Modal {
+export class FileDiffPreviewModal extends Modal {
   private showFull = false;
+  private expanded = false;
 
   constructor(
     app: App,
     private readonly filePath: string,
     private readonly oldContent: string | undefined,
-    private readonly newContent: string | undefined
+    private readonly newContent: string | undefined,
+    private readonly proposal?: { summary: string; decide: (accepted: boolean) => void }
   ) {
     super(app);
   }
@@ -130,6 +132,8 @@ class FileDiffPreviewModal extends Modal {
     modalEl.addClass("team-core-lc-preview-modal");
     this.renderModal(contentEl);
   }
+
+  onClose(): void { this.proposal?.decide(false); }
 
   private renderModal(contentEl: HTMLElement): void {
     contentEl.empty();
@@ -168,10 +172,28 @@ class FileDiffPreviewModal extends Modal {
     }
 
     contentEl.createDiv({ cls: "team-core-lc-preview-path", text: this.filePath });
+    const cap = this.expanded ? Infinity : 1200;
+    if (this.proposal) {
+      contentEl.createDiv({ text: this.proposal.summary || "AI 修改建议" });
+      const buttons = contentEl.createDiv("team-core-lc-preview-actions");
+      buttons.createEl("button", { text: "拒绝" }).onclick = () => this.close();
+      const accept = buttons.createEl("button", { text: "接受", cls: "mod-cta" });
+      const count = !this.showFull && hasDiff ? diff.lines.length : (this.newContent ?? "").split(/\r\n?|\n/).length;
+      if (count > cap) {
+        accept.disabled = true;
+        buttons.createEl("button", { text: "显示全部" }).onclick = () => {
+          this.expanded = true;
+          this.renderModal(contentEl);
+        };
+      }
+      accept.onclick = () => {
+        this.proposal?.decide(true);
+        this.close();
+      };
+    }
     const diffBox = contentEl.createDiv("team-core-lc-diff-box");
 
     if (!this.showFull && hasDiff) {
-      const cap = 1200;
       for (const line of diff.lines.slice(0, cap)) {
         const row = diffBox.createDiv(`team-core-lc-diff-line is-${line.kind}`);
         if (line.kind === "hunk") {
@@ -190,7 +212,6 @@ class FileDiffPreviewModal extends Modal {
     } else {
       const source = this.newContent ?? this.oldContent ?? "";
       const fullLines = source.replace(/\r\n?/g, "\n").split("\n");
-      const cap = 1200;
       fullLines.slice(0, cap).forEach((text, i) => {
         const row = diffBox.createDiv("team-core-lc-diff-line is-context");
         row.createSpan({ cls: "team-core-lc-diff-ln", text: String(i + 1) });

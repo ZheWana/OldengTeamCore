@@ -16,6 +16,19 @@ function normalizeLineEndings(content: string): string {
   return content.replace(/\r\n?/g, "\n");
 }
 
+export const NOTE_EDIT_INTENT = "先判断用户意图：纯问答（如“主旨是什么”）、总结、解释或讨论直接在对话中回答，绝不修改笔记或调用 `propose_note_edit`；仅当用户明确要求修改、润色、改写或补充笔记内容时，才优先调用 `propose_note_edit` 提交 Diff 供用户确认";
+
+export const REALTIME_COLLABORATION_RULES = [
+  "## 4. 如何与 Obsidian 实时协作",
+  "",
+  "1. 先调用 `poll_obsidian_events` 领取积压请求，按事件 ID 依次处理。",
+  "2. 队列空时调用 `watch_obsidian_events`，在后台非阻塞运行返回的命令。每次唤醒后重新调用 `poll_obsidian_events` 领取事件，处理完再挂起监听。",
+  `3. ${NOTE_EDIT_INTENT}。提交改稿时传入 \`event_id\` 和建议内容；用户拒绝后不要改用直接写入。`,
+  "4. 大文档用 `read_note` 或 `read_private_note` 按 `start_line` / `end_line`（从 1 开始，含首尾）或 `heading` 分段读。列表和搜索结果若 `truncated` 为真，将 `next_offset` 作为下一页的 `offset`。",
+  "5. 修改现有笔记时将读取返回的整篇 `sha256` 作为 `expected_sha256` 传入，遇到 `conflict` 先重读，防止覆盖并发编辑。不要用分段内容覆盖整篇笔记。",
+  "6. 撤回单篇改动用 `discard_local_change(path)`，只读历史用 `get_note_history` 和 `read_note_revision`。严禁 `git clean`、`git restore .`、`git reset --hard`。"
+].join("\n");
+
 export function buildDefaultAgentsRules(configDir: string): string {
   const config = normalizeConfigDir(configDir);
   return [
@@ -29,7 +42,9 @@ export function buildDefaultAgentsRules(configDir: string): string {
     "",
     "## 3. 目录边界与同步安全",
     `- 仅 \`${PRIVATE_FOLDER}/\` 为私人区域，其余除 \`${ASSETS_PREFIX}\`、\`.trash/\`、\`${AGENTS_GUIDE_PATH}\` 和非共享 \`${config}/\` 外均为**公共文件**，同步后会推送给全员。`,
-    "- 禁止向公共目录放入临时文件、日志、凭据或大二进制附件；跨区移动请用 MCP `publish_private_note`；批量修改/删除公共文件前须先向用户确认。"
+    "- 禁止向公共目录放入临时文件、日志、凭据或大二进制附件；跨区移动请用 MCP `publish_private_note`；批量修改/删除公共文件前须先向用户确认。",
+    "",
+    REALTIME_COLLABORATION_RULES
   ].join("\n");
 }
 

@@ -68,6 +68,22 @@ class MemoryBinaryVault implements BinaryVault {
 const CONFIG_DIR = ".obsidian-test";
 
 describe("AGENTS.md local synthesis and team rules source", () => {
+  it("refreshes collaboration instructions inside the managed block without duplicating or deleting personal rules", () => {
+    const previous = buildDefaultAgentsGuide(CONFIG_DIR, "过期规范") + "\n我的个人补充\n";
+    const next = reconcileAgentsGuide(previous, CONFIG_DIR);
+    expect(reconcileAgentsGuide(next, CONFIG_DIR)).toBe(next);
+    expect(next).not.toContain("过期规范");
+    expect(next.endsWith("我的个人补充\n")).toBe(true);
+    const managed = next.split("如何与 Obsidian 实时协作")[1].split(AGENTS_MANAGED_END)[0];
+    expect(managed).toMatch(/poll_obsidian_events[\s\S]*watch_obsidian_events.*后台非阻塞.*唤醒.*poll_obsidian_events.*再挂起监听/);
+    expect(managed).toMatch(/纯问答.*总结、解释或讨论.*对话中回答.*绝不修改笔记或调用 `propose_note_edit`/);
+    expect(managed).toMatch(/仅当用户明确要求修改、润色、改写或补充笔记内容.*才优先调用 `propose_note_edit`.*Diff.*确认/);
+    for (const key of ["start_line", "end_line", "heading", "sha256", "expected_sha256", "truncated", "next_offset", "discard_local_change", "get_note_history", "read_note_revision"]) {
+      expect(managed).toContain(key);
+    }
+    expect(managed).toMatch(/严禁 .*git clean.*git restore \..*git reset --hard/);
+  });
+
   it("creates a default local AGENTS.md when missing and is idempotent on repeat runs", async () => {
     const vault = new MemoryBinaryVault();
     expect(await ensureAgentsGuide(vault, CONFIG_DIR)).toBe(true);
