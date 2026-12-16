@@ -1,3 +1,4 @@
+import { WIDGET_LIMIT, WIDGET_MAX_HEIGHT, WIDGET_SANDBOX, nextStage, resizeHeight, widgetDocument } from "../src/ai-reply";
 import { describe, expect, it, vi } from "vitest";
 import { createServer } from "node:http";
 import { execFile } from "node:child_process";
@@ -169,18 +170,92 @@ describe("MCP 2.0", () => {
   const path = "技术笔记/DDR.md";
   const selection = { text: "DDR", fromLine: 1, toLine: 1, beforeContext: "# ", afterContext: "\n" };
 
-  it("bounds replay, soft consumes, preserves the cursor on clear and purges revoked private prompts", () => {
+  it("keeps private book excerpts and clip paths behind the book card permission, including replay", async () => {
+    const { ctx, settings } = createMockAiContext();
+    const queue = ctx.events = new PromptQueue(() => settings.aiBridgeAllowPrivateNotes);
+    const book = { title: "摘录", bookPath: "私人笔记/书库/摘录.md", quote: "图表", page: 4, imagePath: "C:/fixture/ai-clips/crop.png" };
+    const wake = vi.fn();
+    queue.watch(wake);
+    expect(() => queue.push(path, "讲解", null, book)).toThrow(/不匹配/);
+    expect(() => queue.push(book.bookPath, "讲解", null, book)).toThrow(/私人笔记/);
+    expect(wake).not.toHaveBeenCalled();
+    settings.aiBridgeAllowPrivateNotes = true;
+    const { id } = queue.push(book.bookPath, "讲解", null, book);
+    expect(wake).toHaveBeenCalledWith(expect.objectContaining({ type: "book_prompt", id, book, path: book.bookPath, selection: null }));
+    expect(queue.poll()[0].book).toEqual(book);
+    ctx.reply = vi.fn(async () => {});
+    await expect(callAiBridgeTool(ctx, "propose_note_edit", { event_id: id, replacement: "改写书卡" })).rejects.toThrow(/reply_to_event/);
+    await callAiBridgeTool(ctx, "reply_to_event", { event_id: id, message: "解释" });
+    expect(ctx.reply).toHaveBeenCalledWith(queue.get(id), expect.objectContaining({ message: "解释" }));
+    settings.aiBridgeAllowPrivateNotes = false;
+    expect(queue.poll(false)).toEqual([]);
+    await expect(callAiBridgeTool(ctx, "reply_to_event", { event_id: id, message: "迟到" })).rejects.toMatchObject({ code: "not_found" });
+    expect(ctx.reply).toHaveBeenCalledOnce();
+  });
+
+  it("routes a read-only answer with a fenced drawing and cancels late replies", async () => {
+    const { ctx, files } = createMockAiContext({ aiBridgeAllowWrite: false });
+    ctx.events = new PromptQueue(() => false);
+    const { id } = ctx.events.push(path, "画函数", selection);
+    const original = files.get(path)!.content;
+    const reply = ctx.reply = vi.fn(async () => {});
+    const args = { event_id: id, message: "说明\n```interactive-html\n<svg/>\n```" };
+    expect(await callAiBridgeTool(ctx, "reply_to_event", args)).toEqual({ event_id: id, displayed: true });
+    expect(reply).toHaveBeenCalledWith(ctx.events.get(id), expect.objectContaining({ message: "说明", html: "<svg/>\n" }));
+    expect(files.get(path)!.content).toBe(original);
+    ctx.events.cancel(id);
+    await expect(callAiBridgeTool(ctx, "reply_to_event", args)).rejects.toMatchObject({ code: "not_found" });
+    expect(reply).toHaveBeenCalledTimes(1);
+  });
+
+  it("limits UTF-8 bytes and validates reply fields before rendering", async () => {
+    const { ctx } = createMockAiContext();
+    ctx.events = new PromptQueue(() => false);
+    const { id } = ctx.events.push(path, "说明", selection);
+    const reply = ctx.reply = vi.fn(async () => {});
+    const send = (args: Record<string, unknown>) => callAiBridgeTool(ctx, "reply_to_event", { event_id: id, message: "说明", ...args });
+    for (const bad of [{ event_id: 0 }, { event_id: 1.2 }, { message: " " }, { widget_title: 1 }, { widget_html: false }, { widget_html: "中".repeat(70000) }, { message: "```interactive-html\n" + "x".repeat(WIDGET_LIMIT) + "\n```" }]) {
+      await expect(send(bad)).rejects.toMatchObject({ code: "invalid_arguments" });
+    }
+    await send({ widget_html: "x".repeat(WIDGET_LIMIT) });
+    expect(reply).toHaveBeenCalledTimes(1);
+  });
+
+  it("bounds sandbox resizing, denies external resources and permits scripts without same origin", () => {
+    expect(WIDGET_SANDBOX).toBe("allow-scripts");
+    const doc = widgetDocument("<svg/>", "--accent:blue");
+    expect(doc).toContain("default-src 'none'");
+    expect(doc).toContain("display:flow-root");
+    expect(doc).toContain("scrollHeight");
+    expect(doc).not.toContain("allow-same-origin");
+    const resize = (height: number) => resizeHeight({ type: "tc-widget-resize", height });
+    expect([resize(-10), resize(301.1), resize(1180), resize(100000), resize(NaN)]).toEqual([120, 302, 1180, WIDGET_MAX_HEIGHT, undefined]);
+    expect(resizeHeight({ type: "other", height: 400 })).toBeUndefined();
+  });
+
+  it("allows follow-up and proposals without replacing a pending user decision", () => {
+    const waiting = nextStage("composing", "send");
+    const reply = nextStage(waiting, "reply");
+    expect(nextStage(reply, "follow")).toBe("composing");
+    expect(nextStage(waiting, "propose")).toBe("diff");
+    expect(nextStage(reply, "propose")).toBe("diff");
+    expect(() => nextStage("diff", "reply")).toThrow();
+  });
+
+  it("bounds replay, soft consumes, preserves sequence on clear and purges revoked private prompts", () => {
     let allowed = true;
     const q = new PromptQueue(() => allowed);
     for (let i = 0; i < 51; i++) q.push(path, String(i), null);
     expect(q.get(1)).toBeUndefined();
-    expect(q.poll(0, true, false)).toHaveLength(50);
-    expect(q.poll(50)).toMatchObject([{ id: 51, consumedAt: expect.any(Number) }]);
-    expect(q.poll(50)).toEqual([]);
-    expect(q.poll(50, false)).toHaveLength(1);
+    expect(q.poll(true, false)).toHaveLength(50);
+    const consumed = q.poll();
+    expect(consumed).toHaveLength(50);
+    expect(consumed[49]).toMatchObject({ id: 51, consumedAt: expect.any(Number) });
+    expect(q.poll()).toEqual([]);
+    expect(q.poll(false)).toHaveLength(50);
     q.clear();
     const receive = vi.fn();
-    q.watch(51, receive);
+    q.watch(receive);
     expect(q.push(path, "one", selection)).toEqual({ id: 52, delivered: true });
     expect(q.push(`${PRIVATE_FOLDER}/a.md`, "two", null).delivered).toBe(false);
     expect(receive).toHaveBeenCalledTimes(1);
@@ -195,7 +270,7 @@ describe("MCP 2.0", () => {
     const dir = await mkdtemp(join(tmpdir(), "bridge-test-"));
     let sent = 0;
     const server = createServer((req, res) => {
-      if (req.url !== "/events/stream?after_id=7" || req.headers.authorization !== "Bearer fixture") { res.writeHead(401).end(); return; }
+      if (req.url !== "/events/stream" || req.headers.authorization !== "Bearer fixture") { res.writeHead(401).end(); return; }
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.write(": heartbeat\n\n");
       sent = performance.now();
@@ -206,7 +281,7 @@ describe("MCP 2.0", () => {
       const { port } = server.address() as { port: number };
       await writeFile(join(dir, "ai-bridge.json"), JSON.stringify({ port, token: "fixture" }));
       await writeFile(join(dir, "watch-events.mjs"), renderWatchEventsScript());
-      const { stdout } = await promisify(execFile)(process.execPath, [join(dir, "watch-events.mjs"), "--after-id", "7", "--timeout", "0"], { timeout: 4000 });
+      const { stdout } = await promisify(execFile)(process.execPath, [join(dir, "watch-events.mjs"), "--timeout", "0"], { timeout: 4000 });
       expect(JSON.parse(stdout)).toEqual({ id: 8, prompt: "修改" });
       expect(performance.now() - sent).toBeLessThan(1000);
     } finally {
@@ -214,6 +289,67 @@ describe("MCP 2.0", () => {
       server.close();
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("auto-reconnects watch-events across a brief bridge reload and emits disconnect guidance when grace expires", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bridge-reload-"));
+    let firstRes: import("node:http").ServerResponse | undefined;
+    const server1 = createServer((req, res) => {
+      if (req.url !== "/events/stream" || req.headers.authorization !== "Bearer t1") { res.writeHead(401).end(); return; }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(": ready\n\n");
+      firstRes = res;
+    });
+    const server2 = createServer((req, res) => {
+      if (req.url !== "/events/stream" || req.headers.authorization !== "Bearer t2") { res.writeHead(401).end(); return; }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write('data: {"id":8,"prompt":"重载后消息"}\n\n');
+    });
+    try {
+      await new Promise<void>(resolve => server1.listen(0, "127.0.0.1", resolve));
+      await new Promise<void>(resolve => server2.listen(0, "127.0.0.1", resolve));
+      const { port: port1 } = server1.address() as { port: number };
+      const { port: port2 } = server2.address() as { port: number };
+      await writeFile(join(dir, "watch-events.mjs"), renderWatchEventsScript());
+      await writeFile(join(dir, "ai-bridge.json"), JSON.stringify({ port: port1, token: "t1", epoch: "e1" }));
+
+      const watchReload = promisify(execFile)(process.execPath, [join(dir, "watch-events.mjs"), "--timeout", "0", "--reconnect-grace", "5000"], { timeout: 6000 });
+      while (!firstRes) await new Promise(r => setTimeout(r, 20));
+      firstRes.write('event: bridge_stopped\ndata: {"type":"bridge_stopped","epoch":"e1","message":"Obsidian 插件正在重载"}\n\n');
+      firstRes.end();
+      await rm(join(dir, "ai-bridge.json"));
+      await new Promise(r => setTimeout(r, 120));
+      await writeFile(join(dir, "ai-bridge.json"), JSON.stringify({ port: port2, token: "t2", epoch: "e2" }));
+
+      const { stdout } = await watchReload;
+      expect(JSON.parse(stdout)).toEqual({ id: 8, prompt: "重载后消息" });
+
+      await rm(join(dir, "ai-bridge.json"));
+      const { stdout: stoppedOut } = await promisify(execFile)(process.execPath, [join(dir, "watch-events.mjs"), "--timeout", "0", "--reconnect-grace", "300"], { timeout: 4000 });
+      const notice = JSON.parse(stoppedOut) as { type: string; status: string; guidance: string };
+      expect(notice.type).toBe("bridge_stopped");
+      expect(notice.status).toBe("disconnected");
+      expect(notice.guidance).toContain("无需更换频道");
+      expect(notice.guidance).toContain("poll_obsidian_events()");
+    } finally {
+      server1.closeAllConnections();
+      server1.close();
+      server2.closeAllConnections();
+      server2.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves monotonic event IDs across seeded queues", () => {
+    let persisted = 0;
+    const q1 = new PromptQueue(() => true, seq => { persisted = seq; });
+    expect(q1.push(path, "一", null).id).toBe(1);
+    expect(q1.push(path, "二", null).id).toBe(2);
+    expect(persisted).toBe(2);
+
+    const q2 = new PromptQueue(() => true);
+    q2.seedSequence(persisted);
+    expect(q2.push(path, "三", null).id).toBe(3);
   });
 
   it("reanchors across line drift, rejects ambiguity and preserves changes made during preview", async () => {
@@ -315,17 +451,27 @@ describe("MCP 2.0", () => {
 });
 
 describe("AI workspace config & local MCP bridge", () => {
-  it("copies a single vault-specific handoff with the complete listen and edit cycle", async () => {
+  it("copies a concise vault-specific handoff while keeping detailed rules in MCP instructions and tool descriptions", async () => {
     const writeText = vi.fn(async (_text: string) => {});
     const notify = vi.fn();
     await copyExternalAiPrompt("协作库 A", { writeText }, notify);
     expect(writeText).toHaveBeenCalledTimes(1);
     const text = writeText.mock.calls[0][0];
-    expect(text).toMatch(/oldeng-team-core.*协作库 A.*poll_obsidian_events.*watch_obsidian_events.*后台.*poll_obsidian_events.*propose_note_edit.*Diff.*expected_sha256.*discard_local_change.*继续挂起监听。$/);
+    expect(text).toMatch(/oldeng-team-core.*协作库 A.*poll_obsidian_events.*watch_obsidian_events.*AGENTS\.md/);
+    expect(text.length).toBeLessThan(150);
     expect(text).not.toMatch(/[\r\n]/);
-    expect(text).toMatch(/主旨是什么.*对话中回答.*绝不修改笔记或调用 `propose_note_edit`.*仅当用户明确要求.*才优先调用 `propose_note_edit`/);
     expect(externalAiPrompt("协作库 B")).not.toContain("协作库 A");
     expect(notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("粘贴"));
+
+    const { ctx } = createMockAiContext();
+    const init = await handleAiMcpRequest(ctx, { jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    const instructions = (init?.result as { instructions?: string })?.instructions ?? "";
+    expect(instructions).toMatch(/主旨是什么.*reply_to_event.*行内回复.*绝不修改笔记.*widget_html.*仅当用户明确要求.*才优先调用 `propose_note_edit`/);
+    expect(instructions).toMatch(/expected_sha256.*discard_local_change/);
+    const replyTool = AI_BRIDGE_TOOLS.find(t => t.name === "reply_to_event");
+    const editTool = AI_BRIDGE_TOOLS.find(t => t.name === "propose_note_edit");
+    expect(replyTool?.description).toContain("--accent");
+    expect(editTool?.description).toContain("expected_sha256");
   });
 
   it("reports a rejected clipboard write without a success notice", async () => {

@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { parseArgs } from 'node:util';
 import { createDesktop, createReport, desktopOptions, listenLocal, pluginDir, until } from './e2e/desktop.mjs';
 import { fixtureEpub } from './e2e/epub-fixture.mjs';
+import { readerDrag, withBookAi } from './e2e/book-ai.mjs';
 
 const { values: options } = parseArgs({ options: desktopOptions });
 if (options.help) {
@@ -36,7 +37,7 @@ try {
   desktop.put('assets/islands.epub',fixtureEpub({extraChapters:4}));
   desktop.put(largePath,large);
   desktop.json('.team/assets-manifest.json', { version:1, files: { [path]: {sha256:hash(data), size:data.length, mime:'application/epub+zip',uploadedAt:new Date().toISOString(),uploadedBy:'fixture'} }, retired:{} });
-  const { evaluate, send } = await desktop.start({ aiBridgeEnabled:false, lazyAttachments:true, attachmentStorageProvider:'webdav', attachmentWebdavUrl:`${endpoint}/` });
+  const { evaluate, send } = await desktop.start({ aiBridgeEnabled:true, gitUsername:'Alice', lazyAttachments:true, attachmentStorageProvider:'webdav', attachmentWebdavUrl:`${endpoint}/` });
   assert.equal(await desktop.version(),'1.15.1');
   const q = selector => `document.querySelector(${JSON.stringify(selector)})`;
   const root = q('.tc-reader');
@@ -65,6 +66,80 @@ try {
     await report.test(id,fn,evidence);
     if (!report.data.cases.at(-1).pass) throw new Error(`Prerequisite failed: ${id}`);
   };
+  await run('epub-ai-turns-annotation-and-article-diff',()=>withBookAi(desktop,{evaluate,send,wait},async({tool,action,ask,reply})=>{
+    await open('群岛');await chapter('海岸');
+    const quote='岸边的灯塔照亮了远处的小船，水面上留下长长的倒影。';
+    const selectQuote=async()=>{
+      await evaluate(`(()=>{const t=[...${v}.querySelectorAll('p')].find(p=>p.textContent.includes('灯塔')).firstChild;
+        const r=document.createRange();r.setStart(t,t.data.indexOf('岸边'));r.setEnd(t,t.length);getSelection().removeAllRanges();getSelection().addRange(r)})()`);
+      await click('.tc-selection .tc-ask-ai');
+    };
+    const {stable,drag,firstTurn}=readerDrag({evaluate,send,wait});
+    await selectQuote();
+    const initial=await stable(), edge=await drag(-1200,-900);
+    assert.ok(Math.abs(edge.x)<1 && Math.abs(edge.y)<1);
+    await action('关闭');await wait(`!${q('.tc-book-ai')}`,'dragged panel closed');
+    await selectQuote();
+    assert.deepEqual(await stable(),initial,'fresh session returns to default position');
+    const moved=await drag(-80,-100);
+    assert.ok(Math.abs(initial.x-moved.x-80)<1 && Math.abs(initial.y-moved.y-100)<1);
+    const position=async()=>{const {x,y}=await stable();assert.equal(x,moved.x);assert.equal(y,moved.y);};
+    const first=await ask('这段话是怎样表现空间感的？');
+    await position();
+    assert.equal(first.path,'群岛.md');assert.equal(first.book.quote,quote);assert.equal(first.book.chapter,'海岸');
+    assert.equal(first.book.imagePath,undefined);
+    const thought='从岸边的灯塔到远处的小船，视线由近及远。';
+    await reply(first,thought);
+    await position();
+    await action('继续追问');
+    await position();
+    const second=await ask('水面上的倒影又有什么作用？');
+    assert.deepEqual(first.book,second.book);
+    await position();
+    const waiting=await drag(1000,900);
+    assert.ok(Math.abs(waiting.right)<1 && Math.abs(waiting.bottom)<1);
+    await reply(second,'**倒影将视线引回近处。**\n\n灯塔和小船之间的亮光落在水面上，让读者看见了它们之间的距离。',
+      '<svg viewBox="0 0 400 108"><rect width="400" height="108" rx="8" fill="#162f49"/><path fill="#244761" d="M0 71H400V108H0z"/><path fill="#ffe5a1" d="M47 70L52 26H65L70 70M48 23L58 10L69 23M321 65h40l-10 8h-22z"/><path d="M58 30L344 64 345 48Z" fill="#ffe39d" opacity="0.35"/><path stroke="#eac982" stroke-width="3" stroke-dasharray="21 8" d="M65 96L330 78M130 90L290 82"/></svg>');
+    await wait(`!!${q('.tc-book-ai iframe')}`, 'reader interactive widget');
+    const replied=await stable();
+    assert.ok(replied.y<waiting.y && Math.abs(replied.bottom)<1);
+    const placed=await drag(-70,-80);
+    assert.ok(Math.abs(placed.right-70)<1 && Math.abs(placed.bottom-80)<1);
+    try {
+      await evaluate(`${root}.style.width='580px'`);
+      await wait(`${root}.clientWidth===580`,'narrow AI pane');
+      const narrow=await stable();
+      assert.ok(narrow.x<placed.x && Math.abs(narrow.right)<1);
+      report.data.readerDrag={initial,edge,moved,waiting,replied,placed,narrow};
+    } finally { await evaluate(`${root}.style.removeProperty('width')`); }
+    await wait(`Math.abs(${q('.tc-book-ai')}.offsetLeft-${placed.x})<1`,'restore preferred position');
+    await stable();
+    await desktop.screenshot('desktop-v030-reader-ai');
+    await firstTurn();await wait(`!${q('.tc-book-ai iframe')} && ${q('.tc-book-ai .tc-ai-answer')}.textContent.includes('由近及远')`,'prior turn');
+    const previous=await stable();assert.equal(previous.x,placed.x);assert.equal(previous.y,placed.y);
+    await action('存为批注');
+    await wait(`!${q('.tc-book-ai')} && !!${q('.tc-highlight.tc-my-ink')}`,'EPUB saved highlight');
+    const annotation=desktop.path('私人笔记/读书批注/《群岛》- Alice.md');
+    const raw=readFileSync(annotation,'utf8');assert.ok(raw.includes(quote)&&raw.includes(thought)&&!raw.includes('引回近处'));
+    await button('批注');await button('从批注起草长文');
+    await evaluate(`${q('.team-core-book-form [name=requirements]')}.value='按意象归类'`);
+    await click('.tc-ai-organize');
+    await wait(`!!${q('.workspace-leaf.mod-active .tc-ai-card[data-stage=waiting]')}`, 'automatic draft prompt');
+    const [draft]=(await tool('poll_obsidian_events')).events;
+    assert.equal(draft.type,'note_prompt');assert.match(draft.prompt,/群岛\.md[\s\S]*按意象归类[\s\S]*propose_note_edit/);
+    const {content,sha256}=await tool('read_note',{path:draft.path});
+    assert.ok(content.includes('[[群岛]]') && content.includes(quote) && content.includes(thought));
+    const replacement=content.replace('## 海岸','## 海岸的光与影');
+    const result=tool('propose_note_edit',{event_id:draft.id,expected_sha256:sha256,replacement});
+    await wait(`!!${q('.tc-ai-accept')}`,'article diff');
+    assert.equal(readFileSync(desktop.path(draft.path),'utf8'),content);
+    await click('.tc-ai-accept');assert.ok((await result).accepted);
+    assert.equal(readFileSync(desktop.path(draft.path),'utf8'),replacement);
+    assert.equal(readFileSync(annotation,'utf8'),raw);
+    report.data.bookAi={book:first.path,turns:2,savedTurn:1,draft:draft.path,diffConfirmed:true};
+    await evaluate(`app.workspace.activeLeaf.detach()`);
+    await close();
+  }));
   await run('on-demand-epub-and-sanitized-current-chapter',async()=>{
     assert.equal(existsSync(desktop.path(path)),false);
     await open(); await chapter('海岸');

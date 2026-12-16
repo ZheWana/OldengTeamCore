@@ -62,6 +62,13 @@ class MemoryBinaryVault implements BinaryVault {
     this.files.delete(path);
   }
 
+  async rename(path: string, newPath: string): Promise<void> {
+    const bytes = this.files.get(path);
+    if (!bytes) throw new Error(`ENOENT: ${path}`);
+    this.files.set(newPath, bytes);
+    this.files.delete(path);
+  }
+
   async rmdir(path: string, recursive: boolean): Promise<void> {
     if (!recursive) return;
     const prefix = `${path}/`;

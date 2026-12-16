@@ -22,9 +22,9 @@ import { AGENTS_GUIDE_PATH, FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER, UN
 import { SerializedPluginData } from "./persistence";
 import { QuickAuthorModal } from "./quick-author-modal";
 import { LocalAiBridgeServer, type AiBridgeRuntimeInfo } from "./ai-bridge";
-import { captureSelection, conflict } from "./ai-events";
-import { AiPromptModal } from "./ui/ai-prompt-modal";
-import { FileDiffPreviewModal } from "./ui/local-changes-view";
+import { conflict } from "./ai-events";
+import { InlineAi, inlineAiField } from "./ui/inline-ai";
+import { renderInteractiveBlock } from "./ui/interactive-widget";
 import type { Editor } from "obsidian";
 import { AGENTS_MD_PATH, CLAUDE_MD_PATH, PROJECT_MCP_CONFIG_PATH, copyExternalAiPrompt, syncAiWorkspaceFiles } from "./ai-workspace";
 import { encodeClipperPairingCode, generateClipperToken } from "./clipper-bridge";
@@ -65,13 +65,14 @@ export default class TeamCorePlugin extends Plugin {
   private persistentData!: SerializedPluginData;
   private restartRequiredModalOpen = false;
   private aiBridge!: LocalAiBridgeServer;
-  private readonly aiPreviews = new Map<FileDiffPreviewModal, string>();
+  private inlineAi?: InlineAi;
   private inboxReceipts!: InboxReceipts;
   private books!: BookLibrary;
   private pullingQqInbox = false;
   private lastQqInboxPullAt = 0;
 
   async onload(): Promise<void> {
+    this.registerMarkdownCodeBlockProcessor("interactive-html", renderInteractiveBlock);
     if (Platform.isMobile) trackMobileKeyboard(this,window);
     const storedData: unknown = await this.loadData() as unknown;
     this.persistentData = new SerializedPluginData(storedData, (data) => this.saveData(data));
@@ -148,14 +149,11 @@ export default class TeamCorePlugin extends Plugin {
           if (view instanceof MarkdownView && view.file?.path === path && view.getMode() === "source" && view.editor.getValue() !== body.replace(/\r\n/g, "\n")) conflict("编辑器有未保存的修改，请稍后重试");
         }
       },
-      preview: (path, before, after, summary) => new Promise<boolean>(decide => {
-        const modal = new FileDiffPreviewModal(this.app, path, before, after, { summary, decide: accepted => {
-          this.aiPreviews.delete(modal);
-          decide(accepted);
-        } });
-        this.aiPreviews.set(modal, path);
-        modal.open();
-      }),
+      reply: (event, reply) => {
+        if (!this.inlineAi) throw new Error("请在桌面端使用行内协作");
+        return event.type === "book_prompt" ? this.inlineAi.replyBook(event, reply) : this.inlineAi.reply(event, reply);
+      },
+      preview: (...args) => this.inlineAi?.preview(...args) ?? Promise.resolve(false),
       triggerPrivateSync: async () => { await this.coordinator.syncPrivateNotes(); },
       refreshAuthorDisplays: () => this.refreshAuthorDisplays(),
       onAttachmentImported: (path) => {
@@ -165,6 +163,10 @@ export default class TeamCorePlugin extends Plugin {
     });
     const desktop = desktopTools(Platform);
     if (desktop) {
+      this.registerEditorExtension(inlineAiField);
+      this.inlineAi = new InlineAi(this.app, this.aiBridge);
+      this.registerEvent(this.app.workspace.on("layout-change", () => this.inlineAi?.checkViews()));
+      this.registerEvent(this.app.workspace.on("file-open", () => this.inlineAi?.checkViews()));
       this.addCommand({ id: "send-to-ai", name: "发送给 AI", editorCallback: (editor, view) => this.sendToAi(editor, view.file) });
       const copyLabel = "复制外部 AI 协作启动词";
       const canCopy = () => this.teamCoreSettings.aiBridgeEnabled && this.getAiBridgeRuntimeInfo().running;
@@ -185,6 +187,8 @@ export default class TeamCorePlugin extends Plugin {
       }));
       this.addCommand({ id: "clear-ai-queue", name: "清空 AI 队列", callback: () => {
         this.aiBridge.events.clear();
+        this.inlineAi?.closeReaders();
+        this.inlineAi?.reconcile(true, true, true);
         new Notice("已清空 AI 队列");
       } });
     }
@@ -229,9 +233,9 @@ export default class TeamCorePlugin extends Plugin {
     this.registerEvent(this.app.vault.on("modify",file=>recent.invalidate(file.path)));
     this.registerEvent(this.app.vault.on("rename",(file,old)=>{recent.invalidate(old);recent.invalidate(file.path);}));
     this.registerView(BOOKSHELF_VIEW_TYPE, (leaf) => new BookshelfView(leaf, this.books));
-    this.addChild(new BookCardBanners(this.app, this.books, reading));
+    this.addChild(new BookCardBanners(this.app, this.books, reading, this.inlineAi));
     annotationPreview(this,this.books.annotations);
-    this.registerView(READER_VIEW_TYPE, (leaf) => new BookReaderView(leaf, this.books, reading));
+    this.registerView(READER_VIEW_TYPE, (leaf) => new BookReaderView(leaf, this.books, reading, this.inlineAi));
     this.registerView(KANBAN_VIEW_TYPE, (leaf) => new TeamCoreKanbanView(leaf, {
       reading,
       onOpenAsMarkdown: async (targetLeaf) => this.openKanbanLeafAsMarkdown(targetLeaf),
@@ -389,7 +393,7 @@ export default class TeamCorePlugin extends Plugin {
     if (this.mobileSyncProgressOpenTimer !== undefined) window.clearTimeout(this.mobileSyncProgressOpenTimer);
     this.mobileSyncProgressOpenTimer = undefined;
     this.coordinator?.stop();
-    for (const modal of this.aiPreviews.keys()) modal.close();
+    this.inlineAi?.destroy();
     void this.aiBridge?.stop();
     document.querySelectorAll(".team-core-switch-kanban-action").forEach((el) => el.remove());
   }
@@ -407,20 +411,7 @@ export default class TeamCorePlugin extends Plugin {
     const path = file.path;
     if (!this.aiBridge.getRuntimeInfo().running) { new Notice("请先在设置中启用本地 AI 服务"); return; }
     if (isPrivatePath(path) && !this.teamCoreSettings.aiBridgeAllowPrivateNotes) { new Notice("未授权 AI 访问私人笔记"); return; }
-    const selection = captureSelection(editor);
-    const modal = new AiPromptModal(this.app, file, prompt => {
-      if (file.path !== path || this.app.vault.getAbstractFileByPath(path) !== file) conflict();
-      const { id, delivered } = this.aiBridge.enqueue(path, prompt, selection);
-      if (delivered) { new Notice("已送达 AI"); return; }
-      const message = createFragment();
-      message.createSpan({ text: `已加入 AI 队列（#${id}） ` });
-      message.createEl("button", { text: "复制指针" }).onclick = () => {
-        void navigator.clipboard.writeText(`oldeng-team-core: poll_obsidian_events(after_id=${id - 1}, unread_only=false, mark_consumed=false) #${id}`).then(() => new Notice("已复制指针"));
-      };
-      new Notice(message, 9000);
-    });
-    modal.setTitle(selection ? "发送选区给 AI" : "发送整篇笔记给 AI");
-    modal.open();
+    this.inlineAi?.compose(editor, file);
   }
 
   getAiBridgeRuntimeInfo(): AiBridgeRuntimeInfo {
@@ -430,9 +421,7 @@ export default class TeamCorePlugin extends Plugin {
   async syncAiBridgeState(): Promise<void> {
     if (!this.aiBridge) return;
     const settings = this.teamCoreSettings;
-    for (const [modal, path] of this.aiPreviews) {
-      if (!settings.aiBridgeEnabled || !settings.aiBridgeAllowWrite || (isPrivatePath(path) && !settings.aiBridgeAllowPrivateNotes)) modal.close();
-    }
+    this.inlineAi?.reconcile(settings.aiBridgeEnabled, settings.aiBridgeAllowWrite, settings.aiBridgeAllowPrivateNotes);
     if (desktopTools(Platform) && this.teamCoreSettings.aiBridgeEnabled) {
       try {
         await this.aiBridge.start();

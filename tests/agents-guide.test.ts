@@ -76,7 +76,7 @@ describe("AGENTS.md local synthesis and team rules source", () => {
     expect(next.endsWith("我的个人补充\n")).toBe(true);
     const managed = next.split("如何与 Obsidian 实时协作")[1].split(AGENTS_MANAGED_END)[0];
     expect(managed).toMatch(/poll_obsidian_events[\s\S]*watch_obsidian_events.*后台非阻塞.*唤醒.*poll_obsidian_events.*再挂起监听/);
-    expect(managed).toMatch(/纯问答.*总结、解释或讨论.*对话中回答.*绝不修改笔记或调用 `propose_note_edit`/);
+    expect(managed).toMatch(/纯问答.*总结、解释、讨论或绘图演示.*reply_to_event.*行内回复.*绝不修改笔记.*widget_html.*零外链.*--accent/);
     expect(managed).toMatch(/仅当用户明确要求修改、润色、改写或补充笔记内容.*才优先调用 `propose_note_edit`.*Diff.*确认/);
     for (const key of ["start_line", "end_line", "heading", "sha256", "expected_sha256", "truncated", "next_offset", "discard_local_change", "get_note_history", "read_note_revision"]) {
       expect(managed).toContain(key);

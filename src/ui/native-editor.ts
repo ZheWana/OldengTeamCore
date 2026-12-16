@@ -113,7 +113,7 @@ export function mountNativeMarkdownEditor(
     destroy(): void {
       if (destroyed) return;
       destroyed = true;
-      if (workspaceWithActive.activeEditor === controller && prevActiveEditor !== undefined) {
+      if (workspaceWithActive.activeEditor === controller) {
         workspaceWithActive.activeEditor = prevActiveEditor;
       }
       try { instance?.unload(); } catch { /* ignore */ }

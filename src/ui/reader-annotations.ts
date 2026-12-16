@@ -4,6 +4,7 @@ import { normalizedRect, positionRect, type PdfReader } from "../pdf-reader";
 import type { EpubChapter } from "../epub-reader";
 import type { BookLibrary } from "../book-library";
 import { BookArticleModal } from "./book-article-modal";
+import type { BookAi } from "./book-ai-panel";
 import { thoughtEditor } from "./thought-editor";
 import { isPrivatePath } from "../vault";
 import { groupNotes, peerThreads, threadKey } from "../book-annotations";
@@ -94,7 +95,7 @@ export class ReaderAnnotations extends Component {
   private timer?: number;
 
   constructor(private app: App, private library: BookLibrary, private root: HTMLElement, top: HTMLElement,
-    private jump: (note: Annotation) => Promise<void>, private hideTools: () => void) {
+    private jump: (note: Annotation) => Promise<void>, private hideTools: () => void, private ai?: BookAi) {
     super();
     this.service = library.annotations;
     this.bar = root.createDiv({cls:"tc-selection",attr:{role:"toolbar","aria-label":"选区操作"}});
@@ -108,6 +109,7 @@ export class ReaderAnnotations extends Component {
     const changed = (path: string) => {
       if (!this.book || !path.endsWith(".md")) return;
       const file = app.vault.getFileByPath(path);
+      if (path === this.book.path && !file) this.ai?.closeBook(root);
       if (!this.collection.sources.some(s=>s.path===path) && (!file || app.metadataCache.getFileCache(file)?.frontmatter?.type !== "book-annotation")) return;
       window.clearTimeout(this.timer);
       this.timer = window.setTimeout(()=>void this.refresh().catch(errorNotice),100);
@@ -115,10 +117,11 @@ export class ReaderAnnotations extends Component {
     this.registerEvent(app.metadataCache.on("changed",file=>changed(file.path)));
     this.registerEvent(app.vault.on("delete",file=>changed(file.path)));
     this.registerEvent(app.vault.on("rename",(file,old)=>{changed(old); changed(file.path);}));
-    this.register(()=>{window.clearTimeout(this.timer); this.serial++; this.chapters = []; this.close();});
+    this.register(()=>{window.clearTimeout(this.timer); this.serial++; this.chapters = []; this.ai?.closeBook(root); this.close();});
   }
 
   bind(book?: AnnotationBook): void {
+    this.ai?.closeBook(this.root);
     this.close();
     this.book = book;
     this.serial++;
@@ -130,6 +133,7 @@ export class ReaderAnnotations extends Component {
   }
 
   moved(book: AnnotationBook): void {
+    this.ai?.closeBook(this.root);
     this.book = book;
     void this.refresh().catch(errorNotice);
   }
@@ -282,6 +286,7 @@ export class ReaderAnnotations extends Component {
       el.addClass(`tc-ink-${color}`);
     });
     button(bar,"写想法",()=>{clear(); this.form(excerpt);},"pencil");
+    if (this.ai?.running) button(bar,"问 AI",()=>{clear(); void this.ask(excerpt).catch(errorNotice);}).addClass("tc-ask-ai");
     button(bar,"复制",()=>{void navigator.clipboard.writeText(quote).then(clear).catch(errorNotice);},"copy");
     bar.hidden = false;
     // Native selection actions occupy the space above the text on mobile.
@@ -383,7 +388,7 @@ export class ReaderAnnotations extends Component {
     filter.setText("仅看想法");
     filter.setAttr("aria-pressed",String(this.thoughtsOnly));
     button(tools,"从批注起草长文",()=>{
-      const modal = new BookArticleModal(this.app,this.library,book,true);
+      const modal = new BookArticleModal(this.app,this.library,book,true,this.ai);
       modal.onClose = this.pauseForModal();
       modal.open();
     }).setText("起草长文");
@@ -432,6 +437,45 @@ export class ReaderAnnotations extends Component {
     list.scrollTop = current?.offsetTop ?? previousScroll;
   }
 
+  private async ask(excerpt: Excerpt, crop?: Promise<Blob | undefined>): Promise<void> {
+    const book = this.book, ai = this.ai;
+    if (!book || !ai) return;
+    const editor = this.editor;
+    ai.checkBookAccess(book.path);
+    const image = await crop;
+    if (this.book !== book || this.editor !== editor || !this.root.isConnected) return;
+    if (excerpt.kind === "pdf-rect" && !image) throw new Error("截图未生成，请重新框选");
+    const shared = this.collection.sources.some(s => s.author === this.service.author && s.scope === "public");
+    const author = this.service.author;
+    const current = () => this.book === book && this.service.book(book.path)?.ebook === book.ebook;
+    if (!current()) throw new Error("电子书绑定已变更，请重新打开书籍");
+    // A reader may already have typed a thought in the rectangle form. Keep
+    // it local and restore it on dismissal, independent of the AI prompt.
+    let suspended = false;
+    await ai.askBook({
+      host: this.root, image, shared,
+      onClose: () => {
+        if (suspended && this.book === book && this.editor === editor) this.drawer.hidden = false;
+      },
+      context: { bookPath: book.path, title: book.title, quote: excerpt.quote, chapter: excerpt.chapter, page: excerpt.kind ? excerpt.page : undefined },
+      save: async markdown => {
+        if (this.busy || !current() || author !== this.service.author) throw new Error("书籍或批注状态已变更，请重试");
+        this.busy = true;
+        try {
+          await this.service.add(book, excerpt, image ? "blue" : "yellow", markdown, image, shared);
+          if (book === this.book) await this.refresh().catch(errorNotice);
+        } finally { this.busy = false; }
+      }
+    });
+    if (this.book !== book || this.editor !== editor || !this.root.querySelector(".tc-book-ai:not(.is-closing)")) return;
+    this.hideTools();
+    this.root.removeClass("is-immersive");
+    if (editor?.state.doc.length) {
+      suspended = true;
+      this.drawer.hidden = true;
+    } else this.close();
+  }
+
   private form(excerpt: Excerpt, note?: Note): void {
     const selection = this.root.ownerDocument.getSelection();
     if (this.root.contains(selection?.anchorNode ?? null)) selection?.removeAllRanges();
@@ -454,6 +498,7 @@ export class ReaderAnnotations extends Component {
     const hint = footer.createDiv({cls:"tc-compose-hint",text:shared ? "团队可见" : "仅自己可见"});
     hint.createEl("small",{text:"Enter 保存 · Shift+Enter 换行"});
     const actions = footer.createDiv({cls:"team-core-book-actions"});
+    if (crop && this.ai?.running) button(actions,"问 AI",()=>void this.ask(excerpt,crop).catch(errorNotice)).addClass("tc-ask-ai");
     button(actions,"取消",()=>this.show());
     button(actions,"保存想法",()=>save(editor.state.doc.toString())).addClass("mod-cta");
   }

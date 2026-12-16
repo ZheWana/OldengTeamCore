@@ -7,6 +7,7 @@ import { parseArgs } from 'node:util';
 import { createDesktop, createReport, desktopOptions, listenLocal, pluginDir, until } from './e2e/desktop.mjs';
 import { fixturePdf } from './e2e/pdf-fixture.mjs';
 import { pdfComfort } from './e2e/pdf-comfort.mjs';
+import { withBookAi } from './e2e/book-ai.mjs';
 
 const {values:options}=parseArgs({options:desktopOptions});
 if(options.help){console.log('npm run e2e:pdf -- --allow-desktop [--screenshots] [--report NEW_JSON]');process.exit(0);}
@@ -46,10 +47,10 @@ try {
   const evidence=async()=>({requests,notices:await desktop.notices(),view:await evaluate(`({type:app.workspace.activeLeaf.view.getViewType(),status:${status}?.textContent,viewport:${v}?.innerHTML.slice(0,850),drawer:${d}?.textContent,canvases:document.querySelectorAll('.tc-pdf-page canvas').length})`)});
   const run=async(name,test)=>{await report.test(name,test,evidence);if(!report.data.cases.at(-1).pass){await desktop.screenshot('pdf-failure');throw new Error(`Prerequisite failed: ${name}`);}};
   const line=words=>`[...${page(2)}.querySelectorAll('.tc-pdf-text span')].find(s=>s.textContent.startsWith('${words}'))`;
-  const select=async words=>{
+  const select=async (words,ai=false)=>{
     await evaluate(`(()=>{const t=${line(words)}.firstChild,r=document.createRange();r.setStart(t,0);r.setEnd(t,t.length);getSelection().removeAllRanges();getSelection().addRange(r)})()`);
     await wait(`!${q('.tc-selection')}.hidden`,'text selection');
-    assert.equal(await evaluate(`${q('.tc-selection')}.querySelectorAll('button').length`),6);
+    assert.equal(await evaluate(`${q('.tc-selection')}.querySelectorAll('button').length`),ai?7:6);
   };
   const save=async text=>{
     await wait(`!!${d}.querySelector('.cm-content')`,'thought form');
@@ -188,6 +189,45 @@ try {
     await evaluate(`(()=>{const input=${q('.tc-book-search input')};input.value='The tide';input.dispatchEvent(new Event('input'))})()`);
     await click('.tc-book-hit[data-index="0"]');await ready(1);
     await btn('进度');await click('.tc-reader-return');await ready(3);await btn('进度');
+  });
+  await run('pdf-ai-local-crop-and-text-annotation',async()=>{
+    await evaluate(`(async()=>{const p=app.plugins.plugins['team-core'];p.teamCoreSettings.aiBridgeEnabled=true;await p.syncAiBridgeState();return true})()`);
+    await withBookAi(desktop,{evaluate,send,wait},async({action,ask,reply})=>{
+      await ready(3);await btn('框选批注');
+      const b=await evaluate(`${page(3)}.getBoundingClientRect().toJSON()`);
+      for(const [type,x,y] of [['mousePressed',.29,.12],['mouseMoved',.64,.32],['mouseReleased',.64,.32]]) {
+        await send('Input.dispatchMouseEvent',{type,x:b.x+x*b.width,y:b.y+y*b.height,button:'left',buttons:type==='mouseReleased'?0:1,clickCount:1});
+      }
+      await wait(`!!${d}.querySelector('.cm-content')`,'rectangle form');
+      await evaluate(`${d}.querySelector('.cm-content').focus()`);
+      await send('Input.insertText',{text:'尚未保存的个人想法'});
+      await click('.tc-compose-footer .tc-ask-ai');
+      await wait(`${q('.tc-book-ai-quote img')}?.naturalWidth>10`,'reader crop preview');
+      const crop=await ask('解释框选区域。');
+      assert.equal(crop.path,card);assert.equal(crop.book.page,3);
+      assert.ok(!JSON.stringify(crop).includes('尚未保存的个人想法'));
+      const png=crop.book.imagePath;
+      assert.match(png.replaceAll('\\','/'),/\/ai-clips\/[0-9a-f]{64}\.png$/);
+      const bytes=readFileSync(png), digest=createHash('sha256').update(bytes).digest('hex');
+      assert.equal(png.replaceAll('\\','/'),desktop.path(`${pluginDir}/ai-clips/${digest}.png`).replaceAll('\\','/'));
+      assert.equal(bytes.toString('hex',0,8),'89504e470d0a1a0a');
+      await reply(crop,'这是对扫描图的解读。');await action('存为批注');
+      await wait(`!${q('.tc-book-ai')}`,'saved crop');
+      await wait(`!${d}.hidden && ${d}.querySelector('.cm-content')?.textContent==='尚未保存的个人想法'`,'unsent thought restored');
+      await btn('关闭批注');
+      await until(()=>!existsSync(png),'clean local AI clip');
+      const stored=`私人笔记/读书批注/assets/${digest}.png`;
+      assert.ok(readFileSync(desktop.path(stored)).equals(bytes));
+      assert.ok(read(priv).includes(stored) && read(priv).includes('这是对扫描图的解读。') && !read(priv).includes('ai-clips'));
+      await btn('上一页');await ready(2);await select('The tide',true);await click('.tc-selection .tc-ask-ai');
+      const text=await ask('解释潮汐。');
+      assert.equal(text.path,card);assert.equal(text.book.page,2);assert.match(text.book.quote,/^The tide/);assert.equal(text.book.imagePath,undefined);
+      await reply(text,'海面周期性升降。');await action('存为批注');
+      await wait(`!${q('.tc-book-ai')}`,'saved text');
+      assert.ok(read(priv).includes('海面周期性升降。'));assert.equal(read(peer),teammate);
+      report.data.bookAi={clipSha256:digest,cleaned:true,quote:text.book.quote};
+      await btn('下一页');await ready(3);
+    });
   });
   await run('mobile-390-alignment-and-team-bottom-sheet',async()=>{
     try {

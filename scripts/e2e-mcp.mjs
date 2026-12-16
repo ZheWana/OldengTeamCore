@@ -95,7 +95,7 @@ try {
     assert.ok(result.title.includes('复制外部 AI 协作启动词'));
     assert.equal(result.writes.length,1);
     assert.ok(result.writes[0].includes(result.name));
-    assert.match(result.writes[0],/poll_obsidian_events.*watch_obsidian_events.*propose_note_edit.*expected_sha256.*discard_local_change/);
+    assert.match(result.writes[0],/poll_obsidian_events.*watch_obsidian_events.*AGENTS\.md/);
   });
   await report.test('http-bridge-auth-jsonrpc-cors-and-body-boundaries', async () => {
     const state = JSON.parse(readText('.obsidian/plugins/team-core/ai-bridge.json'));
@@ -159,8 +159,8 @@ try {
   });
   await run('stdio-handshake-and-tool-contract', async () => {
     const names = mcp.tools.map(tool => tool.name);
-    assert.equal(names.length, 24);
-    assert.equal(new Set(names).size, 24);
+    assert.equal(names.length, 25);
+    assert.equal(new Set(names).size, 25);
     assert.ok(mcp.tools.every(t => typeof t.annotations?.readOnlyHint === 'boolean'));
     for (const [name, required] of [
       ['move_note', ['source_path', 'target_path']],
@@ -344,25 +344,60 @@ try {
     assert.equal(readText('Public/Escape.md'), null);
   }, [modeTarget, moveSource, moveTarget, trashTarget, 'assets/tc-sha256-' + hash + '.png']);
   const editor = '.team-core-ai-prompt .cm-editor .cm-content[contenteditable=true]';
-  const focused = () => until(() => evaluate(`document.activeElement.matches('${editor}')`), 'native AI editor autofocus');
+  const focused = async () => {
+    try { await until(() => evaluate(`document.activeElement.matches('${editor}')`), 'native AI editor autofocus'); }
+    catch (e) {
+      console.error('focus diagnostic',await evaluate(`(()=>{const leaf=app.workspace.activeLeaf, v=leaf.view;return {file:v.file?.path,active:document.activeElement?.className,stage:document.querySelector('.tc-ai-card')?.dataset.stage,notice:document.querySelector('.notice-container')?.innerText,editor:app.workspace.activeEditor?.editor===v.editor,cards:app.plugins.plugins['team-core'].inlineAi.cards.size,focused:v.editor.hasFocus()}})()`));
+      throw e;
+    }
+  };
   const enter = async (shift = false) => {
     const key = { key:'Enter', code:'Enter', windowsVirtualKeyCode:13, nativeVirtualKeyCode:13, modifiers:shift ? 8 : 0 };
     await send('Input.dispatchKeyEvent', { type:'rawKeyDown', ...key });
     await send('Input.dispatchKeyEvent', { type:'keyUp', ...key });
   };
-  await run('mcp-2-editor-sse-replay-diff-and-optimistic-lock', async () => {
+  const note = '正弦函数.md';
+  const waveText = '# 正弦函数与周期\n\n在振幅固定时，频率决定了单位区间内的振荡次数。\n\n频率越高，波形就越密。\n\n## 观察与思考\n\n保持振幅不变，比较不同频率下的波峰间距。\n';
+  const selected = '频率越高，波形就越密。';
+  const replacement = '频率越高，周期就越短。\n例如，频率加倍时，相邻波峰的距离减半。';
+  const settled = () => until(()=>evaluate(`!!document.querySelector('.workspace-leaf.mod-active .tc-ai-card:not(.is-entering):not(.is-closing)')`),'card entrance finished');
+  const dismissed = () => until(()=>evaluate(`!document.querySelector('.workspace-leaf.mod-active .tc-ai-card') && !app.plugins.plugins['team-core'].inlineAi.cards.has(app.workspace.activeLeaf.view.editor.cm)`),'card and decorations cleared');
+  const dragCurve = async () => {
+    try {
+      await until(()=>evaluate(`window.tcCurve?.w>50 && tcFrame.clientHeight>tcCurve.y+8 && tcFrame.style.getPropertyValue('--tc-frame-height')`),'iframe resize covers slider');
+    } catch (error) {
+      console.error('iframe diagnostic',await evaluate(`[...document.querySelectorAll('.tc-ai-frame')].map(f=>({curve:window.tcCurve,height:f.clientHeight,style:f.style.cssText,parent:f.parentElement.className,src:f.srcdoc.slice(-180)}))`));
+      throw error;
+    }
+    await evaluate(`new Promise(resolve=>{tcFrame.scrollIntoView({block:'center',behavior:'instant'}); requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true)))})`);
+    const point=await evaluate(`(()=>{const r=tcFrame.getBoundingClientRect();return {...tcCurve,left:r.left,top:r.top,sandbox:tcFrame.getAttribute('sandbox')}})()`);
+    assert.equal(point.sandbox,'allow-scripts');
+    assert.equal(point.k,2,'freshly rendered curve');
+    assert.ok(await evaluate(`(()=>{const r=tcFrame.getBoundingClientRect();return document.elementFromPoint(r.x+tcCurve.x+tcCurve.w/2,r.y+tcCurve.y)===tcFrame})()`), JSON.stringify(point));
+    assert.ok(point.w>50 && point.top+point.y>0);
+    const mouse=async(type,fraction,buttons)=>send('Input.dispatchMouseEvent',{type,button:'left',buttons,x:point.left+point.x+fraction*point.w,y:point.top+point.y,clickCount:1});
+    await mouse('mouseMoved',.21,0);
+    await mouse('mousePressed',.21,1);
+    for(const fraction of [.28,.39,.47,.56,.62]) await mouse('mouseMoved',fraction,1);
+    await mouse('mouseReleased',.62,0);
+    await until(()=>evaluate(`tcCurve.k>3 && tcCurve.sample!==${JSON.stringify(point.sample)}`),'slider updates SVG');
+    return {before:point.k,after:await evaluate('tcCurve.k'),sandbox:point.sandbox};
+  };
+  let widgetHtml;
+  await run('inline-ai-editor-sse-reply-diff-and-optimistic-lock', async () => {
     const plugin = `app.plugins.plugins['team-core']`;
+    await evaluate(`(async()=>{await app.vault.create(${JSON.stringify(note)},${JSON.stringify(waveText)});return true})()`);
     const { command } = await tool('watch_obsidian_events', {});
-    const script = /^node "(.+watch-events\.mjs)" --after-id 0 --timeout 0$/.exec(command)?.[1];
+    const script = /^node "(.+watch-events\.mjs)" --timeout 0$/.exec(command)?.[1];
     assert.ok(script && existsSync(script));
-    const wake = promisify(execFile)(process.execPath, [script, '--after-id', '0', '--timeout', '10'], {timeout: 12000}).catch(e=>({error:e.message}));
+    const wake = promisify(execFile)(process.execPath, [script, '--timeout', '10'], {timeout: 12000}).catch(e=>({error:e.message}));
     await until(()=>evaluate(`${plugin}.aiBridge.streams.size===1`),'authenticated event stream');
-    await evaluate(`(async()=>{const leaf=app.workspace.getLeaf(true);await leaf.openFile(app.vault.getAbstractFileByPath('Start.md'),{state:{mode:'source'}});leaf.view.editor.setSelection({line:0,ch:2},{line:0,ch:9});return app.commands.executeCommandById('team-core:send-to-ai')})()`);
+    await evaluate(`(async()=>{const leaf=app.workspace.getLeaf(true);await leaf.openFile(app.vault.getAbstractFileByPath(${JSON.stringify(note)}),{state:{mode:'source'}});leaf.view.editor.setSelection({line:4,ch:0},{line:4,ch:${selected.length}});return app.commands.executeCommandById('team-core:send-to-ai')})()`);
     await focused();
-    await send('Input.insertText', { text:'**改标题**' });
+    await send('Input.insertText', { text:'**解释频率**' });
     await until(()=>evaluate(`!!document.querySelector('${editor} .cm-strong')`),'Markdown emphasis highlighted');
     await enter(true);
-    await send('Input.insertText', { text:'保留正文' });
+    await send('Input.insertText', { text:'画一条可调节的曲线' });
     await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true,bubbles:true,cancelable:true}))`);
     assert.equal((await tool('poll_obsidian_events',{mark_consumed:false})).count,0);
     await focused();
@@ -372,34 +407,138 @@ try {
     report.data.wakeMs=Math.round(performance.now()-start);
     assert.ok(result.stdout,result.error);
     const event=JSON.parse(result.stdout);
-    assert.equal(event.prompt,'**改标题**\n保留正文');
-    assert.equal(event.selection.text,'Fixture');
+    assert.equal(event.prompt,'**解释频率**\n画一条可调节的曲线');
+    assert.equal(event.selection.text,selected);
     assert.equal((await tool('poll_obsidian_events',{})).events[0].id,event.id);
     assert.equal((await tool('poll_obsidian_events',{})).count,0);
-    const {sha256}=await tool('read_note',{path:'Start.md',start_line:1,end_line:1});
+    assert.ok(await evaluate(`!!document.querySelector('.cm-content > .tc-ai-card[data-stage=waiting]')`));
+    const html = `<style>main{padding:16px;border:1px solid var(--border);border-radius:10px}header,label{display:flex;align-items:center;gap:12px;justify-content:space-between}label{color:var(--muted)}input{flex:1}output{color:var(--accent);font-weight:bold}svg{width:100%;height:175px;display:block}</style>
+      <main><header><b>正弦波 · 振幅与频率</b><output></output></header>
+      <svg viewBox="0 0 560 176"><defs><pattern id="grid" width="35" height="22" patternUnits="userSpaceOnUse"><path d="M35 0H0V22" stroke="var(--border)" fill="none"/></pattern></defs><rect width="560" height="176" fill="url(#grid)"/><path d="M0 88H560" stroke="var(--muted)"/><path id="curve" fill="none" stroke="var(--accent)" stroke-width="3"/></svg>
+      <label>频率 k<input type="range" min="1" max="6" step="0.1" value="2"></label></main>
+      <script>const input=document.querySelector('input');function draw(){const k=Number(input.value);const d=Array.from({length:561},(_,x)=>(x?'L':'M')+x+' '+(88-68*Math.sin(k*x*Math.PI/280))).join(' ');document.querySelector('#curve').setAttribute('d',d);document.querySelector('output').textContent='k = '+k.toFixed(1);const r=input.getBoundingClientRect();parent.postMessage({type:'fixture-curve',k,y:r.y+r.height/2,x:r.x,w:r.width,sample:d.slice(0,100)},'*')}input.oninput=draw;new ResizeObserver(draw).observe(input);draw()</script>`;
+    widgetHtml = html;
+    // Obsidian keeps a hidden Live Preview DOM when switching to reading mode.
+    await evaluate(`(()=>{
+      const curves=new WeakMap();
+      Object.defineProperty(window,'tcFrame',{get:()=>[...document.querySelectorAll('.workspace-leaf.mod-active .tc-ai-frame')].find(f=>f.clientHeight>0)});
+      Object.defineProperty(window,'tcCurve',{get:()=>curves.get(window.tcFrame)});
+      window.addEventListener('message',e=>{
+        if(e.data?.type!=='fixture-curve')return;
+        const frame=[...document.querySelectorAll('.tc-ai-frame')].find(f=>e.source===f.contentWindow);
+        if(frame)curves.set(frame,e.data);
+      });
+      return true;
+    })()`);
+    await tool('reply_to_event',{event_id:event.id,message:'**频率如何改变波形？** 拖动滑块，观察同一区间内的波峰数量。',widget_title:'频率演示',widget_html:html});
+    await until(()=>evaluate(`!!window.tcCurve && !!document.querySelector('.tc-ai-answer strong')`),'interactive response');
+    await settled();
+    report.data.curve=await dragCurve();
+    if(options.screenshots) await until(()=>evaluate(`!document.querySelector('.notice')`),'startup notice dismissed');
+    await desktop.screenshot('desktop-v030-inline-widget');
+    const askAgain = () => evaluate(`[...document.querySelectorAll('.tc-ai-actions button')].find(b=>b.textContent==='继续追问').click();true`);
+    const switchTurn = index => evaluate(`document.querySelectorAll('.tc-ai-head .tc-ai-turns button')[${index-1}].click();true`);
+    await askAgain();
+    await focused();
+    assert.equal(await evaluate(`document.querySelector('.tc-ai-history-pane iframe')===tcFrame && tcCurve.k`),report.data.curve.after);
+    await send('Input.insertText',{text:'用三个要点概括频率和周期的关系'});
+    await enter();
+    const [second]=(await tool('poll_obsidian_events',{})).events;
+    await tool('reply_to_event',{event_id:second.id,message:'**频率与周期**\n\n1. 频率是单位时间内的振荡次数。\n2. 周期是完成一次振荡所用的时间。\n3. 频率加倍，周期减半。'});
+    await until(()=>evaluate(`document.querySelectorAll('.tc-ai-answer li').length===3 && document.querySelector('.tc-ai-turns .is-active')?.textContent==='2'`),'second answer selected');
+    await switchTurn(1);
+    await until(()=>evaluate(`!!window.tcCurve && document.querySelector('.tc-ai-id').textContent==='#${event.id}'`),'restore first turn and live widget');
+    await switchTurn(2);
+    await until(()=>evaluate(`!window.tcFrame && document.querySelectorAll('.tc-ai-answer li').length===3`),'restore second answer');
+    await askAgain();
+    await focused();
+    await send('Input.insertText',{text:'请把选中的句子改写成具体的例子'});
+    await evaluate(`window.tcDraftEditor=document.activeElement;true`);
+    await switchTurn(1);
+    await until(()=>evaluate(`!!document.querySelector('.tc-ai-history-pane iframe') && !!window.tcCurve`),'compare earlier widget while composing');
+    await switchTurn(2);
+    await until(()=>evaluate(`document.querySelectorAll('.tc-ai-history-pane li').length===3 && !document.querySelector('.tc-ai-card.is-morphing')`),'compare second answer while composing');
+    const toggle = () => evaluate(`document.querySelector('.tc-ai-history-toggle').click();document.querySelector('.tc-ai-history-pane').hidden`);
+    assert.equal(await toggle(),true);
+    assert.equal(await toggle(),false);
+    report.data.followUp=await evaluate(`(()=>{const card=document.querySelector('.tc-ai-card');return {turns:[...card.querySelectorAll('.tc-ai-turns button')].map(el=>el.textContent),active:card.querySelector('.tc-ai-turns .is-active').textContent,sameEditor:document.activeElement===window.tcDraftEditor,draft:window.tcDraftEditor.textContent,referenceItems:card.querySelectorAll('.tc-ai-history-pane li').length}})()`);
+    assert.deepEqual(report.data.followUp,{turns:['1','2'],active:'2',sameEditor:true,draft:'请把选中的句子改写成具体的例子',referenceItems:3});
+    if(options.screenshots) {
+      await until(()=>evaluate(`!document.querySelector('.tc-ai-card.is-morphing')`),'reference expanded');
+      await evaluate(`document.querySelector('.tc-ai-card').scrollIntoView({block:'center',behavior:'instant'});true`);
+      await desktop.screenshot('desktop-v030-inline-history');
+    }
+    await send('Input.insertText',{text:'。'});
+    await enter();
+    const follow=(await tool('poll_obsidian_events',{})).events[0];
+    assert.equal(follow.prompt,'请把选中的句子改写成具体的例子。');
+    assert.equal(follow.selection.text,selected);
+    assert.notEqual(follow.id,event.id);
+    const {sha256}=await tool('read_note',{path:note,start_line:1,end_line:1});
     for (const decision of ['拒绝','接受']) {
-      const pending=tool('propose_note_edit',{event_id:event.id,replacement:'Changed',expected_sha256:sha256});
-      const button=`[...document.querySelectorAll('.team-core-lc-preview-modal button')].find(el=>el.textContent==='${decision}')`;
+      const pending=tool('propose_note_edit',{event_id:follow.id,replacement,summary:'用频率加倍的例子说明周期与波峰间距的变化。',expected_sha256:sha256});
+      const button=`document.querySelector('.tc-ai-${decision==='拒绝'?'reject':'accept'}')`;
       await until(()=>evaluate(`Boolean(${button})`),'AI diff '+decision);
-      assert.equal(readText('Start.md'),'# Fixture\n');
+      assert.equal(readText(note),waveText);
+      await settled();
+      const diff = await evaluate(`(()=>{const values=s=>[...document.querySelectorAll(s)].map(el=>el.textContent);return {stats:values('.tc-ai-count'),removed:values('.tc-ai-row.is-removed .tc-ai-code'),added:values('.tc-ai-row.is-added .tc-ai-code'),signs:values('.tc-ai-row:is(.is-removed,.is-added) .tc-ai-sign'),changes:values('.tc-ai-change'),selected:app.workspace.activeLeaf.view.editor.getSelection(),marked:!!document.querySelector('.tc-ai-removed') && !document.querySelector('.modal')}})()`);
+      assert.deepEqual(diff.stats,['+2','-1']);
+      assert.deepEqual(diff.signs,['-','+','+']);
+      assert.deepEqual(diff.removed,[selected]);
+      assert.equal(diff.added.join('\n'),replacement);
+      assert.ok(diff.marked && !diff.selected && diff.changes.includes('周期'));
+      report.data.diff=diff;
+      if(decision==='接受') await desktop.screenshot('desktop-v030-inline-diff');
       await evaluate(`${button}.click();true`);
       assert.equal((await pending).accepted,decision==='接受');
+      await dismissed();
     }
-    await tool('write_note',{path:'Start.md',content:'stale',expected_sha256:sha256},/conflict/);
-    assert.equal(readText('Start.md'),'# Changed\n');
-    await evaluate(`app.workspace.activeLeaf.view.editor.setCursor({line:0,ch:0});app.commands.executeCommandById('team-core:send-to-ai')`);
+    await tool('write_note',{path:note,content:'stale',expected_sha256:sha256},/conflict/);
+    assert.equal(readText(note),waveText.replace(selected,replacement));
+    await until(()=>evaluate(`app.workspace.activeLeaf.view.editor.getValue()===${JSON.stringify(waveText.replace(selected,replacement))}`),'editor received accepted edit');
+    await evaluate(`app.workspace.activeLeaf.view.editor.setCursor({line:0,ch:0});true`);
+    assert.equal(await evaluate(`app.commands.executeCommandById('team-core:send-to-ai')`),true,'repeat send after accepting a proposal');
     await focused();
     await send('Input.insertText', { text:'整篇修改' });
     await enter();
-    await until(()=>evaluate(`Array.from(document.querySelectorAll('.notice button')).some(el=>el.textContent==='复制指针')`),'queued prompt pointer');
+    await until(()=>evaluate(`Array.from(document.querySelectorAll('.tc-ai-head button')).some(el=>el.textContent==='复制指令')`),'queued prompt pointer');
     const queued=await tool('poll_obsidian_events',{mark_consumed:false});
     assert.equal(queued.count,1);
     assert.equal(queued.events[0].type,'note_prompt');
     assert.equal(queued.events[0].prompt,'整篇修改');
     await evaluate(`app.commands.executeCommandById('team-core:clear-ai-queue')`);
     assert.equal((await tool('poll_obsidian_events',{unread_only:false})).count,0);
-  }, ['Start.md']);
+    await dismissed();
+  }, [note]);
+  await run('interactive-html-insert-live-preview-reading-and-reopen',async()=>{
+    await evaluate(`app.commands.executeCommandById('team-core:send-to-ai')`);
+    await focused();
+    await settled();
+    const reopened = await evaluate(`(()=>{const old=document.querySelector('.tc-ai-card');[...old.querySelectorAll('button')].find(b=>b.textContent==='关闭').click();const closing=old.matches('.is-closing')||matchMedia('(prefers-reduced-motion: reduce)').matches;app.commands.executeCommandById('team-core:send-to-ai');return closing&&!old.isConnected&&document.querySelectorAll('.tc-ai-card').length===1})()`);
+    assert.ok(reopened,'reopen during close preempts the old card');
+    await focused();
+    await send('Input.insertText',{text:'画一条可以调节频率的正弦曲线'});
+    await enter();
+    const [event]=(await tool('poll_obsidian_events',{})).events;
+    await tool('reply_to_event',{event_id:event.id,message:'**交互实验** · 拖动下方滑块，观察频率与周期的关系。',widget_html:widgetHtml});
+    await settled();
+    await evaluate(`[...document.querySelectorAll('.tc-ai-actions button')].find(b=>b.textContent==='插入到下方').click();true`);
+    await dismissed();
+    await until(()=>evaluate(`!!document.querySelector('.is-live-preview iframe.tc-ai-frame')`),'Live Preview iframe');
+    assert.ok(await evaluate(`(()=>{const e=app.workspace.activeLeaf.view.editor;return !e.getLine(e.getCursor().line)&&e.getLine(e.getCursor().line-1)==='\`\`\`' && e.hasFocus()})()`),'cursor after fence');
+    report.data.livePreview=await dragCurve();
+    if(options.screenshots) {
+      await send('Input.dispatchMouseEvent',{type:'mouseMoved',x:300,y:180,buttons:0});
+      await until(()=>evaluate(`!document.querySelector('.notice')`),'clear queue notice dismissed');
+    }
+    await desktop.screenshot('desktop-v030-note-rendered-html');
+    await until(()=>readText(note).includes('\n\n```interactive-html\n')&&readText(note).endsWith('\n```\n\n'),'clean fences persisted');
+    await evaluate(`(async()=>{const leaf=app.workspace.activeLeaf;await leaf.setViewState({type:'markdown',state:{file:${JSON.stringify(note)},mode:'preview'}});return true})()`);
+    await until(()=>evaluate(`!!window.tcFrame?.closest('.markdown-preview-view')`),'reading iframe');
+    report.data.reading=await dragCurve();
+  },[note]);
   await run('native-ai-editor-link-and-tag-completion', async () => {
+    await evaluate(`(async()=>{const leaf=app.workspace.getLeaf(true);await leaf.openFile(app.vault.getFileByPath('Start.md'),{state:{mode:'source'}});return true})()`);
     await evaluate(`app.commands.executeCommandById('team-core:send-to-ai')`);
     await focused();
     for (const [prefix, expected] of [['[[Referen','References'], [' #fixturePro','fixturePromptTag']]) {
@@ -414,8 +553,20 @@ try {
     const { events }=await tool('poll_obsidian_events',{});
     assert.equal(events.length,1);
     assert.match(events[0].prompt,/\[\[References\]\]\s+#fixturePromptTag/);
-    assert.equal(readText('Start.md'),'# Changed\n');
+    assert.equal(readText('Start.md'),'# Fixture\n');
+    await evaluate(`[...document.querySelectorAll('.workspace-leaf.mod-active .tc-ai-head button')].find(b=>b.textContent==='取消').click();true`);
+    await tool('reply_to_event',{event_id:events[0].id,message:'late'},/not_found|已取消/);
   }, ['Start.md']);
+  await run('inline-ai-closed-note-and-concurrent-editor-conflict',async()=>{
+    const path='References.md';
+    const saved=readText(path);
+    const pending=tool('propose_note_edit',{path,replacement:'新版说明'}, /conflict|变更|未保存/).then(()=>null,e=>e);
+    await until(()=>evaluate(`app.workspace.activeLeaf.view.file?.path==='References.md' && !!document.querySelector('.workspace-leaf.mod-active .tc-ai-accept')`),'unopened target auto-open');
+    await evaluate(`(()=>{const e=app.workspace.activeLeaf.view.editor;e.replaceRange('保留用户修改\\n',{line:0,ch:0});document.querySelector('.workspace-leaf.mod-active .tc-ai-accept').click();return true})()`);
+    const failure=await pending;
+    if(failure)throw failure;
+    await until(()=>readText(path)==='保留用户修改\n'+saved,'user edit persisted');
+  }, ['References.md']);
 } catch (error) {
   report.error(error);
 } finally {

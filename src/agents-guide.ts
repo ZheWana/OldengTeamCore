@@ -16,13 +16,13 @@ function normalizeLineEndings(content: string): string {
   return content.replace(/\r\n?/g, "\n");
 }
 
-export const NOTE_EDIT_INTENT = "先判断用户意图：纯问答（如“主旨是什么”）、总结、解释或讨论直接在对话中回答，绝不修改笔记或调用 `propose_note_edit`；仅当用户明确要求修改、润色、改写或补充笔记内容时，才优先调用 `propose_note_edit` 提交 Diff 供用户确认";
+export const NOTE_EDIT_INTENT = "先判断用户意图：纯问答（如“主旨是什么”）、总结、解释、讨论或绘图演示请调用 `reply_to_event`（传 event_id 和 message）在 Obsidian 行内回复，绝不修改笔记；当内容涉及架构、流程、对比、数据关系、数学公式、曲线或可调参数时，即使读者未明确要求，也应主动通过 `widget_html` 附带自包含、零外链的生成式交互 UI（HTML/SVG/Canvas、可滑块调节 `<input type=\"range\">` 或交互示意图，使用 --bg、--fg、--accent 适配主题）辅助理解；仅当用户明确要求修改、润色、改写或补充笔记内容时，才优先调用 `propose_note_edit` 提交行内 Diff 供用户确认";
 
 export const REALTIME_COLLABORATION_RULES = [
   "## 4. 如何与 Obsidian 实时协作",
   "",
   "1. 先调用 `poll_obsidian_events` 领取积压请求，按事件 ID 依次处理。",
-  "2. 队列空时调用 `watch_obsidian_events`，在后台非阻塞运行返回的命令。每次唤醒后重新调用 `poll_obsidian_events` 领取事件，处理完再挂起监听。",
+  "2. 队列空时调用 `watch_obsidian_events`，在后台非阻塞运行返回的命令。每次唤醒后重新调用 `poll_obsidian_events` 领取事件，处理完再挂起监听；若遇插件短暂重载脚本会自动重连，收到 `bridge_stopped` 断连通知时无需换频道，简短提示用户待恢复后重新 `poll` + `watch` 即可。",
   `3. ${NOTE_EDIT_INTENT}。提交改稿时传入 \`event_id\` 和建议内容；用户拒绝后不要改用直接写入。`,
   "4. 大文档用 `read_note` 或 `read_private_note` 按 `start_line` / `end_line`（从 1 开始，含首尾）或 `heading` 分段读。列表和搜索结果若 `truncated` 为真，将 `next_offset` 作为下一页的 `offset`。",
   "5. 修改现有笔记时将读取返回的整篇 `sha256` 作为 `expected_sha256` 传入，遇到 `conflict` 先重读，防止覆盖并发编辑。不要用分段内容覆盖整篇笔记。",

@@ -1,6 +1,7 @@
 import { ItemView, Notice, Platform, setIcon, type App, type ViewStateResult, type WorkspaceLeaf } from "obsidian";
 import type { AnnotationBook, Annotation } from "../book-annotations";
 import { ReaderAnnotations } from "./reader-annotations";
+import type { BookAi } from "./book-ai-panel";
 import { selectSentence, sentenceHandles } from "../reader-sentence";
 import { EpubBook, type EpubChapter, type ReadingRange, type ReadingTarget, type TocEntry } from "../epub-reader";
 import type { BookLease } from "../recent-books";
@@ -104,7 +105,7 @@ export class BookReaderView extends ItemView {
   private labels = new Map<number,string>();
   private fullscreen?: () => void;
 
-  constructor(leaf: WorkspaceLeaf, private library: BookLibrary, private local: ReadingState) {
+  constructor(leaf: WorkspaceLeaf, private library: BookLibrary, private local: ReadingState, private ai?: BookAi) {
     super(leaf);
     this.prefs = local.preferences;
   }
@@ -210,7 +211,7 @@ export class BookReaderView extends ItemView {
     this.columns = control(top, "切换单双栏", "columns-2", () => this.configure({ columns: this.prefs.columns === 1 ? 2 : 1 }));
     this.annotations = this.addChild(new ReaderAnnotations(this.app,this.library,root,top,note=>{this.remember();return this.jump(note);},()=>{
       this.closeTools();
-    }));
+    },this.ai));
     this.register(this.library.onBindingChange(async(card,previous,path)=>{
       if (this.card!==card || this.path!==previous || this.closed) return;
       // processFrontMatter has committed the new hash; the metadata index can
@@ -944,6 +945,7 @@ export class BookReaderView extends ItemView {
 
   async onClose(): Promise<void> {
     this.closed = true;
+    this.ai?.closeBook(this.contentEl);
     this.tick(false,true);
     this.search?.cancel();
     this.contentEl.win.clearTimeout(this.pillTimer);

@@ -27,6 +27,7 @@ export default defineConfig({
       {
         text: "新人上车",
         items: [
+          { text: "概览与导航", link: "/" },
           { text: "5 分钟快速上手", link: "/guide/quick-start" }
         ]
       },

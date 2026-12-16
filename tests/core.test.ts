@@ -2461,6 +2461,188 @@ describe("Git repository adapter", () => {
     }
   }, 20_000);
 
+  it.each(["empty", "short", "magic", "checksum", "parse", "sync", "journal", "batch", "concurrent"])("recovers a damaged index before %s without changing notes", async scenario => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-repair-index-"));
+    try {
+      const vault = new CountingVault(root);
+      const warn = vi.fn();
+      const repo = new GitRepository(vault, settings(), { ...logger, warn }, ".obsidian");
+      await repo.init();
+      await applyFiles(vault, { "notes/old.md": "base", "notes/remove.md": "delete", "中文/保留.md": "keep" });
+      const head = await repo.commit("Baseline");
+      await applyFiles(vault, { "notes/old.md": "edit", "notes/remove.md": null, "notes/new.md": "new", "私人笔记/p.md": "private", "assets/large.bin": "asset" });
+      await repo.stageManagedEventPath("notes/old.md");
+      const bytes = new Uint8Array(await vault.read(".git/index"));
+      bytes[bytes.length - 1] ^= 1;
+      let corrupted = new ArrayBuffer(0);
+      if (scenario === "checksum") corrupted = bytes.buffer;
+      if (scenario === "magic") corrupted = encode("broken".repeat(12));
+      if (scenario === "short") corrupted = encode("DIRC");
+      if (scenario === "parse") {
+        // Valid checksum but the header claims entries that are missing.
+        const truncated = new Uint8Array(32);
+        truncated.set(bytes.subarray(0, 12));
+        truncated.set(new Uint8Array(await crypto.subtle.digest("SHA-1", truncated.subarray(0, 12))), 12);
+        corrupted = truncated.buffer;
+      }
+      await vault.write(".git/index", corrupted);
+      vault.reads.length = 0;
+      const write = vi.spyOn(vault, "write");
+      const pending = [
+        { path: "notes/new.md", status: "added" }, { path: "notes/old.md", status: "modified" }, { path: "notes/remove.md", status: "deleted" }
+      ];
+      if (scenario === "empty") await repo.stageManagedEventPath("notes/new.md");
+      if (scenario === "short") await repo.stageManagedEventPath("notes/remove.md");
+      if (scenario === "magic") expect(await repo.hasManagedPathChanges(["notes/old.md"])).toBe(true);
+      if (scenario === "checksum") expect(await repo.listPublicWorktreeChanges()).toEqual(pending);
+      if (scenario === "parse") expect(await repo.listPublicStagedChanges()).toEqual(pending);
+      if (scenario === "sync") await repo.configureWorktreeMode();
+      if (scenario === "journal") expect(await repo.hasStagedPublicChanges()).toBe(true);
+      if (scenario === "batch") expect(await repo.stageManagedChanges()).toEqual(pending.map(item => item.path));
+      if (scenario === "concurrent") {
+        const other = new GitRepository(vault, settings(), { ...logger, warn }, ".obsidian");
+        expect(await Promise.all([repo.listPublicStagedChanges(), other.listPublicStagedChanges()])).toEqual([pending, pending]);
+      }
+      expect(warn).toHaveBeenCalledOnce();
+      expect(await repo.listPublicStagedChanges()).toEqual(pending);
+      expect((await repo.recoverManagedWorktree()).changedManagedPaths).toEqual(pending.map(item => item.path));
+      expect(await repo.headOid()).toBe(head);
+      expect(write.mock.calls.every(([path]) => path.startsWith(".git/"))).toBe(true);
+      expect(vault.reads).not.toContain("私人笔记/p.md");
+      expect(vault.reads).not.toContain("assets/large.bin");
+      expect(vault.reads.filter(path => path === "中文/保留.md")).toHaveLength(1);
+      expect(decode(await vault.read("notes/old.md"))).toBe("edit");
+      expect(decode(await vault.read("notes/new.md"))).toBe("new");
+      expect(await vault.exists("notes/remove.md")).toBe(false);
+      expect(decode(await vault.read("中文/保留.md"))).toBe("keep");
+      expect(decode(await vault.read("私人笔记/p.md"))).toBe("private");
+      expect(await git.listFiles({ fs: repo.fs, dir: "" })).toEqual(["notes/new.md", "notes/old.md", "中文/保留.md"]);
+      expect(await repo.commitStaged("Recovered")).toBeTruthy();
+      expect(await repo.listPublicStagedChanges()).toEqual([]);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("recovers the first staging operation on an unborn branch", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-unborn-index-"));
+    try {
+      const vault = new NodeVault(root);
+      const repo = new GitRepository(vault, settings(), logger, ".obsidian");
+      await repo.init();
+      await applyFiles(vault, { ".git/index": "", "first.md": "first", "second.md": "second" });
+      await repo.stageManagedEventPath("first.md");
+      expect(await repo.headOid()).toBeUndefined();
+      expect(await repo.listPublicStagedChanges()).toEqual([{ path: "first.md", status: "added" }, { path: "second.md", status: "added" }]);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("restores displaced metadata after a restart without treating backups as refs", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-backup-index-"));
+    try {
+      const vault = new NodeVault(root);
+      const repo = new GitRepository(vault, settings(), logger, ".obsidian");
+      await repo.init();
+      await vault.write("tracked.md", encode("first"));
+      const head = await repo.commit("First");
+      await vault.write("tracked.md", encode("second"));
+      await repo.stageManagedEventPath("tracked.md");
+      const saved = await vault.read(".git/index");
+      await vault.rename(".git/index", ".git/.index.tc-backup.lock");
+      await vault.rename(".git/HEAD", ".git/.HEAD.tc-backup.lock");
+      await vault.rename(".git/refs/heads/main", ".git/refs/heads/.main.tc-backup.lock");
+      const reopened = new GitRepository(vault, settings(), logger, ".obsidian");
+      expect(await reopened.exists()).toBe(true);
+      expect(await reopened.fs.promises.readdir(".git/refs/heads")).not.toContain(".main.tc-backup.lock");
+      expect(await reopened.headOid()).toBe(head);
+      expect(await reopened.listPublicStagedChanges()).toEqual([{ path: "tracked.md", status: "modified" }]);
+      expect(await vault.read(".git/index")).toEqual(saved);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("preserves conflict information and refuses repair while another writer owns the index", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-conflict-index-"));
+    try {
+      const vault = new NodeVault(root);
+      const repo = new GitRepository(vault, settings(), logger, ".obsidian");
+      await repo.init();
+      await vault.write("a.md", encode("base"));
+      const head = await repo.commit("Base");
+      const state = JSON.stringify({ version: 1, localOid: head, remoteOid: "a".repeat(40), files: ["a.md"], detectedAt: new Date().toISOString() });
+      await applyFiles(vault, { ".git/team-core-conflict.json": state, ".git/index": "", ".git/index.lock": "busy", "a.md": "conflicting edit" });
+      await expect(repo.listPublicStagedChanges()).rejects.toThrow(/状态发生变化/);
+      expect((await vault.stat(".git/index"))?.size).toBe(0);
+      await vault.remove(".git/index.lock");
+      expect(await repo.listPublicStagedChanges()).toEqual([]);
+      expect(await repo.conflictedFiles()).toEqual(["a.md"]);
+      expect(decode(await vault.read(".git/team-core-conflict.json"))).toBe(state);
+      expect(decode(await vault.read("a.md"))).toBe("conflicting edit");
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps the old index on empty, interrupted, short or failed replacement writes", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-atomic-index-"));
+    try {
+      const vault = new NodeVault(root);
+      const repo = new GitRepository(vault, settings(), logger, ".obsidian");
+      await repo.init();
+      await vault.write("a.md", encode("before"));
+      await repo.commit("Base");
+      const index = ".git/index";
+      const original = await vault.read(index);
+      const write = vault.write.bind(vault);
+      await expect(repo.fs.promises.writeFile(index, new Uint8Array())).rejects.toThrow(/空数据/);
+      for (const fail of [true, false]) {
+        vault.write = async (path, data) => {
+          expect(path).not.toBe(index);
+          await write(path, data.slice(0, 3));
+          expect(await vault.read(index)).toEqual(original);
+          if (fail) throw new Error("disk full");
+        };
+        await expect(repo.fs.promises.writeFile(index, original)).rejects.toThrow(fail ? /disk full/ : /写入不完整/);
+        expect(await vault.read(index)).toEqual(original);
+      }
+      vault.write = write;
+      const move = vault.rename.bind(vault);
+      let failInstall = true;
+      vault.rename = async (from, to) => {
+        if (await vault.exists(to)) throw new Error("EEXIST");
+        if (failInstall && to === index && from.includes("tc-tmp")) throw new Error("interrupted");
+        await move(from, to);
+      };
+      await expect(repo.fs.promises.writeFile(index, original)).rejects.toThrow(/interrupted/);
+      expect(await vault.read(index)).toEqual(original);
+      failInstall = false;
+      await vault.write("a.md", encode("after"));
+      await repo.stageManagedEventPath("a.md");
+      expect(await repo.listPublicStagedChanges()).toEqual([{ path: "a.md", status: "modified" }]);
+      expect((await vault.list(".git")).files.some(path => path.endsWith(".lock"))).toBe(false);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("reconciles an event path renamed between exists and add without hiding read failures", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-event-rename-"));
+    try {
+      const vault = new NodeVault(root);
+      const repo = new GitRepository(vault, settings(), logger, ".obsidian");
+      await repo.init();
+      await vault.write("old.md", encode("note"));
+      await repo.commit("Base");
+      const exists = vault.exists.bind(vault);
+      vault.exists = async path => {
+        const present = await exists(path);
+        if (path === "old.md" && present) await vault.rename(path, "new.md");
+        return present;
+      };
+      await repo.stageManagedEventPath("old.md");
+      await repo.stageManagedEventPath("new.md");
+      const expected = [{ path: "new.md", status: "added" }, { path: "old.md", status: "deleted" }];
+      expect(await repo.listPublicStagedChanges()).toEqual(expected);
+      const read = vault.read.bind(vault);
+      vault.read = path => path === "new.md" ? Promise.reject(new Error("unreadable")) : read(path);
+      await expect(repo.stageManagedEventPath("new.md")).rejects.toThrow(/new.md/);
+      expect(await repo.listPublicStagedChanges()).toEqual(expected);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it("uses the index as a durable public-change journal", async () => {
     const root = await mkdtemp(join(tmpdir(), "team-core-index-journal-"));
     try {

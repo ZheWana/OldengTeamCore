@@ -1,7 +1,7 @@
 import type { App } from "obsidian";
 import { ASSETS_PREFIX, FILE_AUTHORS_PATH, PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
 import type { TeamCoreSettings } from "./types";
-import { ensureAgentsGuide, NOTE_EDIT_INTENT, REALTIME_COLLABORATION_RULES } from "./agents-guide";
+import { ensureAgentsGuide, REALTIME_COLLABORATION_RULES } from "./agents-guide";
 import { createVaultAdapter, normalizeVaultPath } from "./vault";
 
 export const AGENTS_MD_PATH = "AGENTS.md";
@@ -11,9 +11,10 @@ export const AI_BRIDGE_SERVER_NAME = "oldeng-team-core";
 export const AI_BRIDGE_PLUGIN_DIR = "plugins/team-core";
 export const AI_BRIDGE_SHIM_FILENAME = "mcp-stdio.mjs";
 export const AI_BRIDGE_STATE_FILENAME = "ai-bridge.json";
+export const AI_BRIDGE_SEQ_FILENAME = "ai-bridge-seq.json";
 
 export function externalAiPrompt(vaultName: string): string {
-  return `请通过 ${AI_BRIDGE_SERVER_NAME} MCP 与 Obsidian 知识库「${vaultName}」协作：先调用 poll_obsidian_events 处理积压请求，再调用 watch_obsidian_events 并在后台运行返回的命令；唤醒后再次调用 poll_obsidian_events 领取事件；每个请求都要${NOTE_EDIT_INTENT}；修改笔记时将读取所得的 sha256 作为 expected_sha256 传入，撤回单篇改动用 discard_local_change，处理完继续挂起监听。`;
+  return `请通过 ${AI_BRIDGE_SERVER_NAME} MCP 与 Obsidian 知识库「${vaultName}」开始实时协作：先调用 poll_obsidian_events 处理积压请求，队列空时调用 watch_obsidian_events 挂起后台监听，唤醒后按工具说明与 AGENTS.md 规范持续协作。`;
 }
 
 export async function copyExternalAiPrompt(vaultName: string, clipboard: Pick<Clipboard, "writeText">, notify: (message: string) => void): Promise<void> {
@@ -32,6 +33,10 @@ export function aiBridgeShimPath(configDir: string): string {
 
 export function aiBridgeStatePath(configDir: string): string {
   return normalizeVaultPath(`${configDir}/${AI_BRIDGE_PLUGIN_DIR}/${AI_BRIDGE_STATE_FILENAME}`);
+}
+
+export function aiBridgeSeqPath(configDir: string): string {
+  return normalizeVaultPath(`${configDir}/${AI_BRIDGE_PLUGIN_DIR}/${AI_BRIDGE_SEQ_FILENAME}`);
 }
 
 export function renderAgentsMarkdown(settings: Pick<TeamCoreSettings, "authorDisplayMappings">, configDir: string): string {
@@ -149,12 +154,22 @@ export function renderMcpStdioShimScript(): string {
     "    const raw = readFileSync(stateUrl, \"utf8\");",
     "    const parsed = JSON.parse(raw);",
     "    if (typeof parsed?.port === \"number\" && typeof parsed?.token === \"string\" && parsed.token) {",
-    "      return { port: parsed.port, token: parsed.token };",
+    "      return { port: parsed.port, token: parsed.token, epoch: typeof parsed.epoch === \"string\" ? parsed.epoch : \"\" };",
     "    }",
     "  } catch {",
     "    // Obsidian not running or AI Bridge not enabled",
     "  }",
     "  return null;",
+    "}",
+    "",
+    "async function waitBridgeState(previousEpoch, maxWaitMs = 2500) {",
+    "  const deadline = Date.now() + maxWaitMs;",
+    "  while (true) {",
+    "    const next = readBridgeState();",
+    "    if (next && (!previousEpoch || !next.epoch || next.epoch !== previousEpoch)) return next;",
+    "    if (Date.now() >= deadline) return readBridgeState();",
+    "    await new Promise(resolve => setTimeout(resolve, 200));",
+    "  }",
     "}",
     "",
     "function writeJson(payload) {",
@@ -173,7 +188,7 @@ export function renderMcpStdioShimScript(): string {
     "    return;",
     "  }",
     "  const hasId = Object.prototype.hasOwnProperty.call(msg, \"id\");",
-    "  const state = readBridgeState();",
+    "  let state = readBridgeState() ?? await waitBridgeState(\"\", 2500);",
     "  if (!state) {",
     "    if (hasId) {",
     "      writeJson({",
@@ -181,25 +196,40 @@ export function renderMcpStdioShimScript(): string {
     "        id: msg.id,",
     "        error: {",
     "          code: -32000,",
-    "          message: \"Obsidian 未运行或 Oldeng Team Core 本地 AI MCP 未开启。请打开 Obsidian 并在插件设置中启用本地 AI MCP 服务。\"",
+    "          message: \"Obsidian 未运行、插件正在重载或 Oldeng Team Core 本地 AI MCP 未开启。请确认 Obsidian 已打开并启用本地 AI MCP 后重试。\"",
     "        }",
     "      });",
     "    }",
     "    return;",
     "  }",
+    "  const postMcp = (target) => fetch(`http://127.0.0.1:${target.port}/mcp`, {",
+    "    method: \"POST\",",
+    "    headers: {",
+    "      \"Content-Type\": \"application/json\",",
+    "      Authorization: `Bearer ${target.token}`",
+    "    },",
+    "    body: JSON.stringify(msg)",
+    "  });",
     "  try {",
-    "    const response = await fetch(`http://127.0.0.1:${state.port}/mcp`, {",
-    "      method: \"POST\",",
-    "      headers: {",
-    "        \"Content-Type\": \"application/json\",",
-    "        Authorization: `Bearer ${state.token}`",
-    "      },",
-    "      body: JSON.stringify(msg)",
-    "    });",
+    "    let response = await postMcp(state);",
+    "    if (response.status === 401) {",
+    "      const refreshed = await waitBridgeState(state.epoch, 2500);",
+    "      if (refreshed) response = await postMcp(refreshed);",
+    "    }",
     "    if (response.status === 204 || !hasId) return;",
     "    const text = await response.text();",
     "    if (text.trim()) process.stdout.write(`${text.trim()}\\n`);",
     "  } catch (error) {",
+    "    const refreshed = await waitBridgeState(state.epoch, 2500);",
+    "    if (refreshed) {",
+    "      try {",
+    "        const response = await postMcp(refreshed);",
+    "        if (response.status === 204 || !hasId) return;",
+    "        const text = await response.text();",
+    "        if (text.trim()) process.stdout.write(`${text.trim()}\\n`);",
+    "        return;",
+    "      } catch {}",
+    "    }",
     "    if (hasId) {",
     "      writeJson({",
     "        jsonrpc: \"2.0\",",
@@ -221,25 +251,88 @@ export function renderWatchEventsScript(): string {
 import { get } from 'node:http';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
-const { values } = parseArgs({ options: { 'after-id': { type:'string', default:'0' }, timeout: { type:'string', default:'0' } } });
-const after = Number(values['after-id']), timeout = Number(values.timeout);
-if (![after, timeout].every(n => Number.isSafeInteger(n) && n >= 0)) throw Error('Invalid cursor or timeout');
-const { port, token } = JSON.parse(readFileSync(new URL('./ai-bridge.json', import.meta.url), 'utf8'));
-const req = get({ hostname:'127.0.0.1', port, path:'/events/stream?after_id='+after, headers:{ Authorization:'Bearer '+token } }, res => {
-  if (res.statusCode !== 200) throw Error('Bridge HTTP '+res.statusCode);
-  const lines = createInterface({ input:res });
-  lines.on('line', line => {
-    if (!line.startsWith('data:')) return;
-    const event = JSON.parse(line.slice(5));
-    if (event.id <= after) return;
-    process.stdout.write(JSON.stringify(event)+'\n', () => process.exit(0));
-    lines.removeAllListeners();
-    req.destroy();
+const { values } = parseArgs({ options: {
+  timeout: { type:'string', default:'0' },
+  'reconnect-grace': { type:'string', default:'15000' }
+} });
+const timeout = Number(values.timeout), graceMs = Number(values['reconnect-grace']);
+if (![timeout, graceMs].every(n => Number.isSafeInteger(n) && n >= 0)) throw Error('Invalid timeout');
+const stateUrl = new URL('./ai-bridge.json', import.meta.url);
+const readState = () => {
+  try {
+    const parsed = JSON.parse(readFileSync(stateUrl, 'utf8'));
+    if (typeof parsed?.port === 'number' && typeof parsed?.token === 'string' && parsed.token) {
+      return { port: parsed.port, token: parsed.token, epoch: typeof parsed.epoch === 'string' ? parsed.epoch : '' };
+    }
+  } catch {}
+  return null;
+};
+let done = false, activeReq = null, reconnectTimer = null, graceStart = 0, stoppedToken = '', stoppedEpoch = '', stoppedPort = 0, lastReason = '';
+const finish = (payload, code = 0) => {
+  if (done) return;
+  done = true;
+  clearTimeout(reconnectTimer);
+  try { activeReq?.destroy(); } catch {}
+  if (payload !== undefined) process.stdout.write(JSON.stringify(payload)+'\n', () => process.exit(code));
+  else process.exit(code);
+};
+const disconnect = (reason) => finish({
+  type: 'bridge_stopped',
+  status: 'disconnected',
+  reason,
+  guidance: 'Obsidian 协作连接已断开（'+reason+'），无需更换频道或另开会话。请简短告知用户监听已暂停；待 Obsidian 重新打开或重载完成后，先调用 poll_obsidian_events() 再调用 watch_obsidian_events() 恢复监听（切勿死循环重试）。'
+}, 0);
+const scheduleReconnect = (reason, state = null) => {
+  if (done) return;
+  lastReason = reason || lastReason || 'Obsidian 插件正在重载或已关闭';
+  if (state?.token) stoppedToken = state.token;
+  if (state?.epoch) stoppedEpoch = state.epoch;
+  if (state?.port) stoppedPort = state.port;
+  if (!graceStart) graceStart = Date.now();
+  if (Date.now() - graceStart >= graceMs) return disconnect(lastReason);
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(() => {
+    const next = readState();
+    if (!next) {
+      stoppedToken = ''; stoppedEpoch = ''; stoppedPort = 0;
+    } else if (!stoppedToken || (next.epoch && stoppedEpoch && next.epoch !== stoppedEpoch) || next.token !== stoppedToken || next.port !== stoppedPort) {
+      return connect(next);
+    }
+    scheduleReconnect(lastReason);
+  }, 250);
+};
+const connect = (state = readState()) => {
+  if (done) return;
+  if (!state) return scheduleReconnect('Obsidian 本地协作服务未运行或正在重载');
+  let eventName = 'message', sawStop = false;
+  const req = get({ hostname:'127.0.0.1', port:state.port, path:'/events/stream', headers:{ Authorization:'Bearer '+state.token } }, res => {
+    if (res.statusCode === 401) { req.destroy(); return scheduleReconnect('Obsidian 插件会话令牌已轮换，正在重连', state); }
+    if (res.statusCode !== 200) { req.destroy(); return scheduleReconnect('Obsidian HTTP '+res.statusCode, state); }
+    graceStart = 0; stoppedToken = ''; stoppedEpoch = ''; stoppedPort = 0;
+    const lines = createInterface({ input:res });
+    lines.on('line', line => {
+      if (done) return;
+      if (!line) { eventName = 'message'; return; }
+      if (line.startsWith('event:')) { eventName = line.slice(6).trim() || 'message'; return; }
+      if (!line.startsWith('data:')) return;
+      let payload;
+      try { payload = JSON.parse(line.slice(5)); } catch { return; }
+      if (eventName === 'bridge_stopped') {
+        sawStop = true;
+        lines.removeAllListeners();
+        req.destroy();
+        return scheduleReconnect(payload?.message || 'Obsidian 插件正在重载或关闭', { ...state, epoch: payload?.epoch || state.epoch });
+      }
+      lines.removeAllListeners();
+      finish(payload, 0);
+    });
+    lines.on('close', () => { if (!done && !sawStop) scheduleReconnect('Obsidian 监听连接已关闭', state); });
   });
-  lines.on('close', () => { process.exitCode = 1; });
-});
-req.on('error', err => { console.error(err.message); process.exitCode = 1; });
-if (timeout) setTimeout(() => process.exit(124), timeout * 1000).unref();
+  activeReq = req;
+  req.on('error', err => { if (!done && !sawStop) scheduleReconnect(err.message, state); });
+};
+if (timeout) setTimeout(() => finish(undefined, 124), timeout * 1000).unref();
+connect();
 `;
 }
 

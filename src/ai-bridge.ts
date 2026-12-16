@@ -1,3 +1,5 @@
+import { parseReply, WIDGET_LIMIT, type AiReply } from "./ai-reply";
+import type { PromptEvent } from "./ai-events";
 import { Platform, TFile, type App, type CachedMetadata } from "obsidian";
 import type { AuthorDisplayService } from "./author-display";
 import { PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
@@ -6,8 +8,9 @@ import type { FileAuthorService } from "./file-authors";
 import type { PluginLogger } from "./logger";
 import type { LocalChangeSnapshot, SyncSnapshot, TeamCoreSettings } from "./types";
 import { assetPathForHash, isAssetPath, isConfigPath, isImageAttachmentPath, isManagedPath, isPrivatePath, normalizeVaultPath } from "./vault";
-import { aiBridgeStatePath, ensureAiBridgeShim, ensureProjectMcpConfig } from "./ai-workspace";
-import { BridgeError, PromptQueue, conflict, nonnegative, noteSection, replaceSelection, type PromptSelection } from "./ai-events";
+import { aiBridgeSeqPath, aiBridgeStatePath, ensureAiBridgeShim, ensureProjectMcpConfig } from "./ai-workspace";
+import { NOTE_EDIT_INTENT } from "./agents-guide";
+import { BridgeError, PromptQueue, conflict, nonnegative, noteSection, replaceSelection, type BookPrompt, type PromptSelection } from "./ai-events";
 import type { LocalChangeItem } from "./types";
 import type { GitRepository } from "./git";
 import {
@@ -70,7 +73,8 @@ export interface AiBridgeContext {
   events?: PromptQueue;
   history?: () => Pick<GitRepository, "log" | "readRevision">;
   discard?: (item: LocalChangeItem) => Promise<string>;
-  preview?: (path: string, before: string, after: string, summary: string) => Promise<boolean>;
+  reply?: (event: PromptEvent, reply: AiReply) => Promise<void>;
+  preview?: (path: string, before: string, after: string, summary: string, event?: PromptEvent) => Promise<boolean>;
   checkEditor?: (path: string, body: string) => void;
   triggerPrivateSync: () => Promise<void>;
   refreshAuthorDisplays: () => void;
@@ -113,14 +117,23 @@ const sections = {
   end_line: { type: "integer", minimum: 1, description: "1-based inclusive" },
   heading: { type: "string", description: "First exact ATX heading, including subsections. Alternative to line numbers. Hash always covers full note." }
 };
+export const MCP_SERVER_INSTRUCTIONS = [
+  "与 Obsidian 实时协作流程：先调用 poll_obsidian_events 领取并签收积压请求；队列空时调用 watch_obsidian_events 在后台运行返回的命令，唤醒后再调用 poll_obsidian_events 处理新请求并继续挂起监听。遇插件短暂重载脚本会自动重连；收到 bridge_stopped 断连通知时无需换频道，待恢复后重新 poll + watch。",
+  `意图边界：${NOTE_EDIT_INTENT}。`,
+  "阅读器 book_prompt：依据 book.quote 和可选的本机框选截图 book.imagePath 解答，统一使用 reply_to_event 回复；path 是书卡，不要改写书卡。",
+  "编辑安全：修改现有笔记时传入读取返回的整篇 expected_sha256，遇到 conflict 先重读；撤回单篇本地修改用 discard_local_change；严禁绕过插件直接执行 git 提交、回滚或清理命令。"
+].join("\n");
+
 const definitions: McpToolDefinition[] = [
-  { name: "poll_obsidian_events", description: "Immediately collect queued prompts. Consumed events remain replayable in the last 50.",
-    inputSchema: { type: "object", properties: { after_id: offset, unread_only: { type: "boolean", default: true }, mark_consumed: { type: "boolean", default: true } }, additionalProperties: false } },
-  { name: "watch_obsidian_events", description: "Return a one-shot background command. Run it outside MCP, then poll to acknowledge the event.",
-    inputSchema: { type: "object", properties: { after_id: offset }, additionalProperties: false } },
-  { name: "propose_note_edit", description: "Preview replacement for the event selection or entire note in Obsidian. Only explicit acceptance saves it.",
+  { name: "poll_obsidian_events", description: "Immediately collect queued Obsidian prompts and mark them read by default. Call this on startup and after each watch wakeup; consumed events remain replayable in the last 50.",
+    inputSchema: { type: "object", properties: { unread_only: { type: "boolean", default: true }, mark_consumed: { type: "boolean", default: true } }, additionalProperties: false } },
+  { name: "watch_obsidian_events", description: "Return a one-shot background shell command to wait for the next Obsidian prompt when the queue is empty. Run it outside MCP, then call poll_obsidian_events on wakeup. Auto-reconnects across brief plugin reloads.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "reply_to_event", description: "Answer questions, explain, summarize, discuss, or render self-contained generative UI inline in Obsidian without modifying the note. Always use this for book_prompt (book.quote and optional local crop book.imagePath). Prefer this over proposing edits unless the user explicitly asks to edit the note. Proactively include widget_html (offline HTML/SVG/Canvas, sliders, diagrams, <= 200 KiB UTF-8, no external links, using --bg, --fg, --accent CSS variables) whenever a visual, architecture diagram, comparison, formula plot, or interactive demo makes the explanation clearer—even if the user didn't explicitly ask for one.",
+    inputSchema: { type: "object", properties: { event_id: { type: "integer", minimum: 1 }, message: { type: "string", minLength: 1 }, widget_html: { type: "string", maxLength: WIDGET_LIMIT, description: "Offline HTML/SVG/Canvas, at most 200 KiB UTF-8, using --bg/--fg/--accent" }, widget_title: { type: "string", maxLength: 160 } }, required: ["event_id", "message"], additionalProperties: false } },
+  { name: "propose_note_edit", description: "Preview a Diff replacement for the event selection or entire note in Obsidian; only explicit user acceptance saves it. Use only when the user explicitly requests editing, rewriting, or appending note content. Pass expected_sha256 from the full note read to avoid overwriting concurrent edits.",
     inputSchema: { type: "object", properties: { event_id: { type: "integer", minimum: 1 }, path: pathArg, replacement: { type: "string" }, summary: { type: "string" }, expected_sha256 }, required: ["replacement"], anyOf: [{ required: ["path"] }, { required: ["event_id"] }], additionalProperties: false } },
-  { name: "discard_local_change", description: "Discard a single pending Markdown change, restoring baseline or removing a new file.",
+  { name: "discard_local_change", description: "Discard a single pending Markdown change in Obsidian, restoring the HEAD baseline or removing an uncommitted new file.",
     inputSchema: { type: "object", properties: { path: pathArg }, required: ["path"], additionalProperties: false } },
   { name: "get_note_history", description: "Read local Git commits for one public note.",
     inputSchema: { type: "object", properties: { path: pathArg, limit: { type: "integer", minimum: 1, maximum: 200 } }, required: ["path"], additionalProperties: false } },
@@ -353,7 +366,7 @@ const definitions: McpToolDefinition[] = [
 export const AI_BRIDGE_TOOLS = definitions.map(tool => {
   const readOnlyHint = /^(read_|list_|get_|search_|watch_)/.test(tool.name);
   return { ...tool, annotations: {
-    readOnlyHint, destructiveHint: !readOnlyHint && !["poll_obsidian_events", "import_attachment"].includes(tool.name),
+    readOnlyHint, destructiveHint: !readOnlyHint && !["poll_obsidian_events", "reply_to_event", "import_attachment"].includes(tool.name),
     idempotentHint: readOnlyHint || ["set_note_authors", "clear_note_authors", "import_attachment"].includes(tool.name)
   } };
 });
@@ -601,6 +614,7 @@ async function propose(ctx: AiBridgeContext, args: Record<string, unknown>) {
   requireWritePermission(ctx.getSettings());
   const event = args.event_id === undefined ? undefined : ctx.events?.get(nonnegative(args.event_id));
   if (args.event_id !== undefined && !event) throw new BridgeError("not_found", "事件已过期或不可访问");
+  if (event?.type === "book_prompt") throw new BridgeError("invalid_arguments", "请使用 reply_to_event 回复阅读器提问，不要修改书卡");
   const path = checkedPath(ctx, args.path ?? event?.path);
   if (event && event.path !== path) conflict("事件与笔记路径不符");
   if (typeof args.replacement !== "string") throw new BridgeError("invalid_arguments", "缺少 replacement");
@@ -616,7 +630,7 @@ async function propose(ctx: AiBridgeContext, args: Record<string, unknown>) {
   }
   checkWrite(ctx, path);
   ctx.checkEditor?.(path, before);
-  if (!await ctx.preview(path, before, after, typeof args.summary === "string" ? args.summary : "")) return { path, accepted: false, pending_sync: false };
+  if (!await ctx.preview(path, before, after, typeof args.summary === "string" ? args.summary : "", event)) return { path, accepted: false, pending_sync: false };
   if (event && ctx.events?.get(event.id) !== event) conflict("事件已失效");
   await saveExisting(ctx, file, path, before, after);
   return { path, accepted: true, pending_sync: true };
@@ -628,7 +642,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
 
   switch (name) {
     case "poll_obsidian_events": {
-      const events = ctx.events?.poll(nonnegative(args.after_id), args.unread_only !== false, args.mark_consumed !== false) ?? [];
+      const events = ctx.events?.poll(args.unread_only !== false, args.mark_consumed !== false) ?? [];
       return { events, count: events.length };
     }
     case "watch_obsidian_events": {
@@ -636,7 +650,16 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
       const base = adapter.getBasePath?.() ?? ".";
       const script = `${base}/${aiBridgeStatePath(ctx.app.vault.configDir).replace(/ai-bridge\.json$/, "watch-events.mjs")}`;
       if (/["`$\r\n]/.test(script)) throw new BridgeError("invalid_path", "请在知识库目录手动启动 watch-events.mjs");
-      return { command: `node "${script}" --after-id ${nonnegative(args.after_id)} --timeout 0` };
+      return { command: `node "${script}" --timeout 0` };
+    }
+    case "reply_to_event": {
+      const reply = parseReply(args);
+      const event = ctx.events?.get(nonnegative(args.event_id));
+      if (!event) throw new BridgeError("not_found", "事件已取消、过期或不可访问");
+      checkedPath(ctx, event.path);
+      if (!ctx.reply) throw new BridgeError("unavailable", "行内回复不可用");
+      await ctx.reply(event, reply);
+      return { event_id: event.id, displayed: true };
     }
     case "propose_note_edit": return propose(ctx, args);
     case "discard_local_change": {
@@ -1218,7 +1241,8 @@ export async function handleAiMcpRequest(ctx: AiBridgeContext, msg: JsonRpcReque
         result: {
           protocolVersion,
           capabilities: { tools: {} },
-          serverInfo: SERVER_INFO
+          serverInfo: SERVER_INFO,
+          instructions: MCP_SERVER_INSTRUCTIONS
         }
       };
     }
@@ -1339,17 +1363,36 @@ export class LocalAiBridgeServer {
   private server: NodeHttpServer | undefined;
   private port: number | undefined;
   private token = "";
+  private epoch = "";
+  private seqPersist: Promise<void> = Promise.resolve();
 
   private readonly streams = new Set<NodeServerResponse>();
   readonly events: PromptQueue;
 
   constructor(private readonly ctx: AiBridgeContext) {
-    this.events = ctx.events = new PromptQueue(() => ctx.getSettings().aiBridgeAllowPrivateNotes);
+    this.events = ctx.events = new PromptQueue(
+      () => ctx.getSettings().aiBridgeAllowPrivateNotes,
+      seq => this.persistSequence(seq)
+    );
   }
 
-  enqueue(path: string, prompt: string, selection: PromptSelection | null) {
+  private persistSequence(sequence: number): void {
+    const seqFile = aiBridgeSeqPath(this.ctx.app.vault.configDir);
+    this.seqPersist = this.seqPersist.then(async () => {
+      const value = Math.max(sequence, this.events.currentSequence());
+      await this.ctx.app.vault.adapter.write(seqFile, JSON.stringify({ sequence: value }));
+    }).catch(() => {});
+  }
+
+  enqueue(path: string, prompt: string, selection: PromptSelection | null, book?: BookPrompt) {
     if (!this.server || !this.ctx.getSettings().aiBridgeEnabled) throw new Error("请先启用本地 AI MCP 服务");
-    return this.events.push(checkedPath(this.ctx, path), prompt, selection);
+    return this.events.push(checkedPath(this.ctx, path), prompt, selection, book);
+  }
+
+  checkBookAccess(path: string, edit = false): void {
+    if (!this.server || !this.ctx.getSettings().aiBridgeEnabled) throw new Error("请先启用本地 AI MCP 服务");
+    checkedPath(this.ctx, path);
+    if (edit) requireWritePermission(this.ctx.getSettings());
   }
 
   getRuntimeInfo(): AiBridgeRuntimeInfo {
@@ -1370,6 +1413,16 @@ export class LocalAiBridgeServer {
     if (!http) return { running: false };
 
     this.token = generateToken();
+    this.epoch = generateToken().slice(0, 16);
+    const seqFile = aiBridgeSeqPath(this.ctx.app.vault.configDir);
+    try {
+      if (await this.ctx.app.vault.adapter.exists(seqFile)) {
+        const parsed = JSON.parse(await this.ctx.app.vault.adapter.read(seqFile)) as { sequence?: unknown };
+        if (typeof parsed?.sequence === "number") this.events.seedSequence(parsed.sequence);
+      }
+    } catch {
+      // Ignore corrupt local sequence cache and continue from current queue sequence.
+    }
     const candidatePorts = [
       ...Array.from({ length: 10 }, (_, idx) => CLIPPER_PREFERRED_PORT + idx),
       0
@@ -1417,6 +1470,8 @@ export class LocalAiBridgeServer {
     await this.ctx.app.vault.adapter.write(stateFile, JSON.stringify({
       port,
       token: this.token,
+      epoch: this.epoch,
+      lastEventId: this.events.currentSequence(),
       startedAt: new Date().toISOString()
     }, null, 2));
 
@@ -1426,14 +1481,27 @@ export class LocalAiBridgeServer {
 
   async stop(): Promise<void> {
     const server = this.server;
+    const epoch = this.epoch;
     this.server = undefined;
     this.port = undefined;
     this.token = "";
+    this.epoch = "";
+    const notice = `event: bridge_stopped\ndata: ${JSON.stringify({
+      type: "bridge_stopped",
+      reason: "reload_or_shutdown",
+      epoch,
+      message: "Obsidian 插件正在重载或关闭"
+    })}\n\n`;
+    for (const stream of this.streams) {
+      try { stream.write(notice); } catch { /* stream closing */ }
+      try { stream.end(); } catch { /* stream closing */ }
+    }
     this.events.clear();
-    for (const stream of this.streams) stream.end();
     if (server) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+    if (this.events.currentSequence() > 0) this.persistSequence(this.events.currentSequence());
+    await this.seqPersist;
     const stateFile = aiBridgeStatePath(this.ctx.app.vault.configDir);
     if (await this.ctx.app.vault.adapter.exists(stateFile).catch(() => false)) {
       await this.ctx.app.vault.adapter.remove(stateFile).catch(() => {});
@@ -1532,13 +1600,11 @@ export class LocalAiBridgeServer {
     }
 
     if (req.method === "GET" && urlPath === "/events/stream") {
-      const after = Number(new URLSearchParams(req.url?.split("?")[1]).get("after_id") ?? 0);
-      if (!Number.isSafeInteger(after) || after < 0) { res.writeHead(400); res.end(); return; }
       res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
       res.write(": ready\n\n");
       this.streams.add(res);
       const timer = window.setInterval(() => res.write(": heartbeat\n\n"), 15_000);
-      const off = this.events.watch(after, event => res.end(`data: ${JSON.stringify(event)}\n\n`));
+      const off = this.events.watch(event => res.end(`data: ${JSON.stringify(event)}\n\n`));
       res.on("close", () => {
         window.clearInterval(timer);
         this.streams.delete(res);

@@ -30,7 +30,7 @@ export function captureSelection(editor: Editor): PromptSelection | null {
   };
 }
 
-export function replaceSelection(body: string, selection: PromptSelection, replacement: string): string {
+export function selectionRange(body: string, selection: PromptSelection) {
   const { beforeContext, text, afterContext } = selection;
   const normalized = body.replace(/\r\n/g, "\n");
   const anchor = beforeContext + text + afterContext;
@@ -43,12 +43,27 @@ export function replaceSelection(body: string, selection: PromptSelection, repla
     for (let i = 0; i < n; i++) raw += body.startsWith("\r\n", raw) ? 2 : 1;
     return raw;
   };
-  return body.slice(0, offset(start)) + replacement + body.slice(offset(start + text.length));
+  return { from: offset(start), to: offset(start + text.length) };
 }
 
-interface PromptEvent {
+export function replaceSelection(body: string, selection: PromptSelection, replacement: string): string {
+  const { from, to } = selectionRange(body, selection);
+  return body.slice(0, from) + replacement + body.slice(to);
+}
+
+export interface BookPrompt {
+  title: string;
+  bookPath: string;
+  chapter?: string;
+  page?: number;
+  quote: string;
+  imagePath?: string;
+}
+
+export interface PromptEvent {
   id: number;
-  type: "selection_prompt" | "note_prompt";
+  type: "selection_prompt" | "note_prompt" | "book_prompt";
+  book?: BookPrompt;
   path: string;
   prompt: string;
   createdAt: number;
@@ -61,16 +76,25 @@ export class PromptQueue {
   private sequence = 0;
   private readonly listeners = new Set<(event: PromptEvent) => boolean>();
 
-  constructor(private readonly allowPrivate: () => boolean) {}
+  constructor(private readonly allowPrivate: () => boolean, private readonly onAdvance?: (sequence: number) => void) {}
+
+  currentSequence(): number { return this.sequence; }
+  seedSequence(sequence: number): void {
+    if (Number.isSafeInteger(sequence) && sequence > this.sequence) this.sequence = sequence;
+  }
 
   clear(): void { this.events = []; }
+  cancel(id: number): void { this.events = this.events.filter(event => event.id !== id); }
   purgeDenied(): void {
     if (!this.allowPrivate()) this.events = this.events.filter(event => !isPrivatePath(event.path));
   }
 
-  push(path: string, prompt: string, selection: PromptSelection | null) {
+  push(path: string, prompt: string, selection: PromptSelection | null, book?: BookPrompt) {
+    if (book && (selection || book.bookPath !== path)) conflict("书籍卡与阅读选区不匹配");
     if (isPrivatePath(path) && !this.allowPrivate()) throw new BridgeError("permission_denied", "未授权 AI 访问私人笔记");
-    const event: PromptEvent = { id: ++this.sequence, type: selection ? "selection_prompt" : "note_prompt", createdAt: Date.now(), path, prompt, selection };
+    const event: PromptEvent = { id: ++this.sequence, type: book ? "book_prompt" : selection ? "selection_prompt" : "note_prompt", createdAt: Date.now(), path, prompt, selection };
+    if (book) event.book = { ...book };
+    this.onAdvance?.(this.sequence);
     if (this.events.length === 50) this.events.shift();
     this.events.push(event);
     let delivered = false;
@@ -83,23 +107,22 @@ export class PromptQueue {
     return this.events.find(event => event.id === id);
   }
 
-  poll(after = 0, unread = true, consume = true) {
+  poll(unread = true, consume = true) {
     this.purgeDenied();
-    return this.events.filter(e => e.id > after && (!unread || !e.consumedAt)).map(e => {
+    return this.events.filter(e => !unread || !e.consumedAt).map(e => {
       if (consume) e.consumedAt ??= Date.now();
       return { ...e };
     });
   }
 
   // A stream wakes one process. Only poll acknowledges delivery, so a disconnect is replayable.
-  watch(after: number, send: (event: PromptEvent) => void): () => void {
+  watch(send: (event: PromptEvent) => void): () => void {
     const listener = (event: PromptEvent) => {
-      if (event.id <= after) return false;
       this.listeners.delete(listener);
       send(event);
       return true;
     };
-    const pending = this.poll(after, true, false)[0];
+    const pending = this.poll(true, false)[0];
     if (pending) listener(pending);
     else this.listeners.add(listener);
     return () => this.listeners.delete(listener);

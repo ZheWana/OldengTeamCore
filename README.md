@@ -82,15 +82,15 @@ Oldeng Team Core 使用 Git 同步 Markdown 笔记与团队插件配置，使用
 
 ### AI 协作与安全护栏
 
-- **本地 MCP 桥接与浏览器剪藏（仅桌面端、默认开启）**：优先监听本机 `127.0.0.1:27124`（冲突时顺延），随机令牌保存在本机配置目录中，并自动维护 `.mcp.json` 与零依赖 `mcp-stdio.mjs`。提供 18 个 MCP 工具覆盖公共/私人笔记读写、全文检索、目录树、保双链移动、回收站删除、作者归属、受控同步与 `import_attachment` 内容寻址附件导入。
+- **本地 MCP 桥接与原生行内 AI 协作（仅桌面端、默认开启）**：优先监听本机 `127.0.0.1:27124`（冲突时顺延），随机令牌保存在本机配置目录中，并自动维护 `.mcp.json`、`mcp-stdio.mjs` 与支持重载自动重连的 `watch-events.mjs`。提供 **25 个 MCP 工具**覆盖公共/私人笔记读写、分段读取、全文检索、目录树、保双链移动、回收站删除、作者归属、单文件安全撤回、只读历史、受控同步与 `import_attachment` 内容寻址附件导入；支持在编辑器与阅读器内直接展开原生协作卡片（多轮历史对照追问、交互式 HTML/SVG/Canvas 绘图、原生统一 Diff 审核、阅读器划词/扫描 PDF 框选问 AI 并一键存为批注，以及从批注交由 AI 整理长文）。
 - **团队 AI 规范托管**：在设置页维护随团队同步的 `.team/agents-rules.md`，插件自动写入本机 `AGENTS.md` 托管区块（不进 Git、保留区块外个人规范）。
 - **多层硬护栏**：自动安装 `.git/hooks/{pre-commit, pre-push, reference-transaction}` 拦截外部 Git CLI 写入并输出改走 MCP/插件的指引；公共区 MCP 写入内置图片链接实时校验、防截断护栏与 60 秒 15 次防暴走熔断（`私人笔记/` 起草与发布草稿免受熔断限制）；同步前自动拦截损坏的 `.team/*.json`、跨区私链、凭据泄露、普通目录原始图片、临时垃圾与超大二进制文件；远端重置/初始化操作前置校验管理员权限。
 
 ### 浏览器网页剪藏扩展（OldengClipper）
 
-仓库内置零依赖 Chrome / Edge 扩展 **OldengClipper**（[`clipper-extension/`](./clipper-extension)），每个版本同时在 [GitHub Releases](https://github.com/ZheWana/OldengTeamCore/releases) 提供 `OldengClipper-<version>.zip` 直接下载：
+仓库内置零依赖 Chrome / Edge 扩展 **OldengClipper**（[`clipper-extension/`](./clipper-extension)），已上架官方扩展商店，同时每个版本也在 [GitHub Releases](https://github.com/ZheWana/OldengTeamCore/releases) 提供 `OldengClipper-<version>.zip` 离线包：
 
-1. 解压 zip 后，在 Chrome / Edge 打开 `chrome://extensions`（或 `edge://extensions`），开启 **开发者模式**，点击 **加载已解压的扩展程序** 选择解压后的目录即可。
+1. **商店一键安装（推荐）**：[Chrome Web Store](https://chromewebstore.google.com/detail/oldengclipper/hdpfhfpeneaefdeidilefmhcmpmgflcm?hl=zh-CN) ｜ [Microsoft Edge 加载项商店](https://microsoftedge.microsoft.com/addons/detail/oldengclipper/apendbfmgilboipamdkpikldclilikjg?hl=zh-cn)（离线包安装：解压 zip 后在 `chrome://extensions` 或 `edge://extensions` 开启 **开发者模式**，点击 **加载已解压的扩展程序** 选择目录）。
 2. 保持桌面端 Obsidian 打开，点击浏览器工具栏的蓝色黑曜石图标即可**零配置直连本机知识库**（无需复制配对码，同时拒绝普通网页跨站访问）。
 3. **核心能力**：实时模糊搜索知识库公共/私人目录树；后台无 CORS 直抓防盗链图片进内容寻址 `assets/tc-sha256-*`；内置 **22 套国内外站点适配器**（公众号、知乎专栏/回答、CSDN、博客园、掘金、思否、开源中国、极客时间、阿里云/腾讯云、B 站视频/专栏、YouTube、小黑盒、小红书、少数派、豆瓣、GitHub、Stack Overflow、Medium/Substack、Dev.to 与主流个人博客）；支持 **豆瓣读书页一键建书籍卡**（自动按私人/公共分流至 `私人笔记/书库` 或 `书库` 并提取豆瓣评分/ISBN/封面）、**浏览器右键菜单一键静默剪藏（整页/选区）**、8 种 LaTeX 数学公式无损还原、原文发布时间 `published_at` 提取、B 站/YouTube 响应式 `iframe` 嵌入式播放，以及**顺手将文章链接插入任意看板或笔记指定标题下**。隐私说明见 [`clipper-extension/PRIVACY.md`](./clipper-extension/PRIVACY.md)。
 

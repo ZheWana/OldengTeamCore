@@ -8,7 +8,10 @@
 
 ## 1. 安装与零配置直连
 
-直接从 Chrome Web Store 或 Edge 扩展商店搜索安装 **OldengClipper** 即可。
+直接从官方扩展商店一键安装 **OldengClipper**：
+
+- **Chrome 用户**：前往 [Chrome Web Store 安装 OldengClipper](https://chromewebstore.google.com/detail/oldengclipper/hdpfhfpeneaefdeidilefmhcmpmgflcm?hl=zh-CN)
+- **Edge 用户**：前往 [Microsoft Edge 加载项商店安装 OldengClipper](https://microsoftedge.microsoft.com/addons/detail/oldengclipper/apendbfmgilboipamdkpikldclilikjg?hl=zh-cn)
 
 <details>
 <summary>打不开浏览器商店？点这里看 30 秒离线安装法</summary>

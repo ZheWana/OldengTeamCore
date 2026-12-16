@@ -334,6 +334,28 @@ try {
     assert.equal(head(remote),before);
     assert.ok(!rows().some(row=>row.path.endsWith('/git-receive-pack')));
   });
+  await run('zero-byte-index-recovers-on-public-edit-and-sync', async () => {
+    const added = 'Index recovery.md';
+    const updated = `${read(issue)}\nRecovered edit\n`;
+    const before = head(desktop.vault);
+    await write(added, 'Pending before truncation\n');
+    await evaluate(`(async()=>{await ${sync}.publicStagePersistence;return true})()`);
+    assert.equal(git(desktop.vault, 'show', `:${added}`), read(added));
+    writeFileSync(desktop.path('.git/index'), new Uint8Array());
+    await write(issue, updated);
+    await evaluate(`(async()=>{await ${sync}.publicStagePersistence;return true})()`);
+    assert.equal(readFileSync(desktop.path('.git/index')).toString('ascii', 0, 4), 'DIRC');
+    assert.equal(head(desktop.vault), before);
+    assert.equal(git(desktop.vault, 'show', `:${added}`), 'Pending before truncation\n');
+    assert.equal(git(desktop.vault, 'show', `:${issue}`), updated);
+    assert.equal(await evaluate(`${p}.logger.entries().filter(e=>e.level==='warn' && e.message.includes('索引损坏') && e.details?.previousBytes===0).length`), 1);
+    assert.equal(await evaluate(`${p}.logger.entries().some(e=>e.message==='Immediate public staging failed')`), false);
+    assert.equal(read(privateFile), secretBody);
+    await manual();
+    assert.equal((await snapshot()).lastError ?? '', '');
+    assert.equal(git(remote, 'show', `HEAD:${added}`), 'Pending before truncation\n');
+    assert.equal(git(remote, 'show', `HEAD:${issue}`), updated);
+  }, [issue, 'Index recovery.md']);
   await run('weighted-desktop-sync-status-and-details',async()=>{
     const samples=await observeProgress(manual);
     assert.ok(samples.some(s=>s.includes('合并远端更改')));
@@ -635,6 +657,8 @@ try {
     assert.deepEqual(registry()[target], [author]);
     assert.equal(read(source), null);
     assert.equal(read(target), '# Author assignment fixture\n');
+    await evaluate(`(async()=>{await ${sync}.publicStagePersistence;return true})()`);
+    assert.equal(await evaluate(`${p}.logger.entries().some(e=>e.message==='Immediate public staging failed')`), false);
   });
   await run('admin-git-rejection-leaves-webdav-and-local-untouched', async rows => {
     admin = true;

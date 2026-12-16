@@ -2,116 +2,12 @@ import { ItemView, Modal, Notice, TFile, WorkspaceLeaf, setIcon, setTooltip, typ
 import type { LocalChangeCategory, LocalChangeItem, LocalChangeSnapshot, SyncSnapshot } from "../types";
 import { requestConfirmation } from "../confirm";
 import { PRIVATE_FOLDER } from "../constants";
+import { computeUnifiedDiff } from "../diff";
 import { LOCAL_CHANGES_VIEW_TYPE } from "./shared";
 
 export { LOCAL_CHANGES_VIEW_TYPE };
 
 type CategoryFilter = "all" | LocalChangeCategory;
-
-interface DiffLine {
-  kind: "context" | "added" | "removed" | "hunk";
-  oldLine?: number;
-  newLine?: number;
-  text: string;
-}
-
-function computeUnifiedDiff(oldText: string, newText: string, contextLines = 3): { lines: DiffLine[]; added: number; removed: number } {
-  const a = oldText ? oldText.replace(/\r\n?/g, "\n").split("\n") : [];
-  const b = newText ? newText.replace(/\r\n?/g, "\n").split("\n") : [];
-
-  // Trim shared prefix/suffix to keep LCS fast even on large JSON manifests
-  let start = 0;
-  while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
-  let endA = a.length - 1;
-  let endB = b.length - 1;
-  while (endA >= start && endB >= start && a[endA] === b[endB]) {
-    endA -= 1;
-    endB -= 1;
-  }
-
-  const raw: DiffLine[] = [];
-  for (let i = 0; i < start; i++) {
-    raw.push({ kind: "context", oldLine: i + 1, newLine: i + 1, text: a[i] });
-  }
-
-  const midA = a.slice(start, endA + 1);
-  const midB = b.slice(start, endB + 1);
-  const maxLcsCells = 250_000;
-
-  if (midA.length * midB.length <= maxLcsCells) {
-    const m = midA.length;
-    const n = midB.length;
-    const dp: Uint32Array[] = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
-    for (let i = m - 1; i >= 0; i--) {
-      for (let j = n - 1; j >= 0; j--) {
-        dp[i][j] = midA[i] === midB[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-      }
-    }
-    let i = 0;
-    let j = 0;
-    while (i < m && j < n) {
-      if (midA[i] === midB[j]) {
-        raw.push({ kind: "context", oldLine: start + i + 1, newLine: start + j + 1, text: midA[i] });
-        i += 1;
-        j += 1;
-      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-        raw.push({ kind: "removed", oldLine: start + i + 1, text: midA[i] });
-        i += 1;
-      } else {
-        raw.push({ kind: "added", newLine: start + j + 1, text: midB[j] });
-        j += 1;
-      }
-    }
-    while (i < m) {
-      raw.push({ kind: "removed", oldLine: start + i + 1, text: midA[i] });
-      i += 1;
-    }
-    while (j < n) {
-      raw.push({ kind: "added", newLine: start + j + 1, text: midB[j] });
-      j += 1;
-    }
-  } else {
-    for (let i = 0; i < midA.length; i++) raw.push({ kind: "removed", oldLine: start + i + 1, text: midA[i] });
-    for (let j = 0; j < midB.length; j++) raw.push({ kind: "added", newLine: start + j + 1, text: midB[j] });
-  }
-
-  for (let k = 0; k < a.length - 1 - endA; k++) {
-    raw.push({ kind: "context", oldLine: endA + 2 + k, newLine: endB + 2 + k, text: a[endA + 1 + k] });
-  }
-
-  let added = 0;
-  let removed = 0;
-  const keep = new Uint8Array(raw.length);
-  for (let idx = 0; idx < raw.length; idx++) {
-    if (raw[idx].kind === "added") added += 1;
-    if (raw[idx].kind === "removed") removed += 1;
-    if (raw[idx].kind !== "context") {
-      const from = Math.max(0, idx - contextLines);
-      const to = Math.min(raw.length - 1, idx + contextLines);
-      for (let k = from; k <= to; k++) keep[k] = 1;
-    }
-  }
-
-  const lines: DiffLine[] = [];
-  let skipping = false;
-  for (let idx = 0; idx < raw.length; idx++) {
-    if (!keep[idx]) {
-      skipping = true;
-      continue;
-    }
-    if (skipping) {
-      const next = raw[idx];
-      lines.push({
-        kind: "hunk",
-        text: `@@ -${next.oldLine ?? "?"} +${next.newLine ?? "?"} @@`
-      });
-      skipping = false;
-    }
-    lines.push(raw[idx]);
-  }
-
-  return { lines, added, removed };
-}
 
 export class FileDiffPreviewModal extends Modal {
   private showFull = false;

@@ -6,6 +6,7 @@ import { durationLabel } from "../reader-tools";
 import { progressLabel, type ReadingState } from "../reading-state";
 import { isManagedPath } from "../vault";
 import { BookArticleModal } from "./book-article-modal";
+import type { BookAi } from "./book-ai-panel";
 import { openBookReader } from "./book-reader-view";
 
 /** Keep controls outside both the editor document and the rendered Markdown. */
@@ -13,7 +14,7 @@ export class BookCardBanners extends Component {
   private banners = new Map<MarkdownView, HTMLElement>();
   private timer?: number;
 
-  constructor(private app: App, private library: BookLibrary, private reading: ReadingState) { super(); }
+  constructor(private app: App, private library: BookLibrary, private reading: ReadingState, private ai?: BookAi) { super(); }
 
   onload(): void {
     const { workspace, vault, metadataCache } = this.app;
@@ -107,7 +108,7 @@ export class BookCardBanners extends Component {
     banner.createSpan({cls:"tc-book-stats",text:"正在读取共读统计…"});
     for (const draft of [false, true]) {
       const label = draft ? "从批注起草长文" : "写关联长文";
-      banner.createEl("button", {text:label,attr:{type:"button","aria-label":label}}).onclick = () => new BookArticleModal(this.app,this.library,book,draft).open();
+      banner.createEl("button", {text:label,attr:{type:"button","aria-label":label}}).onclick = () => new BookArticleModal(this.app,this.library,book,draft,this.ai).open();
     }
     return banner;
   }
@@ -124,7 +125,7 @@ export class BookCardBanners extends Component {
     }
     banner.createSpan({ cls: "tc-book-stats", text: `${shared ? "👥 团队共读" : "🔒 私人批注"} · 《${book.title}》` });
     const draft = banner.createEl("button", { text: "从批注起草长文", attr: { type: "button" } });
-    draft.onclick = () => new BookArticleModal(this.app, this.library, book, true).open();
+    draft.onclick = () => new BookArticleModal(this.app, this.library, book, true, this.ai).open();
     if (isMine && book.ebook) {
       const label = shared ? "撤回为私密" : "共享到团队共读";
       const toggle = banner.createEl("button", { text: label, attr: { type: "button" } });

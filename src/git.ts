@@ -10,8 +10,11 @@ import { mergeAssetManifests, serializeManifest, validateManifest } from "./mani
 import { isPotentialPluginPath, isSharedPluginPath, mergeSharedPluginIds, mergeSharedPluginState, parseSharedPluginState, pluginIdFromPath, readSharedPluginIds, readSharedPluginIdsFromGitignore, readSharedPluginState, SHARED_PLUGIN_STATE_PATH, serializeSharedPluginState, stripSharedPluginsFromGitignore, updateSharedPluginsInGitignore, writeSharedPluginIds } from "./shared-plugins";
 import { mergeFileAuthorRegistries, parseFileAuthorRegistry, serializeFileAuthorRegistry } from "./file-authors";
 import { copyToArrayBuffer } from "./crypto";
+import { buildIndex, CONFLICT_STATE_PATH, corruptIndex, INDEX_PATH, isControlFile, isIndexParseError, isMetadataScratch, removeControlFile, restoreControlFile, writeControlFile, type IndexEntry } from "./git-metadata";
 
-const CONFLICT_STATE_PATH = ".git/team-core-conflict.json";
+// Multiple repository instances can observe the same incident during startup.
+// Serialize only the exceptional repair path, then recheck the on-disk index.
+let pendingIndexRepair = Promise.resolve();
 const LINEBREAKS = /^.*(\r?\n|$)/gm;
 const EMPTY_TREE_OID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
@@ -327,23 +330,38 @@ function basename(path: string): string {
 
 export function createGitFs(vault: BinaryVault, shouldPruneAssetsDir?: () => boolean) {
   const read = async (path: string, options?: { encoding?: string }): Promise<string | Uint8Array> => {
+    const file = cleanPath(path);
+    let data: ArrayBuffer;
     try {
-      const data = await vault.read(cleanPath(path));
-      if (options?.encoding === "utf8") return new TextDecoder().decode(data);
-      return new Uint8Array(data);
+      data = await vault.read(file);
     } catch (error) {
-      throw new GitFsError(String(error), "ENOENT");
+      if (!isControlFile(file)) throw new GitFsError(String(error), "ENOENT");
+      try {
+        if (!await restoreControlFile(vault, file)) throw new GitFsError(String(error), "ENOENT");
+        data = await vault.read(file);
+      } catch (retryError) {
+        // isomorphic-git turns read failures into a missing (empty) staging
+        // area. Force a parse error and a direct recheck on actual I/O failure.
+        if (file === INDEX_PATH && !(retryError instanceof GitFsError)) return new Uint8Array();
+        throw retryError;
+      }
     }
+    return options?.encoding === "utf8" ? new TextDecoder().decode(data) : new Uint8Array(data);
   };
   const write = async (path: string, data: string | Uint8Array | ArrayBuffer): Promise<void> => {
     const value = typeof data === "string" ? new TextEncoder().encode(data) : data instanceof Uint8Array ? data : new Uint8Array(data);
-    await vault.write(cleanPath(path), copyToArrayBuffer(value));
+    const file = cleanPath(path);
+    if (isControlFile(file)) await writeControlFile(vault, file, copyToArrayBuffer(value));
+    else await vault.write(file, copyToArrayBuffer(value));
   };
   return {
     promises: {
       readFile: read,
       writeFile: write,
-      unlink: (path: string) => vault.remove(cleanPath(path)),
+      unlink: (path: string) => {
+        const file = cleanPath(path);
+        return isControlFile(file) ? removeControlFile(vault, file) : vault.remove(file);
+      },
       rmdir: (path: string) => vault.rmdir(cleanPath(path)),
       mkdir: (path: string) => vault.mkdir(cleanPath(path)),
       rename: (from: string, to: string) => vault.rename(cleanPath(from), cleanPath(to)),
@@ -351,6 +369,7 @@ export function createGitFs(vault: BinaryVault, shouldPruneAssetsDir?: () => boo
         const cleaned = cleanPath(path);
         const listed = await vault.list(cleaned === "." ? "" : cleaned);
         const names = [...(listed.files ?? []), ...(listed.folders ?? [])].map(basename);
+        if (cleaned === ".git" || cleaned.startsWith(".git/refs")) return names.filter(name => !isMetadataScratch(name));
         if ((!cleaned || cleaned === ".") && shouldPruneAssetsDir?.()) {
           return names.filter((name) => name !== "assets");
         }
@@ -425,7 +444,85 @@ export class GitRepository {
   }
 
   async exists(): Promise<boolean> {
-    return this.vault.exists(".git/HEAD");
+    return restoreControlFile(this.vault, ".git/HEAD");
+  }
+
+  /** Only replay index reads and idempotent staging, never a commit or merge. */
+  private async withHealthyIndex<T>(operation: () => Promise<T>): Promise<T> {
+    try { return await operation(); }
+    catch (error) {
+      if (!isIndexParseError(error)) throw error;
+      const repair = pendingIndexRepair.then(() => this.repairCorruptIndexIfNeeded());
+      pendingIndexRepair = repair.catch(() => undefined);
+      await repair;
+      return operation();
+    }
+  }
+
+  private async repairCorruptIndexIfNeeded(): Promise<void> {
+    const original = await this.vault.read(INDEX_PATH);
+    if (!await corruptIndex(original)) return;
+    if (await this.vault.exists(".git/index.lock")) throw new Error("重建期间 Git 状态发生变化，已保留原索引，请稍后重试");
+    const head = await git.resolveRef({ fs: this.fs, dir: "", ref: "HEAD" }).catch((error: unknown) => {
+      if (error && typeof error === "object" && "code" in error && error.code === "NotFoundError") return undefined;
+      throw error;
+    });
+    const entries: IndexEntry[] = [];
+    // TREE resolves an unborn symbolic HEAD as an empty tree; missing/corrupt
+    // objects and other unresolved refs still abort the repair.
+    await walk({ fs: this.fs, dir: "", trees: [TREE({ ref: head ?? "HEAD" })], map: async (filepath, [entry]) => {
+      if (entry && await entry.type() !== "tree") entries.push({ filepath, oid: await entry.oid(), mode: await entry.mode() });
+    } });
+
+    // Build a private HEAD baseline in memory. Only Git objects and the final
+    // complete index may reach disk; no checkout or worktree rewrite is needed.
+    let candidate = await buildIndex(entries);
+    const conflict = await this.readConflictState();
+    if (!conflict) {
+      const shadow = createGitFs(this.vault, () => this.pruneAssetsOnRootReaddir);
+      const { readFile, writeFile, lstat } = shadow.promises;
+      const tracked = new Map(entries.map(entry => [entry.filepath, entry]));
+      // Record the stat *before* hashing. Reuse it only for verified matches,
+      // so retrying status won't rehash and rewrite the index per clean file.
+      shadow.promises.lstat = async path => {
+        const stat = await lstat(path);
+        const entry = tracked.get(cleanPath(path));
+        if (entry && stat.isFile()) {
+          entry.size = stat.size;
+          entry.mtimeMs = stat.mtimeMs;
+        }
+        return stat;
+      };
+      shadow.promises.readFile = async (path, opts) => cleanPath(path) === INDEX_PATH ? new Uint8Array(candidate) : readFile(path, opts);
+      shadow.promises.writeFile = async (path, bytes) => {
+        const file = cleanPath(path);
+        if (file === INDEX_PATH && bytes instanceof Uint8Array) candidate = copyToArrayBuffer(bytes);
+        else if (file.startsWith(".git/objects/")) await writeFile(path, bytes);
+        else throw new Error(`重建索引时拒绝写入：${file}`);
+      };
+      const shared = await this.currentSharedPluginIds();
+      const changes = await this.readStatusMatrix(shadow, undefined, shared);
+      const modified: string[] = [];
+      for (const [path, baseline, workdir] of changes) {
+        if (baseline === workdir) continue;
+        if (workdir === 0) {
+          if (await this.vault.exists(path)) throw new Error(`重建索引时无法确认文件状态：${path}`);
+          tracked.delete(path);
+        } else modified.push(path);
+      }
+      candidate = await buildIndex([...tracked.values()]);
+      if (modified.length) await git.add({ fs: shadow, dir: "", filepath: modified });
+    }
+
+    if (await corruptIndex(candidate)) throw new Error("重建的 Git 索引未通过校验");
+    const current = new Uint8Array(await this.vault.read(INDEX_PATH));
+    const previous = new Uint8Array(original);
+    if (await this.headOid() !== head || await this.vault.exists(".git/index.lock") ||
+        current.length !== previous.length || !current.every((byte, i) => byte === previous[i])) {
+      throw new Error("重建期间 Git 状态发生变化，已保留原索引，请稍后重试");
+    }
+    await writeControlFile(this.vault, INDEX_PATH, candidate);
+    this.logger.warn("本地 Git 索引损坏，已从 HEAD 重建并保留工作区文件", { head, previousBytes: original.byteLength, conflict: Boolean(conflict) });
   }
 
   async init(): Promise<void> {
@@ -436,7 +533,7 @@ export class GitRepository {
   /** Standardize knowledge-base repositories on content-only file tracking. */
   async configureWorktreeMode(): Promise<void> {
     await git.setConfig({ fs: this.fs, dir: "", path: "core.filemode", value: "false" });
-    await this.clearIgnoredModeOnlyIndexChanges();
+    await this.withHealthyIndex(() => this.clearIgnoredModeOnlyIndexChanges());
     await ensureGitCliGuardHooks(this.vault, this.configDir);
   }
 
@@ -462,7 +559,7 @@ export class GitRepository {
     // valid bootstrap file when no local repository exists so checkout can
     // proceed without weakening Git's protection for real local files.
     let bootstrapState: ArrayBuffer | undefined;
-    if (!(await this.vault.exists(".git/HEAD")) && await this.vault.exists(SHARED_PLUGIN_STATE_PATH)) {
+    if (!(await this.exists()) && await this.vault.exists(SHARED_PLUGIN_STATE_PATH)) {
       try {
         await readSharedPluginState(this.vault);
         bootstrapState = await this.vault.read(SHARED_PLUGIN_STATE_PATH);
@@ -561,7 +658,7 @@ export class GitRepository {
     for (const candidate of [...new Set(paths.map(normalizeVaultPath).filter(Boolean))].sort()) {
       if (candidate === MANIFEST_PATH || !isManagedPath(candidate, this.configDir, sharedPluginIds) || !tracked.has(candidate)) continue;
       await this.writeTreeFile(head, candidate);
-      await git.resetIndex({ fs: this.fs, dir: "", filepath: candidate }).catch(() => undefined);
+      await this.withHealthyIndex(() => git.resetIndex({ fs: this.fs, dir: "", filepath: candidate }));
       restored.push(candidate);
     }
     return restored;
@@ -578,18 +675,18 @@ export class GitRepository {
     const tracked = new Set(await git.listFiles({ fs: this.fs, dir: "", ref: head }));
     if (tracked.has(filepath)) {
       await this.writeTreeFile(head, filepath);
-      await git.resetIndex({ fs: this.fs, dir: "", filepath });
+      await this.withHealthyIndex(() => git.resetIndex({ fs: this.fs, dir: "", filepath }));
       return "restored";
     }
     // A locally added file has no HEAD counterpart. Removing it is the Git
     // equivalent of discarding an uncommitted addition.
     if (await this.vault.exists(filepath)) await this.vault.remove(filepath);
-    await git.remove({ fs: this.fs, dir: "", filepath }).catch(() => undefined);
+    await this.withHealthyIndex(() => git.remove({ fs: this.fs, dir: "", filepath }));
     return "removed";
   }
 
   private async readConflictState(): Promise<GitConflictState | undefined> {
-    if (!(await this.vault.exists(CONFLICT_STATE_PATH))) return undefined;
+    if (!(await restoreControlFile(this.vault, CONFLICT_STATE_PATH))) return undefined;
     try {
       const value = JSON.parse(new TextDecoder().decode(await this.vault.read(CONFLICT_STATE_PATH))) as Partial<GitConflictState>;
       if (value.version !== 1
@@ -608,11 +705,11 @@ export class GitRepository {
 
   private async writeConflictState(state: GitConflictState): Promise<void> {
     const encoded = new TextEncoder().encode(`${JSON.stringify(state, null, 2)}\n`);
-    await this.vault.write(CONFLICT_STATE_PATH, encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength));
+    await writeControlFile(this.vault, CONFLICT_STATE_PATH, copyToArrayBuffer(encoded));
   }
 
   private async clearConflictState(): Promise<void> {
-    if (await this.vault.exists(CONFLICT_STATE_PATH)) await this.vault.remove(CONFLICT_STATE_PATH);
+    await removeControlFile(this.vault, CONFLICT_STATE_PATH);
   }
 
   private async requireConflictState(): Promise<GitConflictState> {
@@ -940,8 +1037,20 @@ export class GitRepository {
     if (!filepath || isPrivatePath(filepath)) return;
     const sharedPluginIds = await this.currentSharedPluginIds();
     if (!isManagedPath(filepath, this.configDir, sharedPluginIds)) return;
-    if (await this.vault.exists(filepath)) await git.add({ fs: this.fs, dir: "", filepath });
-    else await git.remove({ fs: this.fs, dir: "", filepath }).catch(() => undefined);
+    await this.withHealthyIndex(async () => {
+      if (await this.vault.exists(filepath)) {
+        try {
+          await git.add({ fs: this.fs, dir: "", filepath });
+          return;
+        } catch (error: unknown) {
+          // A rename can overtake the original create/modify event. Only
+          // reconcile its vanished source, never a missing Git object or I/O error.
+          const failure = error as { code?: string; data?: { what?: string } } | undefined;
+          if (failure?.code !== "NotFoundError" || failure.data?.what !== filepath || await this.vault.exists(filepath)) throw error;
+        }
+      }
+      await git.remove({ fs: this.fs, dir: "", filepath });
+    });
   }
 
   /**
@@ -995,7 +1104,7 @@ export class GitRepository {
       }
     };
     if (includeKnownGitPaths) {
-      collectKnownPaths(await git.listFiles({ fs: this.fs, dir: "" }).catch(() => [] as string[]));
+      collectKnownPaths(await this.withHealthyIndex(() => git.listFiles({ fs: this.fs, dir: "" })));
       collectKnownPaths(await git.listFiles({ fs: this.fs, dir: "", ref: "HEAD" }).catch(() => [] as string[]));
     }
     const collectWorktreePaths = async (folder: string): Promise<void> => {
@@ -1010,6 +1119,10 @@ export class GitRepository {
 
   /** Lists public changes in HEAD ↔ index only, without traversing the Vault. */
   async listPublicStagedChanges(): Promise<PublicWorktreeChange[]> {
+    return this.withHealthyIndex(() => this.readPublicStagedChanges());
+  }
+
+  private async readPublicStagedChanges(): Promise<PublicWorktreeChange[]> {
     const sharedPluginIds = await this.currentSharedPluginIds();
     const changes = await walk({
       fs: this.fs,
@@ -1347,7 +1460,7 @@ export class GitRepository {
 
   private async indexMatchesTreePath(treeOid: string, targetPath: string): Promise<boolean> {
     let matches = false;
-    await walk({
+    await this.withHealthyIndex(() => walk({
       fs: this.fs,
       dir: "",
       trees: [STAGE(), TREE({ ref: treeOid })],
@@ -1360,7 +1473,7 @@ export class GitRepository {
         matches = await stage.oid() === await tree.oid() && await stage.mode() === await tree.mode();
         return undefined;
       }
-    });
+    }));
     return matches;
   }
 
@@ -2003,15 +2116,19 @@ export class GitRepository {
   }
 
   private async publicStatusMatrix(paths?: readonly string[]): Promise<Array<[string, number, number, number]>> {
+    return this.withHealthyIndex(() => this.readStatusMatrix(this.fs, paths));
+  }
+
+  private async readStatusMatrix(fs: ReturnType<typeof createGitFs>, paths?: readonly string[], recoverySharedIds?: readonly string[]): Promise<Array<[string, number, number, number]>> {
     if (paths) {
       const filepaths = [...new Set(paths.map(normalizeVaultPath).filter(Boolean))].filter((path) => !isPrivatePath(path));
       if (!filepaths.length) return [];
-      return git.statusMatrix({ fs: this.fs, dir: "", filepaths, filter: (filepath) => !isPrivatePath(normalizeVaultPath(filepath)) });
+      return git.statusMatrix({ fs, dir: "", filepaths, filter: (filepath) => !isPrivatePath(normalizeVaultPath(filepath)) });
     }
-    const root = await this.vault.list("").catch(() => ({ files: [], folders: [] }));
-    const indexed = await git.listFiles({ fs: this.fs, dir: "" }).catch(() => [] as string[]);
-    const headed = await git.listFiles({ fs: this.fs, dir: "", ref: "HEAD" }).catch(() => [] as string[]);
-    const trackedAssets = new Set<string>(
+    const root = await this.vault.list("");
+    const indexed = await git.listFiles({ fs, dir: "" });
+    const headed = await git.listFiles({ fs, dir: "", ref: "HEAD" }).catch(() => [] as string[]);
+    const trackedAssets = new Set<string>(recoverySharedIds ? [] :
       [...indexed, ...headed].map(normalizeVaultPath).filter((path) => isAssetPath(path))
     );
     const roots = [...(root.files ?? []), ...(root.folders ?? []), ...indexed, ...headed]
@@ -2023,11 +2140,13 @@ export class GitRepository {
     this.pruneAssetsOnRootReaddir = trackedAssets.size === 0;
     try {
       return await git.statusMatrix({
-        fs: this.fs,
+        fs,
+        refresh: !recoverySharedIds,
         dir: "",
         filepaths: filepaths.length ? filepaths : [".team"],
         filter: (filepath) => {
           const normalized = normalizeVaultPath(filepath);
+          if (recoverySharedIds && !isManagedPath(normalized, this.configDir, recoverySharedIds)) return false;
           if (isPrivatePath(normalized)) return false;
           if (normalized === "assets" || isAssetPath(normalized)) return trackedAssets.has(normalized) || (normalized === "assets" && trackedAssets.size > 0);
           return true;
@@ -2085,7 +2204,7 @@ export class GitRepository {
 
   private async repairPrivateIndexBoundary(): Promise<void> {
     let hasPrivateTree = false;
-    await walk({
+    await this.withHealthyIndex(() => walk({
       fs: this.fs,
       dir: "",
       trees: [STAGE()],
@@ -2098,7 +2217,7 @@ export class GitRepository {
         // deliberately not a statusMatrix/listFiles traversal of the vault.
         return path === "." ? undefined : null;
       }
-    });
+    }));
     if (!hasPrivateTree) return;
     const privatePaths = await walk({
       fs: this.fs,
@@ -2119,7 +2238,7 @@ export class GitRepository {
   private async repairIndexBoundary(): Promise<void> {
     await this.repairPrivateIndexBoundary();
     const sharedPluginIds = await this.currentSharedPluginIds();
-    const staged = await git.listFiles({ fs: this.fs, dir: "" }).catch(() => [] as string[]);
+    const staged = await this.withHealthyIndex(() => git.listFiles({ fs: this.fs, dir: "" }));
     const forbidden = staged
       .map(normalizeVaultPath)
       .filter((path) => path && !isManagedPath(path, this.configDir, sharedPluginIds));
