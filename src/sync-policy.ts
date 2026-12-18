@@ -30,6 +30,7 @@ export interface PublicFolderDeletionPaths {
 export interface RemoteReconciliationResult {
   conflicts: string[];
   deferred: boolean;
+  reconciled?: boolean;
 }
 
 /** Shared plugin files and their team-wide enablement/rule state affect every member. */

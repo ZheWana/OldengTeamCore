@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { TFile, TFolder, type App, type Vault } from "obsidian";
-import { mkdtemp, mkdir, open, readdir, readFile, rm, stat, rename, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, open, readdir, readFile, rm, rmdir, stat, rename, writeFile } from "node:fs/promises";
 import { execFile, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -246,7 +246,9 @@ class NodeVault implements BinaryVault {
   }
   mkdir(path: string): Promise<void> { return mkdir(this.resolve(path), { recursive: true }); }
   remove(path: string): Promise<void> { return rm(this.resolve(path), { recursive: true, force: true }); }
-  rmdir(path: string): Promise<void> { return rm(this.resolve(path), { recursive: true, force: true }); }
+  rmdir(path: string, recursive = false): Promise<void> {
+    return recursive ? rm(this.resolve(path), { recursive, force: true }) : rmdir(this.resolve(path));
+  }
   rename(path: string, newPath: string): Promise<void> {
     return rename(this.resolve(path), this.resolve(newPath));
   }
@@ -262,7 +264,7 @@ function coordinatorTestApp(vault: NodeVault): App {
     list: (path: string) => vault.list(path),
     mkdir: (path: string) => vault.mkdir(path),
     remove: (path: string) => vault.remove(path),
-    rmdir: (path: string, _recursive?: boolean) => vault.rmdir(path),
+    rmdir: (path: string, recursive?: boolean) => vault.rmdir(path, recursive),
     rename: (path: string, newPath: string) => vault.rename(path, newPath),
     getResourcePath: () => ""
   };
@@ -391,9 +393,11 @@ async function runGit(args: string[], cwd?: string): Promise<string> {
 
 async function startGitHttpServer(projectRoot: string, beforeFirstPush: () => Promise<void>) {
   let pushHookPending = true;
+  const requests: string[] = [];
   const server = createServer(async (request, response) => {
     try {
       const url = new URL(request.url ?? "/", "http://127.0.0.1");
+      requests.push(`${request.method} ${url.pathname}${url.search}`);
       if (pushHookPending && url.searchParams.get("service") === "git-receive-pack") {
         pushHookPending = false;
         await beforeFirstPush();
@@ -452,6 +456,7 @@ async function startGitHttpServer(projectRoot: string, beforeFirstPush: () => Pr
   if (!address || typeof address === "string") throw new Error("Unable to resolve Git test server port");
   return {
     url: `http://127.0.0.1:${address.port}/repo.git`,
+    requests,
     close: () => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))
   };
 }
@@ -745,7 +750,8 @@ describe("private-note synchronization", () => {
       current.publicSyncTransaction = { version: 1, id: "a".repeat(24), baseOid: "b".repeat(40), phase: "stashed", startedAt: new Date().toISOString() };
       if (force) await vault.write("old/public.md", encode("old"));
       for (const path of baseline.pendingPaths!) await vault.write(`私人笔记/${path}`, encode(`local ${path}`));
-      await sync.cloneRemote(force);
+      if (force) await sync.resetPublicNotes();
+      else await sync.cloneRemote();
       expect(decode(await vault.read("AGENTS.md"))).toBe(guide);
       expect(decode(await vault.read("public.md"))).toBe("team");
       expect(await vault.exists("old/public.md")).toBe(false);
@@ -760,7 +766,7 @@ describe("private-note synchronization", () => {
 
       const recover = vi.spyOn(GitRepository.prototype, "recoverManagedWorktree");
       try {
-        await sync.pullPrivateNotes(true);
+        await sync.resetPrivateNotes();
         expect(recover).not.toHaveBeenCalled();
       } finally { recover.mockRestore(); }
       expect(requests.some(request => request.endsWith("index.json"))).toBe(true);
@@ -796,6 +802,20 @@ describe("private-note synchronization", () => {
       await vault.write("私人笔记/deep/A.md/draft.md", encode("keep this folder"));
       await expect(sync.pull(vault, state, undefined, true)).rejects.toThrow(/文件夹占用/);
       expect(decode(await vault.read("私人笔记/deep/A.md/draft.md"))).toBe("keep this folder");
+      await vault.rmdir("私人笔记", true);
+      const current = settings({ privateSyncEnabled: true, privateSyncState: state });
+      const coordinator = new SyncCoordinator(coordinatorTestApp(vault), () => current, {
+        onSnapshot() {}, onNotice() {}, onRestartRequired() {}, onPrivateSyncState() {}
+      }, logger);
+      await coordinator.prepareLocalVault();
+      expect(await vault.exists("私人笔记")).toBe(false);
+      await expect(sync.restoreBaselinePath(vault, state, "deep/A.md")).rejects.toThrow(/目录缺失/);
+      await expect(sync.pull(vault, state)).rejects.toThrow(/目录缺失/);
+      vi.spyOn(remote, "readIndex").mockRejectedValueOnce(new Error("offline"));
+      await expect(sync.pull(vault, state, undefined, true)).rejects.toThrow("offline");
+      await expect(sync.sync(vault, state, undefined, true)).rejects.toThrow(/目录缺失/);
+      await sync.pull(vault, state, undefined, true);
+      expect(decode(await vault.read("私人笔记/deep/A.md"))).toBe("keep");
       expect(publish).not.toHaveBeenCalled();
     } finally { await rm(root, { recursive: true, force: true }); }
   });
@@ -1045,8 +1065,10 @@ describe("private-note synchronization", () => {
       const synchronizer = new PrivateNotesSynchronizer(settings({ privateSyncEnabled: true }), logger, remote);
       const baseline = await synchronizer.sync(vault, { version: 1, entries: {} });
       remote.indexWrites = 0;
+      const initialize = vi.spyOn(remote, "initialize");
       await synchronizer.sync(vault, baseline.state);
       expect(remote.indexWrites).toBe(0);
+      expect(initialize).not.toHaveBeenCalled();
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -1664,13 +1686,14 @@ describe("manifest and vault path rules", () => {
   it("prunes ordinary empty folders while preserving local-only roots", async () => {
     const root = await mkdtemp(join(tmpdir(), "team-core-empty-folders-"));
     try {
-      class WindowsDirectoryVault extends NodeVault {
-        override rmdir(path: string, recursive = false): Promise<void> {
-          if (!recursive) return Promise.reject(new Error(`Path is a directory: ${path}`));
+      class ConcurrentEditVault extends NodeVault {
+        override async rmdir(path: string, recursive = false): Promise<void> {
+          if (path === "edited") await this.write("edited/new.md", encode("new"));
           return super.rmdir(path, recursive);
         }
       }
-      const vault = new WindowsDirectoryVault(root);
+      const vault = new ConcurrentEditVault(root);
+      await vault.mkdir("edited");
       await vault.mkdir("gone/nested");
       await vault.mkdir("kept");
       await vault.write("kept/note.md", encode("note"));
@@ -1679,6 +1702,7 @@ describe("manifest and vault path rules", () => {
       await vault.mkdir(".obsidian/plugins");
       expect(await pruneEmptyManagedFolders(vault, ".obsidian")).toEqual(["gone", "gone/nested"]);
       expect(await vault.exists("gone")).toBe(false);
+      expect(decode(await vault.read("edited/new.md"))).toBe("new");
       expect(await vault.exists("kept")).toBe(true);
       expect(await vault.exists("assets")).toBe(true);
       expect(await vault.exists("私人笔记/empty")).toBe(true);
@@ -2541,6 +2565,9 @@ describe("remote attachment materialization", () => {
         onSnapshot() {}, onNotice() {}, onRestartRequired() {}, onPrivateSyncState() {}
       }, logger);
       Object.assign(app.vault, { cachedRead: app.vault.read });
+      await vault.write("私人笔记/Private.md", encode(`![[${attachment}]]\n`));
+      await coordinator.ensureAttachmentsForFile(Object.assign(new TFile(), { path: "私人笔记/Private.md", extension: "md" }));
+      expect(download).not.toHaveBeenCalled();
       await coordinator.ensureAttachmentsForFile(file);
       expect(download).toHaveBeenCalledExactlyOnceWith(hash, data.byteLength, expect.any(Function));
       expect(await sha256Hex(await vault.read(attachment))).toBe(hash);
@@ -2681,6 +2708,76 @@ describe("sync push reconciliation", () => {
 });
 
 describe("Git repository adapter", () => {
+  it("preserves a completed public push through private failure and detects unpublished commits on reload", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-joint-result-"));
+    const bare = join(root, "repo.git");
+    const vault = new NodeVault(join(root, "client"));
+    let server: Awaited<ReturnType<typeof startGitHttpServer>> | undefined;
+    const personal = vi.spyOn(PrivateNotesSynchronizer.prototype, "sync").mockRejectedValueOnce(new Error("offline"))
+      .mockImplementation(async (_vault, state) => ({ state, uploaded: 0, downloaded: 0, deletedRemote: 0, deletedLocal: 0, conflictsResolved: 0, preservedLocal: 0 }));
+    try {
+      await runGit(["init", "--bare", "--initial-branch=main", bare]);
+      await runGit(["config", "http.receivepack", "true"], bare);
+      server = await startGitHttpServer(root, async () => undefined);
+      const current = settings({ gitUrl: server.url, autoSync: false, privateSyncEnabled: true, privateSyncWithTeam: true,
+        privateWebdavUrl: "https://example.org/dav/", privateSyncState: { version: 1, baselineEstablished: true, entries: {} } });
+      const app = coordinatorTestApp(vault);
+      Object.assign(app, { workspace: { getActiveFile: () => null } });
+      const progress: number[] = [];
+      const reload = () => new SyncCoordinator(app, () => current, {
+        onSnapshot(snapshot) { if (snapshot.progress) progress.push(snapshot.progress.overallPercent); },
+        onNotice() {}, onRestartRequired() {}, onPrivateSyncState() {}, confirmPublicConfigurationChanges: async () => true
+      }, logger);
+      const coordinator = reload();
+      await vault.write("team.md", encode("[[私人笔记/seed.md]]"));
+      await expect(coordinator.initializeEmptyRemote()).rejects.toThrow(/公共笔记引用/);
+      expect(await new GitRepository(vault, current, logger, ".obsidian").headOid()).toBeUndefined();
+      expect(await runGit(["branch", "--list"], bare)).toBe("");
+      await vault.write("team.md", encode("seed"));
+      await coordinator.initializeEmptyRemote();
+      await vault.write("team.md", encode("published"));
+      coordinator.markManagedPathChanged("team.md");
+      progress.length = 0;
+      await coordinator.runManual();
+      expect(await runGit(["show", "main:team.md"], bare)).toBe("published");
+      expect(coordinator.snapshot()).toMatchObject({ areas: { public: { state: "synced" }, private: { state: "offline" } } });
+      expect(Math.max(...progress)).toBeLessThan(100);
+      await coordinator.syncPrivateNotes();
+      expect(coordinator.snapshot().state).toBe("synced");
+      expect(personal).toHaveBeenCalledTimes(2);
+      const repo = new GitRepository(vault, current, logger, ".obsidian");
+      await vault.write("team.md", encode("not published"));
+      await repo.commit("Local only");
+      expect(await repo.hasStagedPublicChanges()).toBe(false);
+      const restarted = reload();
+      await restarted.refreshState();
+      expect(restarted.snapshot()).toMatchObject({ state: "local-changes", localChangeAreas: ["public"] });
+      await restarted.syncPublicNotes();
+      expect(await runGit(["show", "main:team.md"], bare)).toBe("not published");
+      const published = await repo.headOid();
+      server.requests.length = 0;
+      await restarted.syncPublicNotes();
+      expect(restarted.snapshot()).toMatchObject({ state: "synced", publicHead: published });
+      expect(server.requests).toEqual(["GET /repo.git/info/refs?service=git-upload-pack"]);
+      expect(personal).toHaveBeenCalledTimes(2);
+      await vault.write("team.md", encode("edit after disk error"));
+      const stage = vi.spyOn(GitRepository.prototype, "stageManagedEventPath")
+        .mockRejectedValueOnce(new Error("disk full")).mockRejectedValueOnce(new Error("disk full"));
+      try {
+        restarted.markManagedPathChanged("team.md");
+        await restarted.syncPublicNotes();
+        expect(restarted.snapshot()).toMatchObject({ state: "error", localChangeAreas: ["public"] });
+        expect(await runGit(["show", "main:team.md"], bare)).toBe("not published");
+      } finally { stage.mockRestore(); }
+      await restarted.syncPublicNotes();
+      expect(await runGit(["show", "main:team.md"], bare)).toBe("edit after disk error");
+    } finally {
+      personal.mockRestore();
+      await server?.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   it("pushes newly created public notes and published draft bodies on the first sync", async () => {
     const root = await mkdtemp(join(tmpdir(), "team-core-new-public-notes-"));
     const bare = join(root, "repo.git");
@@ -2997,6 +3094,26 @@ describe("Git repository adapter", () => {
     }
   });
 
+  it("guards the bytes actually staged even after the working note is corrected", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-staged-guard-"));
+    try {
+      const vault = new NodeVault(root);
+      const repo = new GitRepository(vault, settings(), logger, ".obsidian");
+      await repo.init();
+      await vault.write("note.md", encode("original"));
+      const base = await repo.commit("Base");
+      await vault.write("note.md", encode("[[私人笔记/draft.md]]"));
+      await repo.stageManagedEventPath("note.md");
+      await vault.write("note.md", encode("corrected"));
+      await expect(repo.commitStaged("Unsafe")).rejects.toThrow(/公共笔记引用/);
+      expect(await repo.headOid()).toBe(base);
+      expect(decode(await vault.read("note.md"))).toBe("corrected");
+      await repo.stageManagedEventPath("note.md");
+      const published = await repo.commitStaged("Corrected");
+      expect(await repo.readRevision(published!, "note.md")).toBe("corrected");
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it("discards one public change without reverting another local file", async () => {
     const root = await mkdtemp(join(tmpdir(), "team-core-discard-one-change-"));
     try {
@@ -3034,6 +3151,15 @@ describe("Git repository adapter", () => {
       await git.add({ fs: repo.fs, dir: "", filepath: "私人笔记/secret.md" });
       await vault.write("notes/base.md", encode("updated\n"));
       await repo.stageManagedEventPath("notes/base.md");
+      const base = await repo.headOid();
+      const write = vault.write.bind(vault);
+      const failure = vi.spyOn(vault, "write").mockImplementation((path, data) => path.startsWith(".git/.index.tc-tmp-")
+        ? Promise.reject(new Error("disk full")) : write(path, data));
+      try {
+        await expect(repo.commitStaged("Boundary repair failed")).rejects.toThrow(/disk full/);
+        expect(await repo.headOid()).toBe(base);
+        expect(await git.listFiles({ fs: repo.fs, dir: "" })).toContain("私人笔记/secret.md");
+      } finally { failure.mockRestore(); }
       const commit = await repo.commitStaged("Public update");
       if (!commit) throw new Error("Expected public commit");
       const tree = await git.listFiles({ fs: repo.fs, dir: "", ref: commit });
@@ -3085,6 +3211,7 @@ describe("Git repository adapter", () => {
 
       expect(await repo.restoreManagedPathsFromHead(["notes/restore.md"])).toEqual(["notes/restore.md"]);
       expect(decode(await vault.read("notes/restore.md"))).toBe("restore this\n");
+      await expect(repo.restoreManagedPathsFromHead(["notes/keep.md"])).rejects.toThrow(/已重新出现/);
       expect(decode(await vault.read("notes/keep.md"))).toBe("keep local edit\n");
       expect(await repo.hasUncommittedChanges()).toBe(true);
     } finally {
@@ -3129,6 +3256,85 @@ describe("Git repository adapter", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it.each([false, true])("resumes a partial branch integration without overwriting an intervening edit (stash=%s)", async withStash => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-integration-"));
+    try {
+      const vault = new NodeVault(root);
+      const repo = new GitRepository(vault, settings(), logger, ".obsidian");
+      await repo.init();
+      await vault.write("A.md", encode("base a"));
+      await vault.write("B.md", encode("base b"));
+      const base = await repo.commit("Base");
+      await git.branch({ fs: repo.fs, dir: "", ref: "remote" });
+      await git.checkout({ fs: repo.fs, dir: "", ref: "remote" });
+      await vault.write("A.md", encode("remote a"));
+      await vault.remove("B.md");
+      const target = await repo.commit("Remote");
+      if (!base || !target) throw new Error("Missing fixture commits");
+      await git.checkout({ fs: repo.fs, dir: "", ref: "main" });
+      await git.writeRef({ fs: repo.fs, dir: "", ref: "refs/remotes/origin/main", value: target, force: true });
+      const id = "f".repeat(24);
+      if (withStash) {
+        await vault.write("draft.md", encode("local"));
+        await repo.stageManagedEventPath("draft.md");
+      }
+      const stashOid = withStash ? await repo.createTeamCoreStash(id) : undefined;
+      let current = settings({ lazyAttachments: false });
+      await expect(repo.mergeRemote(async (baseOid, remoteOid) => {
+        current = mergeSettings({ ...current, publicSyncTransaction: { version: 1, id, phase: "integrating", baseOid, remoteOid, stashOid, startedAt: new Date().toISOString() } });
+        await vault.write("B.md", encode("new local edit"));
+      })).rejects.toThrow(/文件已变化/);
+      expect(await repo.headOid()).toBe(base);
+      expect(decode(await vault.read("A.md"))).toBe("remote a");
+      const reload = () => new SyncCoordinator(coordinatorTestApp(vault), () => current, {
+        onSnapshot() {}, onNotice() {}, onRestartRequired() {}, onPrivateSyncState() {}
+      }, logger);
+      await expect(reload().recoverPublicSyncTransaction()).rejects.toThrow(/文件已变化/);
+      expect(current.publicSyncTransaction?.phase).toBe("integrating");
+      expect(decode(await vault.read("B.md"))).toBe("new local edit");
+      await repo.stageManagedEventPath("B.md");
+      await vault.write("B.md", encode("base b"));
+      await expect(reload().recoverPublicSyncTransaction()).rejects.toThrow(/索引已变化/);
+      expect(await repo.headOid()).toBe(base);
+      expect(await repo.listPublicStagedChanges()).toContainEqual({ path: "B.md", status: "modified" });
+      expect(decode(await vault.read("B.md"))).toBe("base b");
+      await repo.stageManagedEventPath("B.md");
+      await reload().recoverPublicSyncTransaction();
+      expect(current.publicSyncTransaction).toBeUndefined();
+      expect(await repo.headOid()).toBe(target);
+      expect(await vault.exists("B.md")).toBe(false);
+      if (withStash) expect(decode(await vault.read("draft.md"))).toBe("local");
+      expect(await repo.findTeamCoreStash(id)).toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("checkpoints only the public index and protects newer worktree edits during parking", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-stash-drift-"));
+    try {
+      const vault = new CountingVault(root);
+      const repo = new GitRepository(vault, settings(), logger, ".obsidian");
+      await repo.init();
+      await vault.write("local.md", encode("base"));
+      await vault.write("other.md", encode("untouched"));
+      const base = await repo.commit("Base");
+      await vault.write("私人笔记/draft.md", encode("private"));
+      await vault.write("local.md", encode("staged"));
+      await repo.stageManagedEventPath("local.md");
+      await vault.write("local.md", encode("newer"));
+      vault.reads.length = 0;
+      const id = "a".repeat(24);
+      await expect(repo.createTeamCoreStash(id)).rejects.toThrow(/文件已变化/);
+      expect(vault.reads).not.toContain("other.md");
+      expect(vault.reads).not.toContain("私人笔记/draft.md");
+      const oid = await repo.findTeamCoreStash(id, undefined, base);
+      expect(await repo.readRevision(oid!, "local.md")).toBe("staged");
+      expect(decode(await vault.read("local.md"))).toBe("newer");
+      expect(await repo.headOid()).toBe(base);
+    } finally { await rm(root, { recursive: true, force: true }); }
   });
 
   it("parks a safe staged change, merges remote work, and restores the local index", async () => {
@@ -3176,6 +3382,51 @@ describe("Git repository adapter", () => {
     }
   });
 
+  it.each(["stashed", "restoring", "restored"] as const)("preserves newer edits on restart after %s, including a staged deletion", async phase => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-protected-replay-"));
+    try {
+      const vault = new NodeVault(root);
+      const current = settings({ gitUsername: "recovery-user" });
+      const repo = new GitRepository(vault, current, logger, ".obsidian");
+      await repo.init();
+      await vault.write("A.md", encode("base"));
+      await vault.write("B.md", encode("delete"));
+      const baseOid = await repo.commit("Base");
+      if (!baseOid) throw new Error("Expected base");
+      await vault.write("A.md", encode("checkpoint"));
+      await vault.remove("B.md");
+      await repo.stageManagedEventPath("A.md");
+      await repo.stageManagedEventPath("B.md");
+      const id = "a".repeat(24);
+      const stashOid = await repo.createTeamCoreStash(id);
+      if (phase === "restored") await repo.applyTeamCoreStash(id, stashOid);
+      current.publicSyncTransaction = { version: 1, phase, id, baseOid, stashOid, startedAt: new Date().toISOString() };
+      await vault.write("A.md", encode("later edit"));
+      const save = vi.fn(async () => {});
+      const sync = new SyncCoordinator(coordinatorTestApp(vault), () => current, {
+        onSnapshot() {}, onNotice() {}, onRestartRequired() {}, onPrivateSyncState() {}, onPublicSyncTransaction: save
+      }, logger);
+      if (phase !== "restored") {
+        await expect(sync.recoverPublicSyncTransaction()).rejects.toThrow(/文件已变化/);
+        expect(decode(await vault.read("A.md"))).toBe("later edit");
+        expect(await repo.findTeamCoreStash(id, stashOid)).toBe(stashOid);
+        expect(current.publicSyncTransaction?.phase).toBe("restoring");
+        await vault.write("A.md", encode("base"));
+      } else {
+        save.mockRejectedValueOnce(new Error("journal write failed"));
+        await expect(sync.recoverPublicSyncTransaction()).rejects.toThrow("journal write failed");
+        expect(current.publicSyncTransaction?.phase).toBe("restored");
+      }
+      await sync.recoverPublicSyncTransaction();
+      expect(decode(await vault.read("A.md"))).toBe(phase === "restored" ? "later edit" : "checkpoint");
+      expect(await vault.exists("B.md")).toBe(false);
+      expect(current.publicSyncTransaction).toBeUndefined();
+      expect(await repo.findTeamCoreStash(id, stashOid)).toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("recovers an interrupted multi-file pull-first replay and clears its checkpoint", async () => {
     const root = await mkdtemp(join(tmpdir(), "team-core-pull-first-recovery-"));
     try {
@@ -3202,6 +3453,7 @@ describe("Git repository adapter", () => {
       await git.writeRef({ fs: repo.fs, dir: "", ref: "refs/remotes/origin/main", value: remoteCommit, force: true });
 
       const transactionId = "d123456789abcdef01234567";
+      const baseOid = await repo.headOid() as string;
       const stashOid = await repo.createTeamCoreStash(transactionId);
       expect(await repo.mergeRemote()).toEqual({ merged: true, conflicts: [] });
       const replay = await repo.planTeamCoreStashReplay(transactionId, stashOid);
@@ -3214,7 +3466,7 @@ describe("Git repository adapter", () => {
         publicSyncTransaction: {
           version: 1,
           id: transactionId,
-          baseOid: await repo.headOid() as string,
+          baseOid,
           phase: "restoring",
           startedAt: "2026-12-10T00:00:00.000Z",
           stashOid,
@@ -3230,6 +3482,16 @@ describe("Git repository adapter", () => {
         onPrivateSyncState() {}
       }, logger);
 
+      const checkpoint = interrupted.publicSyncTransaction!;
+      interrupted.publicSyncTransaction = { ...checkpoint, phase: "restored", stashOid: remoteCommit };
+      await expect(coordinator.recoverPublicSyncTransaction()).rejects.toThrow(/暂存与事务记录不匹配/);
+      interrupted.publicSyncTransaction = { ...checkpoint, mergedOid: baseOid };
+      await expect(coordinator.recoverPublicSyncTransaction()).rejects.toThrow(/合并快照与同步暂存不匹配/);
+      interrupted.publicSyncTransaction = { ...checkpoint, mergedOid: remoteCommit };
+      await expect(coordinator.recoverPublicSyncTransaction()).rejects.toThrow(/合并快照与同步暂存不匹配/);
+      expect(await repo.findTeamCoreStash(transactionId)).toBe(stashOid);
+      expect(decode(await vault.read("notes/remote.md"))).toBe("remote update\n");
+      interrupted.publicSyncTransaction = checkpoint;
       await coordinator.recoverPublicSyncTransaction();
 
       expect(interrupted.publicSyncTransaction).toBeUndefined();
@@ -3314,7 +3576,7 @@ describe("Git repository adapter", () => {
     }
   });
 
-  it("routes a true same-line checkpoint replay conflict through the existing editor without creating a commit", async () => {
+  it.each([false, true])("resolves a same-line replay conflict without moving HEAD (restart=%s)", async restart => {
     const root = await mkdtemp(join(tmpdir(), "team-core-pull-first-conflict-"));
     try {
       const vault = new NodeVault(root);
@@ -3333,6 +3595,7 @@ describe("Git repository adapter", () => {
       await vault.write("notes/shared.md", encode("local\n"));
       await repo.stageManagedEventPath("notes/shared.md");
       await git.writeRef({ fs: repo.fs, dir: "", ref: "refs/remotes/origin/main", value: remoteCommit, force: true });
+      const baseOid = await repo.headOid() as string;
       const transactionId = "3123456789abcdef01234567";
       const stashOid = await repo.createTeamCoreStash(transactionId);
       expect(await repo.mergeRemote()).toEqual({ merged: true, conflicts: [] });
@@ -3342,7 +3605,29 @@ describe("Git repository adapter", () => {
       expect(replay.conflicts).toEqual(["notes/shared.md"]);
       const session = await repo.getConflictEditorSession();
       expect(session.files).toEqual([{ path: "notes/shared.md", base: "base\n", local: "local\n", remote: "remote\n" }]);
-      expect(await repo.resolveConflicts([{ path: "notes/shared.md", content: "combined\n" }])).toBe(headBeforeResolution);
+      const resolutions = [{ path: "notes/shared.md", content: "combined\n" }];
+      if (restart) {
+        const current = settings({ publicSyncTransaction: { id: transactionId, version: 1, baseOid, remoteOid: remoteCommit,
+          stashOid, phase: "conflict", startedAt: new Date().toISOString() } });
+        const reload = () => new SyncCoordinator(coordinatorTestApp(vault), () => current, {
+          onSnapshot() {}, onNotice() {}, onRestartRequired() {}, onPrivateSyncState() {}
+        }, logger);
+        const original = current.publicSyncTransaction!;
+        current.publicSyncTransaction = { ...original, remoteOid: baseOid };
+        await expect(reload().recoverPublicSyncTransaction()).rejects.toThrow(/冲突记录与同步事务不匹配/);
+        await expect(reload().resolveConflicts(resolutions)).rejects.toThrow(/冲突记录与同步事务不匹配/);
+        expect(await repo.conflictedFiles()).toEqual(["notes/shared.md"]);
+        current.publicSyncTransaction = original;
+        const fail = vi.spyOn(GitRepository.prototype, "applyTeamCoreMergedSnapshot").mockRejectedValueOnce(new Error("interrupted"));
+        try { await expect(reload().resolveConflicts(resolutions)).rejects.toThrow("interrupted"); }
+        finally { fail.mockRestore(); }
+        expect(current.publicSyncTransaction).toMatchObject({ phase: "restoring", mergedOid: expect.stringMatching(/^[a-f0-9]{40}$/) });
+        expect(decode(await vault.read("notes/shared.md"))).toBe("remote\n");
+        await reload().recoverPublicSyncTransaction();
+        expect(current.publicSyncTransaction).toBeUndefined();
+        expect(await repo.conflictedFiles()).toEqual([]);
+        expect(await repo.findTeamCoreStash(transactionId)).toBeUndefined();
+      } else expect(await repo.resolveConflicts(resolutions)).toBe(headBeforeResolution);
       expect(await repo.headOid()).toBe(headBeforeResolution);
       expect(decode(await vault.read("notes/shared.md"))).toBe("combined\n");
       expect(await repo.listPublicStagedChanges()).toEqual([{ path: "notes/shared.md", status: "modified" }]);
@@ -3486,6 +3771,10 @@ describe("Git repository adapter", () => {
       await repo.commit("Base shared plugin configuration");
       expect(await readSharedPluginIdsFromGitignore(decode(await vault.read(".gitignore")), ".obsidian")).toEqual(["calendar"]);
       expect(await git.listFiles({ fs: repo.fs, dir: "", ref: "HEAD" })).toContain(".obsidian/plugins/calendar/data.json");
+      const write = vi.spyOn(vault, "write");
+      expect(await repo.stageSharedPluginWorktreeChanges()).toEqual([]);
+      expect(write).not.toHaveBeenCalled();
+      write.mockRestore();
 
       // Simulate a community plugin writing straight to its adapter rather
       // than through an Obsidian Vault event.
@@ -3978,6 +4267,10 @@ describe("Git repository adapter", () => {
       });
       expect(session.baseOid).toMatch(/^[0-9a-f]{40}$/);
       await expect(repo.resolveConflicts([])).rejects.toThrow("每个冲突文件");
+      await expect(repo.resolveConflicts([{ path: "shared.md", content: "[[私人笔记/draft.md]]" }])).rejects.toThrow(/公共笔记引用/);
+      expect(await repo.headOid()).toBe(localCommit);
+      expect(await repo.conflictedFiles()).toEqual(["shared.md"]);
+      expect(decode(await vault.read("shared.md"))).toBe("title\nlocal\n");
 
       const oid = await repo.resolveConflicts([{ path: "shared.md", content: "title\ncombined\n" }]);
       const commit = await git.readCommit({ fs: repo.fs, dir: "", oid });
@@ -4532,9 +4825,10 @@ describe("Git repository adapter", () => {
       const currentSettings = settings({ gitUrl: server.url, autoSync: false });
       const configPrompts: PublicWorktreeChange[][] = [];
       const deletionPrompts: RemoteDeletionGroups[] = [];
+      const progress: number[] = [];
       const app = coordinatorTestApp(vault);
       const coordinator = new SyncCoordinator(app, () => currentSettings, {
-        onSnapshot() {},
+        onSnapshot(snapshot) { if (snapshot.progress) progress.push(snapshot.progress.overallPercent); },
         onNotice() {},
         onRestartRequired() {},
         onPrivateSyncState: async (state) => { currentSettings.privateSyncState = state; },
@@ -4578,6 +4872,8 @@ describe("Git repository adapter", () => {
         moves: []
       }]);
       expect(configPrompts).toHaveLength(1);
+      expect(progress.length).toBeGreaterThan(0);
+      expect(Math.max(...progress)).toBeLessThan(100);
       expect(await runGit(["rev-parse", "refs/heads/main"], bare)).toBe(baseHead);
       expect(coordinator.snapshot()).toMatchObject({ state: "local-changes", progress: undefined });
 

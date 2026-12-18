@@ -9,6 +9,7 @@ const plans = {
   import: { cleanup: 8, clone: 42, config: 5, manifest: 3, download: 38, finalize: 4 },
   clear: { scan: 10, branch: 15, objects: 65, reset: 10 },
   single: { single: 100 },
+  download: { download: 100 },
   private: { private: 100 }
 };
 export type SyncOperation = keyof typeof plans;

@@ -8,11 +8,10 @@ import { assetObjectId, createEmptyManifest, readManifest, removeManifestEntry, 
 import { createAttachmentStore } from "./attachment-store";
 import { S3_CHUNKED_DOWNLOAD_THRESHOLD, S3HttpError, S3NotFoundError } from "./s3";
 import { mimeFromPath } from "./mime";
-import type { AssetManifest, AssetManifestEntry, Logger, SyncProgress, SyncSnapshot, SyncState, TeamCoreSettings } from "./types";
+import type { AssetManifest, AssetManifestEntry, Logger, SyncProgress, TeamCoreSettings } from "./types";
 import { assetPathForHash, collectManifestAttachmentReferences, collectMarkdownReferences, hashFromAssetPath, isAssetPath, isPrivatePath, legacyHashFromAssetPath, normalizeVaultPath, readVaultInChunks, VAULT_TRANSFER_CHUNK_SIZE, type BinaryVault } from "./vault";
 import { ATTACHMENT_UPLOAD_CONCURRENCY, runWithConcurrency, shouldMaterializeRemoteAttachment, shouldProtectMismatchedLocalAttachment } from "./sync-policy";
 import { sha256VaultFile } from "./attachment-planner";
-import type { SyncCallbacks } from "./sync-callbacks";
 
 /** Initial full imports should survive a short-lived object-store refusal. */
 const FULL_IMPORT_ATTACHMENT_RETRY_DELAYS_MS = [1_000, 3_000] as const;
@@ -76,13 +75,10 @@ interface SyncAttachmentsHost {
   createRepository(vault?: BinaryVault, settings?: TeamCoreSettings, sharedPluginIds?: readonly string[]): GitRepository;
   hasPublicStagedChanges: boolean;
   runExclusive<T>(operation: () => Promise<T>): Promise<T>;
-  progress: SyncProgress | undefined;
-  readonly callbacks: SyncCallbacks;
-  snapshot(): SyncSnapshot;
+  readonly progress: SyncProgress | undefined;
+  endPreview(): void;
   updateProgress(phase: string, current: number, total: number, item?: string): void;
   isOffline(error: unknown): boolean;
-  lastError: string;
-  setState(state: SyncState): void;
 }
 
 export class SyncAttachments {
@@ -297,7 +293,7 @@ export class SyncAttachments {
     return { version: after.version, files: after.files, retired: sorted };
   }
 
-  async collectExpiredAttachmentRetention(vault: BinaryVault): Promise<void> {
+  async collectExpiredAttachmentRetention(vault: BinaryVault, stillPublished: () => Promise<boolean>): Promise<void> {
     const manifest = await readManifest(vault);
     const records = Object.values(manifest.retired);
     if (!records.length) return;
@@ -305,7 +301,8 @@ export class SyncAttachments {
     const referenced = new Set(Object.values(manifest.files).map(entry => entry.sha256));
     const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
     const expired = records.filter((entry) => Date.parse(entry.markedAt) <= cutoff && !referenced.has(entry.sha256));
-    if (!expired.length) return;
+    // A teammate may have revived an object since our initial remote check.
+    if (!expired.length || !await stillPublished()) return;
     const store = createAttachmentStore({ ...this.host.settings() }, this.host.logger);
     for (const entry of expired) await store.removeObject(entry.sha256);
     const retired = { ...manifest.retired };
@@ -363,24 +360,24 @@ export class SyncAttachments {
         await this.materializeRemoteAttachments(createEmptyManifest(), manifest, { targetPaths: new Set([path]), deferRetryableFailures: true });
         if (!(await vault.exists(path))) throw new Error(this.remoteAttachmentIssues.get(path) ?? `附件不可用：${path}`);
       } finally {
-        this.host.progress = undefined;
-        this.host.callbacks.onSnapshot(this.host.snapshot());
+        this.host.endPreview();
       }
     });
   }
 
   async ensureAttachmentsForFile(file: TFile): Promise<void> {
-    if (file.extension !== "md") return;
+    if (file.extension !== "md" || isPrivatePath(file.path)) return;
     await this.host.runExclusive(() => this.ensureActiveNoteAttachments(file)).catch((error: unknown) => {
       this.host.logger.warn("On-demand attachment download failed", { path: file.path, error: String(error) });
     });
   }
 
-  async ensureActiveNoteAttachments(file: TFile): Promise<void> {
-    const vault = this.host.createVault();
-    const manifest = await readManifest(vault);
-    if (!Object.keys(manifest.files).length) return;
+  async ensureActiveNoteAttachments(file: TFile, currentManifest?: AssetManifest): Promise<void> {
     const sourcePath = file.path;
+    if (isPrivatePath(sourcePath)) return;
+    const vault = this.host.createVault();
+    const manifest = currentManifest ?? await readManifest(vault);
+    if (file.path !== sourcePath || !Object.keys(manifest.files).length) return;
     const content = await this.host.app.vault.cachedRead(file);
     if (file.path !== sourcePath) return;
     const resolve = (target: string) => this.host.app.metadataCache?.getFirstLinkpathDest?.(target, sourcePath)?.path;
@@ -389,31 +386,16 @@ export class SyncAttachments {
     const deferred = this.host.settings().lazyAttachments ? metadataOnlyEbook(content, sourcePath, resolve, references) : undefined;
     const needed = new Set<string>();
     for (const path of references(content)) if (path !== deferred && (await vault.stat(path))?.type !== "file") needed.add(path);
-    if (!needed.size) return;
+    if (!needed.size || file.path !== sourcePath) return;
     try {
       await this.materializeRemoteAttachments(createEmptyManifest(), manifest, { targetPaths: needed, deferRetryableFailures: true });
     } finally {
-      this.host.progress = undefined;
-      this.host.callbacks.onSnapshot(this.host.snapshot());
+      this.host.endPreview();
     }
   }
 
   hashLocalAttachment(vault: BinaryVault, path: string, size: number): Promise<string> {
     return size > S3_CHUNKED_DOWNLOAD_THRESHOLD ? sha256VaultFile(vault, path, size) : vault.read(path).then(sha256Hex);
-  }
-
-  async downloadAllAttachments(): Promise<void> {
-    await this.host.runExclusive(async () => {
-      const manifest = await readManifest(this.host.createVault());
-      try {
-        await this.materializeRemoteAttachments(createEmptyManifest(), manifest, {
-          deferRetryableFailures: true
-        });
-      } finally {
-        this.host.progress = undefined;
-        this.host.callbacks.onSnapshot(this.host.snapshot());
-      }
-    });
   }
 
   async materializeRemoteAttachments(before: AssetManifest, after: AssetManifest, options: AttachmentMaterializationOptions = {}): Promise<void> {
@@ -628,15 +610,10 @@ export class SyncAttachments {
   }
 
   /** Git may be up to date while attachment bytes are still temporarily unavailable. */
-  finishRemoteAttachmentState(): boolean {
-    if (!this.remoteAttachmentIssues.size) {
-      this.host.lastError = "";
-      return true;
-    }
+  remoteAttachmentError(): string | undefined {
+    if (!this.remoteAttachmentIssues.size) return undefined;
     const [path, message] = [...this.remoteAttachmentIssues.entries()].sort(([left], [right]) => left.localeCompare(right))[0];
-    this.host.lastError = `${message}。将在下次同步重试；请确认上传该附件的设备或对象存储仍可访问。`;
     this.host.logger.error("Remote attachment materialization incomplete", { path, issues: this.remoteAttachmentIssues.size });
-    this.host.setState("error");
-    return false;
+    return `${message}。将在下次同步重试；请确认上传该附件的设备或对象存储仍可访问。`;
   }
 }

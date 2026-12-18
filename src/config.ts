@@ -216,6 +216,7 @@ export function mergeSettings(data: unknown): TeamCoreSettings {
   // Even an old installation with a cleared history must not silently start
   // uploading to the previously ignored prefix on its first automatic run.
   if (input.privateSyncProvider === "s3") privateSyncState.s3Prefix ??= "";
+  const publicSyncTransaction = normalizePublicSyncTransaction(input.publicSyncTransaction);
   return normalizeSettings({
     ...DEFAULT_SETTINGS,
     gitUrl: typeof input.gitUrl === "string" ? input.gitUrl : DEFAULT_SETTINGS.gitUrl,
@@ -257,7 +258,8 @@ export function mergeSettings(data: unknown): TeamCoreSettings {
     pendingDeletionPaths: Array.isArray(input.pendingDeletionPaths) ? input.pendingDeletionPaths : DEFAULT_SETTINGS.pendingDeletionPaths,
     pendingDeletionFolders: Array.isArray(input.pendingDeletionFolders) ? input.pendingDeletionFolders : DEFAULT_SETTINGS.pendingDeletionFolders,
     pendingPublicMoves: Array.isArray(input.pendingPublicMoves) ? input.pendingPublicMoves : DEFAULT_SETTINGS.pendingPublicMoves,
-    publicSyncTransaction: normalizePublicSyncTransaction(input.publicSyncTransaction),
+    publicSyncTransaction,
+    ...(input.publicSyncTransaction !== undefined && !publicSyncTransaction ? { publicSyncTransactionInvalid: true } : {}),
     lazyAttachments: typeof input.lazyAttachments === "boolean" ? input.lazyAttachments : DEFAULT_SETTINGS.lazyAttachments,
     editorParagraphSpacing: input.editorParagraphSpacing === "default" || input.editorParagraphSpacing === "relaxed"
       ? input.editorParagraphSpacing : DEFAULT_SETTINGS.editorParagraphSpacing,
@@ -294,6 +296,14 @@ export const PRIVATE_STATE_ERROR = "无法读取私人笔记同步记录，已�
 
 export function assertPrivateStateAvailable(state: PrivateSyncState): void {
   if (state.unavailable) throw new Error(PRIVATE_STATE_ERROR);
+}
+
+/** Recreating a missing root can turn a local storage failure into remote deletions. */
+export function assertPrivateRootCanBeCreated(state: PrivateSyncState): void {
+  assertPrivateStateAvailable(state);
+  if (Object.values(state.entries).some(entry => entry.sha256 && !entry.deletedAt)) {
+    throw new Error("私人笔记目录缺失，已停止操作以避免误删网盘文件。请检查本机目录，或从个人网盘恢复。");
+  }
 }
 
 function unavailablePrivateState(): PrivateSyncState {
@@ -374,7 +384,14 @@ function normalizePublicSyncTransaction(value: unknown): PublicSyncTransaction |
   if (input.version !== 1
     || typeof input.id !== "string" || !/^[a-f0-9]{24}$/i.test(input.id)
     || typeof input.baseOid !== "string" || !/^[a-f0-9]{40}$/i.test(input.baseOid)
-    || (phase !== "preparing" && phase !== "stashed" && phase !== "remote-merged" && phase !== "restoring" && phase !== "conflict" && phase !== "restored")
+    || (phase !== "preparing" && phase !== "stashed" && phase !== "integrating" && phase !== "remote-merged" && phase !== "restoring" && phase !== "conflict" && phase !== "restored")
+    || (phase === "integrating" && (!input.remoteOid || input.mergedOid !== undefined))
+    || (phase === "preparing" && input.stashOid !== undefined)
+    || ((phase === "preparing" || phase === "stashed") && input.remoteOid !== undefined)
+    || (phase !== "integrating" && phase !== "preparing" && !input.stashOid)
+    || ((phase === "remote-merged" || phase === "conflict") && !input.remoteOid)
+    || (phase === "restoring" && !!input.mergedOid !== !!input.remoteOid)
+    || (input.mergedOid !== undefined && phase !== "restoring" && phase !== "restored")
     || typeof input.startedAt !== "string" || !Number.isFinite(Date.parse(input.startedAt))
     || (input.stashOid !== undefined && (typeof input.stashOid !== "string" || !/^[a-f0-9]{40}$/i.test(input.stashOid)))
     || (input.remoteOid !== undefined && (typeof input.remoteOid !== "string" || !/^[a-f0-9]{40}$/i.test(input.remoteOid)))

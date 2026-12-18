@@ -6,7 +6,7 @@ import { MINDMAP_SVG } from "./ui/mindmap-view";
 import { DEFAULT_SETTINGS, type SyncSnapshot, type TeamCoreSettings } from "./types";
 import { MobileSyncSession, progressDetail } from "./sync-progress";
 import { MobileSyncProgressModal } from "./ui/mobile-sync-progress";
-import { mergeSettings, PRIVATE_STATE_ERROR } from "./config";
+import { assertPrivateRootCanBeCreated, mergeSettings, PRIVATE_STATE_ERROR } from "./config";
 import { DiagnosticsModal } from "./diagnostics-ui";
 import { parseLogEntries, PluginLogger, type LogEntry } from "./logger";
 import { SyncCoordinator, type RemoteDeletionDecision, type RemoteDeletionGroups } from "./sync";
@@ -65,7 +65,6 @@ export default class TeamCorePlugin extends Plugin {
   private mobileSyncProgressOpenTimer: number | undefined;
   private openingConflictEditor = false;
   private authorService!: FileAuthorService;
-  private lastAuthorRefreshAt: number | undefined;
   private persistentData!: SerializedPluginData;
   private files!: Awaited<ReturnType<typeof openLocalState>>;
   private restartRequiredModalOpen = false;
@@ -140,10 +139,7 @@ export default class TeamCorePlugin extends Plugin {
         this.teamCoreSettings.pendingPublicMoves = moves;
         await this.saveSettings();
       },
-      onPublicSyncTransaction: async (transaction) => {
-        this.teamCoreSettings.publicSyncTransaction = transaction;
-        await this.saveSettings();
-      },
+      onPublicSyncTransaction: transaction => this.persistentData.update({ publicSyncTransaction: transaction }),
       confirmRemoteDeletions: (paths) => this.confirmRemoteDeletions(paths),
       confirmPublicConfigurationChanges: (changes) => this.confirmPublicConfigurationChanges(changes)
     }, this.logger);
@@ -157,11 +153,7 @@ export default class TeamCorePlugin extends Plugin {
       getAuthorService: () => this.authorService,
       getAuthorDisplay: () => this.authorDisplayService(),
       getLocalChangeSnapshot: () => this.coordinator.getLocalChangeSnapshot(),
-      triggerPublicSync: async () => {
-        let required = false;
-        await this.coordinator.runManual(() => { required = true; });
-        return required ? "confirmation_required" : undefined;
-      },
+      triggerSync: target => this.coordinator.runBridgeSync(target),
       history: () => new GitRepository(createVaultAdapter(this.app.vault.adapter), this.teamCoreSettings, this.logger, this.app.vault.configDir),
       discard: item => this.coordinator.discardLocalChange(item),
       checkEditor: (path, body) => {
@@ -174,7 +166,6 @@ export default class TeamCorePlugin extends Plugin {
         return event.type === "book_prompt" ? this.inlineAi.replyBook(event, reply) : this.inlineAi.reply(event, reply);
       },
       preview: (...args) => this.inlineAi?.preview(...args) ?? Promise.resolve(false),
-      triggerPrivateSync: async () => { await this.coordinator.syncPrivateNotes(); },
       refreshAuthorDisplays: () => this.refreshAuthorDisplays(),
       onAttachmentImported: path => this.coordinator.markAttachmentImported(path),
       logger: this.logger
@@ -416,7 +407,7 @@ export default class TeamCorePlugin extends Plugin {
       void this.coordinator.prepareLocalVault()
         .then(() => this.coordinator.recoverPublicSyncTransaction())
         .then(() => this.coordinator.refreshState())
-        .catch((error) => new Notice(`无法创建“私人笔记”文件夹：${error instanceof Error ? error.message : String(error)}`))
+        .catch((error) => new Notice(`同步启动检查未完成：${error instanceof Error ? error.message : String(error)}`))
         .finally(() => this.coordinator.start());
       void this.refreshNoteAuthors();
       void this.syncAiBridgeState();
@@ -451,7 +442,7 @@ export default class TeamCorePlugin extends Plugin {
     for (const win of this.noteWindows) applyParagraphSpacing(win.document.body, this.teamCoreSettings.editorParagraphSpacing);
     // Private settings are committed by the coordinator under the sync lock.
     // A queued save of unrelated public settings must not restore an old target.
-    const settings = Object.fromEntries(Object.entries(this.teamCoreSettings).filter(([key]) => !key.startsWith("private")));
+    const settings = Object.fromEntries(Object.entries(this.teamCoreSettings).filter(([key]) => !key.startsWith("private") && !key.startsWith("publicSyncTransaction")));
     await this.persistentData.update(settings);
     this.authorService = this.createFileAuthorService();
     void this.refreshNoteAuthors();
@@ -743,19 +734,21 @@ export default class TeamCorePlugin extends Plugin {
   }
 
   private updateSnapshot(snapshot: SyncSnapshot): void {
-    const enteredSyncedState = this.latestSnapshot.state !== "synced" && snapshot.state === "synced";
+    const publicHistoryChanged = snapshot.publicHead !== this.latestSnapshot.publicHead;
     this.latestSnapshot = snapshot;
     for (const listener of this.snapshotListeners) listener(snapshot);
     this.updateMobileSyncProgress(snapshot);
-    if (snapshot.state === "synced" && (enteredSyncedState || snapshot.lastSyncAt !== undefined && snapshot.lastSyncAt !== this.lastAuthorRefreshAt)) {
-      this.lastAuthorRefreshAt = snapshot.lastSyncAt;
+    if (publicHistoryChanged) {
       this.authorService.invalidate();
       void this.refreshNoteAuthors();
     }
     if (!this.statusBar) return;
     const progress = snapshot.progress;
     const progressLabel = progress && progressDetail(progress);
-    const state = { uninitialized: "未初始化", synced: "已同步", "local-changes": "有本地修改", syncing: "同步中", conflict: "有冲突", offline: "离线", error: "同步错误" }[snapshot.state];
+    const labels = { uninitialized: "未初始化", synced: "已同步", "local-changes": "有本地修改", syncing: "同步中", conflict: "有冲突", offline: "离线", error: "同步错误" };
+    const areas = snapshot.areas;
+    const state = areas?.private && (areas.private.lastError || areas.public.lastError) && snapshot.state !== "syncing"
+      ? `公共${labels[areas.public.state]} · 私人${labels[areas.private.state]}` : labels[snapshot.state];
     const author = snapshot.currentAuthor ? ` · 作者：${this.authorDisplayService().display(snapshot.currentAuthor)}` : "";
     const progressText = progress ? ` ${progress.overallPercent}%` : "";
     this.statusText.setText(`Oldeng Team Core：${state}${progressText}${author}`);
@@ -770,7 +763,7 @@ export default class TeamCorePlugin extends Plugin {
     }
     const actionLabel = snapshot.state === "conflict" ? "点击解决同步冲突" : "点击立即同步";
     this.statusBar.setAttr("aria-label", progressLabel ? `${actionLabel}，${progressLabel}` : actionLabel);
-    this.statusBar.setAttr("title", progressLabel ?? actionLabel);
+    this.statusBar.setAttr("title", progressLabel ?? [areas?.public.lastError, areas?.private?.lastError, actionLabel].filter(Boolean).join("\n"));
   }
 
   private updateMobileSyncProgress(snapshot: SyncSnapshot): void {
@@ -871,6 +864,7 @@ export default class TeamCorePlugin extends Plugin {
 
   async confirmPrivateRemoteOverwrite(): Promise<void> {
     if (!this.teamCoreSettings.privateSyncEnabled) { new Notice("请先在设置中启用“私人笔记多端同步”"); return; }
+    const target = { ...this.teamCoreSettings };
     if (!await requestConfirmation(this.app, {
       title: "重置本地私人笔记",
       message: "本机「私人笔记/」将以个人网盘为准。仅本机有的文件会被删除，同名文件的未同步改动会被覆盖。不会先上传，也不会修改网盘。请先备份到知识库外。",
@@ -878,7 +872,7 @@ export default class TeamCorePlugin extends Plugin {
       destructive: true
     })) return;
     try {
-      await this.coordinator.pullPrivateNotes(true);
+      await this.coordinator.resetPrivateNotes(target);
       if (!this.mobileSession.notified) new Notice("本地私人笔记已从远端恢复");
     } catch (error) {
       new Notice(`重置私人笔记失败：${error instanceof Error ? error.message : String(error)}`, 10_000);
@@ -932,7 +926,8 @@ export default class TeamCorePlugin extends Plugin {
         return;
       }
       const modal = new ConflictEditorModal(this.app, session, async (resolutions) => {
-        const snapshot = await this.coordinator.resolveConflicts(resolutions);
+        const result = await this.coordinator.resolveConflicts(resolutions);
+        const snapshot = result.areas?.public ?? result;
         if (snapshot.state === "synced") new Notice("冲突已解决并完成同步");
         else if (snapshot.state === "conflict") new Notice("合并提交已保存，但远端又产生了新冲突，请重新打开冲突编辑器", 10_000);
         else if (snapshot.state === "error" || snapshot.state === "offline") new Notice(`合并提交已保存，后续同步未完成：${snapshot.lastError ?? "请稍后重试"}`, 10_000);
@@ -1027,10 +1022,15 @@ export default class TeamCorePlugin extends Plugin {
     await this.openFileInKanban(active);
   }
 
+  private async ensurePrivateFolder(): Promise<void> {
+    if (await this.app.vault.adapter.exists(PRIVATE_FOLDER)) return;
+    assertPrivateRootCanBeCreated(this.teamCoreSettings.privateSyncState);
+    await this.app.vault.createFolder(PRIVATE_FOLDER);
+  }
+
   async createNewKanbanBoard(): Promise<void> {
-    if (!(await this.app.vault.adapter.exists(PRIVATE_FOLDER))) {
-      await this.app.vault.createFolder(PRIVATE_FOLDER).catch(() => undefined);
-    }
+    try { await this.ensurePrivateFolder(); }
+    catch (error) { new Notice(`无法创建看板：${error instanceof Error ? error.message : String(error)}`); return; }
     let idx = 1;
     let candidate = `${PRIVATE_FOLDER}/新建看板.md`;
     while (this.app.vault.getAbstractFileByPath(candidate)) {
@@ -1243,6 +1243,7 @@ export default class TeamCorePlugin extends Plugin {
   }
 
   async confirmInitialize(): Promise<void> {
+    const target = { ...this.teamCoreSettings };
     if (!this.teamCoreSettings.gitUrl) { new Notice("请先配置 Git 远端 URL"); return; }
     try {
       const info = await this.coordinator.inspectConnection();
@@ -1258,7 +1259,7 @@ export default class TeamCorePlugin extends Plugin {
           message: "远端仓库已有内容，将按普通同步流程合并本地与远端更改。是否继续？",
           confirmText: "继续同步"
         })) return;
-        await this.coordinator.runCycle(true);
+        await this.coordinator.syncPublicNotes(target);
         new Notice("已执行同步；请查看状态栏确认结果");
         return;
       }
@@ -1267,13 +1268,14 @@ export default class TeamCorePlugin extends Plugin {
         message: "检测到你要初始化当前知识库并推送到远端，是否继续？",
         confirmText: "初始化并同步"
       })) return;
-      await this.coordinator.initializeEmptyRemote();
+      await this.coordinator.initializeEmptyRemote(target);
       if (!this.mobileSession.notified) new Notice("知识库已初始化并同步");
     }
     catch (error) { new Notice(`初始化失败：${error instanceof Error ? error.message : String(error)}`); }
   }
 
   async confirmClone(): Promise<void> {
+    const target = { ...this.teamCoreSettings };
     if (!this.teamCoreSettings.gitUrl) { new Notice("请先配置 Git 远端 URL"); return; }
     try {
       const info = await this.coordinator.inspectConnection();
@@ -1293,10 +1295,10 @@ export default class TeamCorePlugin extends Plugin {
           message: "本机公共区为空，将从团队远端导入。私人笔记和个人网盘均不受影响。是否继续？",
           confirmText: "开始导入"
         })) return;
-        await this.coordinator.cloneRemote();
+        await this.coordinator.cloneRemote(target);
       } else {
         if (!await this.confirmLocalReset("确认重置本地知识库")) return;
-        await this.coordinator.cloneRemote(true);
+        await this.coordinator.resetPublicNotes(target);
       }
       if (!this.mobileSession.notified) new Notice("远端知识库已导入");
     }
@@ -1315,6 +1317,7 @@ export default class TeamCorePlugin extends Plugin {
   }
 
   async confirmRemoteOverwrite(): Promise<void> {
+    const target = { ...this.teamCoreSettings };
     if (!this.teamCoreSettings.gitUrl) { new Notice("请先配置 Git 远端 URL"); return; }
     try {
       const info = await this.coordinator.inspectConnection();
@@ -1323,14 +1326,15 @@ export default class TeamCorePlugin extends Plugin {
         return;
       }
       if (!await this.confirmLocalReset("重置本地知识库并重新同步")) return;
-      await this.coordinator.cloneRemote(true);
+      await this.coordinator.resetPublicNotes(target);
       if (!this.mobileSession.notified) new Notice("已重置本地知识库并从远端重新同步");
     } catch (error) { new Notice(`重新同步失败：${error instanceof Error ? error.message : String(error)}`, 10_000); }
   }
 
   confirmClearRemote(): void {
-    new ClearRemoteConfirmationModal(this.app, this.teamCoreSettings, async () => {
-      const result = await this.coordinator.clearRemoteData();
+    const target = { ...this.teamCoreSettings };
+    new ClearRemoteConfirmationModal(this.app, target, async () => {
+      const result = await this.coordinator.clearRemoteData(target);
       const git = result.deletedGitBranch ? "远端 Git main 已删除" : "远端 Git main 原本为空";
       const attachments = `删除 ${result.deletedS3Objects} 个 Oldeng Team Core 公共附件对象`;
       new Notice(`测试数据已清空：${git}，${attachments}。本地笔记和附件已保留。`, 10_000);
@@ -1378,7 +1382,7 @@ export default class TeamCorePlugin extends Plugin {
     const filename = `team-core-diagnostics-${new Date().toISOString().replace(/[.:]/g, "-")}.json`;
     const path = `${PRIVATE_FOLDER}/${filename}`;
     try {
-      if (!this.app.vault.getAbstractFileByPath(PRIVATE_FOLDER)) await this.app.vault.createFolder(PRIVATE_FOLDER);
+      await this.ensurePrivateFolder();
       await this.app.vault.create(path, diagnostics);
       new Notice(`诊断日志已保存：${path}`, 10_000);
     } catch (error) {

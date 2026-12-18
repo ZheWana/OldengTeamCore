@@ -42,6 +42,7 @@ export async function readVaultInChunks(
 
 type DesktopFs = {
   promises: {
+    rmdir(path: string): Promise<void>;
     open(path: string, flags: string): Promise<{
       read(buffer: Uint8Array, offset: number, length: number, position: number): Promise<{ bytesRead: number }>;
       close(): Promise<void>;
@@ -275,7 +276,14 @@ export async function pruneEmptyManagedFolders(vault: BinaryVault, configDir: st
       await visit(folder);
       const after = await vault.list(folder);
       if (!after.files.length && !after.folders.length) {
-        await vault.rmdir(folder, true);
+        // A file may have appeared since list(). Never remove it recursively.
+        try {
+          await vault.rmdir(folder, false);
+        } catch (error) {
+          const code = (error as { code?: string })?.code;
+          if (code === "ENOTEMPTY" || code === "EEXIST" || code === "ENOENT") continue;
+          throw error;
+        }
         removed.push(folder);
       }
     }
@@ -371,7 +379,16 @@ export function createVaultAdapter(adapter: DataAdapter): BinaryVault {
       }
     },
     remove: (path) => adapter.remove(normalizeVaultPath(path)),
-    rmdir: (path, recursive = false) => adapter.rmdir(normalizeVaultPath(path), recursive),
+    rmdir: (path, recursive = false) => {
+      const normalized = normalizeVaultPath(path);
+      // Some Windows adapters implement rmdir(false) as unlink, which
+      // rejects directories. Use the OS empty-directory operation instead.
+      if (!recursive && adapter instanceof FileSystemAdapter) {
+        const fs = desktopFs();
+        if (fs) return fs.promises.rmdir(adapter.getFullPath(normalized));
+      }
+      return adapter.rmdir(normalized, recursive);
+    },
     rename: (path, newPath) => adapter.rename(normalizeVaultPath(path), normalizeVaultPath(newPath)),
     readInChunks: (path, expectedSize, onChunk) => readAdapterInChunks(adapter, path, expectedSize, onChunk)
   };

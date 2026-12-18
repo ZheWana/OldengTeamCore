@@ -72,14 +72,13 @@ export interface AiBridgeContext {
   getAuthorService: () => FileAuthorService;
   getAuthorDisplay: () => AuthorDisplayService;
   getLocalChangeSnapshot: () => Promise<LocalChangeSnapshot>;
-  triggerPublicSync: () => Promise<void | "confirmation_required">;
+  triggerSync: (target: "public" | "private" | "both") => Promise<SyncSnapshot | "confirmation_required">;
   events?: PromptQueue;
   history?: () => Pick<GitRepository, "log" | "readRevision">;
   discard?: (item: LocalChangeItem) => Promise<string>;
   reply?: (event: PromptEvent, reply: AiReply) => Promise<void>;
   preview?: (path: string, before: string, after: string, summary: string, event?: PromptEvent) => Promise<boolean>;
   checkEditor?: (path: string, body: string) => void;
-  triggerPrivateSync: () => Promise<void>;
   refreshAuthorDisplays: () => void;
   onAttachmentImported?: (path: string) => void;
   logger?: PluginLogger;
@@ -689,7 +688,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
       requireWritePermission(settings);
       const path = checkedPath(ctx, args.path);
       if (!ctx.discard) throw new BridgeError("unavailable", "无法撤回");
-      if (ctx.getSnapshot().state === "conflict") conflict("请先处理冲突");
+      if (!isPrivatePath(path) && ctx.getSnapshot().state === "conflict") conflict("请先处理冲突");
       const changes = await ctx.getLocalChangeSnapshot();
       const item = (isPrivatePath(path) ? changes.privateChanges : changes.publicChanges).find(c => c.path === path);
       if (!item) throw new BridgeError("not_found", "没有此笔记的待撤回变更");
@@ -709,6 +708,7 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
     }
     case "get_vault_overview": {
       const snapshot = ctx.getSnapshot();
+      const visible = settings.aiBridgeAllowPrivateNotes ? snapshot : snapshot.areas?.public ?? snapshot;
       const changes = await ctx.getLocalChangeSnapshot().catch(() => ({
         publicChanges: [],
         privateChanges: [],
@@ -717,11 +717,11 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
       const allMarkdown = ctx.app.vault.getMarkdownFiles();
       const privateCount = allMarkdown.filter((file) => isPrivatePath(file.path)).length;
       return {
-        sync_state: snapshot.state,
+        sync_state: visible.state,
         last_sync_at: snapshot.lastSyncAt ?? null,
-        last_error: snapshot.lastError ?? null,
+        last_error: visible.lastError ?? null,
         pending_files: snapshot.pendingFiles,
-        local_change_areas: snapshot.localChangeAreas ?? [],
+        local_change_areas: (snapshot.localChangeAreas ?? []).filter(area => area === "public" || settings.aiBridgeAllowPrivateNotes),
         current_user: settings.gitUsername || null,
         current_user_display: settings.gitUsername ? display.display(settings.gitUsername) : null,
         public_notes_count: allMarkdown.length - privateCount,
@@ -1066,32 +1066,28 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
 
     case "trigger_sync": {
       requireWritePermission(settings);
-      const target = args.target === "private" || args.target === "both" ? args.target : "public";
+      const target = args.target === undefined ? "public" : args.target;
+      if (target !== "public" && target !== "private" && target !== "both") throw new BridgeError("invalid_arguments", "同步目标无效");
       if (target === "private" || target === "both") {
         requirePrivatePermission(settings);
         if (!settings.privateSyncEnabled) {
           throw new Error("未启用私人笔记多端同步，无法执行私人同步。");
         }
       }
-      const checkSync = (completed = false) => {
-        const snapshot = ctx.getSnapshot();
-        if (completed && (snapshot.state === "error" || snapshot.state === "offline")) throw new BridgeError("sync_failed", "同步未成功，请检查 Obsidian 的同步状态");
-        if (snapshot.state === "conflict") conflict("同步存在冲突，请在 Obsidian 中解决");
+      const checkSync = (snapshot: SyncSnapshot, area: "public" | "private", completed = false) => {
         if (snapshot.state === "syncing") throw new BridgeError("busy", "已有同步进行中，请检查 Obsidian");
+        const state = snapshot.areas?.[area]?.state ?? snapshot.state;
+        if (completed && (state === "error" || state === "offline")) throw new BridgeError("sync_failed", "同步未成功，请检查 Obsidian 的同步状态");
+        if (state === "conflict") conflict("同步存在冲突，请在 Obsidian 中解决");
+        return state;
       };
-      checkSync();
-      if (target === "public" || target === "both") {
-        if (await ctx.triggerPublicSync() === "confirmation_required") throw new BridgeError("confirmation_required", "请在 Obsidian 中手动同步并确认变更");
-        checkSync(true);
-      }
-      if (target === "private" || target === "both") {
-        await ctx.triggerPrivateSync();
-        checkSync(true);
-      }
-      return {
-        synced: target,
-        state: ctx.getSnapshot().state
-      };
+      const area = target === "private" ? "private" : "public";
+      checkSync(ctx.getSnapshot(), area);
+      const snapshot = await ctx.triggerSync(target);
+      if (snapshot === "confirmation_required") throw new BridgeError("confirmation_required", "请在 Obsidian 中手动同步并确认变更");
+      const state = checkSync(snapshot, area, true);
+      if (target === "both") checkSync(snapshot, "private", true);
+      return { synced: target, state: target === "both" ? snapshot.state : state };
     }
 
     case "list_private_notes": {

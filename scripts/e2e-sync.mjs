@@ -359,10 +359,23 @@ try {
     assert.equal(git(remote, 'show', `HEAD:${added}`), 'Pending before truncation\n');
     assert.equal(git(remote, 'show', `HEAD:${issue}`), updated);
   }, [issue, 'Index recovery.md']);
-  await run('weighted-desktop-sync-status-and-details',async()=>{
+  await run('weighted-desktop-sync-status-and-details',async rows=>{
     const samples=await observeProgress(manual);
-    assert.ok(samples.some(s=>s.includes('合并远端更改')));
+    assert.ok(samples.some(s=>s.includes('拉取远端更改')));
+    assert.ok(!samples.some(s=>s.includes('合并远端更改')));
+    assert.deepEqual(rows().filter(row=>routes.has(row.path)).map(row=>row.path),['/fixture.git/info/refs']);
     assert.ok(samples.some(s=>s.includes('更新本地同步状态 1/1：作者信息')));
+    const writer=join(root,'progress-writer');
+    git(root,'clone',remote,writer);
+    writeFileSync(join(writer,'Progress.md'),'remote progress');
+    git(writer,'add','Progress.md');
+    git(writer,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-m','Progress');
+    git(writer,'push','origin','main');
+    await evaluate(`app.vault.adapter.mkdir('EmptyFolder')`);
+    const incoming=await observeProgress(manual);
+    assert.ok(incoming.some(s=>s.includes('合并远端更改')));
+    assert.equal(read('Progress.md'),'remote progress');
+    assert.equal(existsSync(desktop.path('EmptyFolder')),false);
   });
   await run('undo-private-edit-and-create-delete-without-sync',async rows=>{
     const previous=await evaluate(`(async()=>{

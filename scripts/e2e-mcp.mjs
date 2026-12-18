@@ -274,8 +274,7 @@ try {
     const syncCalls = await evaluate(`(()=>{
       const plugin=app.plugins.plugins['team-core'];
       globalThis.__e2eMcpSyncCalls=[];
-      plugin.coordinator.runManual=async()=>{globalThis.__e2eMcpSyncCalls.push('public')};
-      plugin.coordinator.syncPrivateNotes=async()=>{globalThis.__e2eMcpSyncCalls.push('private')};
+      plugin.coordinator.runBridgeSync=async target=>{globalThis.__e2eMcpSyncCalls.push(target);return plugin.coordinator.snapshot()};
       plugin.teamCoreSettings.privateSyncEnabled=true;
       return true;
     })()`);
@@ -285,7 +284,7 @@ try {
       assert.equal(result.synced, target);
       assert.equal(typeof result.state, 'string');
     }
-    assert.deepEqual(await evaluate('globalThis.__e2eMcpSyncCalls'), ['public', 'private', 'public', 'private']);
+    assert.deepEqual(await evaluate('globalThis.__e2eMcpSyncCalls'), ['public', 'private', 'both']);
     await evaluate(`app.plugins.plugins['team-core'].teamCoreSettings.privateSyncEnabled=false`);
     await tool('trigger_sync', { target: 'private' }, /未启用私人笔记多端同步/);
     await evaluate(`app.plugins.plugins['team-core'].teamCoreSettings.privateSyncEnabled=true`);
@@ -518,6 +517,10 @@ try {
     await dismissed();
   }, [note]);
   await run('interactive-html-insert-live-preview-reading-and-reopen',async()=>{
+    // The previous case leaves the cursor at the title. Place it at EOF
+    // explicitly before checking the persisted trailing fence and blank line.
+    const before=readText(note);
+    await evaluate(`(()=>{const e=app.workspace.activeLeaf.view.editor;e.setCursor(e.offsetToPos(e.getValue().length));return true})()`);
     await evaluate(`app.commands.executeCommandById('team-core:send-to-ai')`);
     await focused();
     await settled();
@@ -539,7 +542,8 @@ try {
       await until(()=>evaluate(`!document.querySelector('.notice')`),'clear queue notice dismissed');
     }
     await desktop.screenshot('desktop-v030-note-rendered-html');
-    await until(()=>readText(note).includes('\n\n```interactive-html\n')&&readText(note).endsWith('\n```\n\n'),'clean fences persisted');
+    const expected=before.trimEnd()+'\n\n**交互实验** · 拖动下方滑块，观察频率与周期的关系。\n\n```interactive-html\n'+widgetHtml+'\n```\n\n';
+    await until(()=>readText(note)===expected,'clean fences and original note persisted');
     await evaluate(`(async()=>{const leaf=app.workspace.activeLeaf;await leaf.setViewState({type:'markdown',state:{file:${JSON.stringify(note)},mode:'preview'}});return true})()`);
     await until(()=>evaluate(`!!window.tcFrame?.closest('.markdown-preview-view')`),'reading iframe');
     report.data.reading=await dragCurve();

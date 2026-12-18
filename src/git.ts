@@ -1,11 +1,12 @@
-import git, { STAGE, TREE, walk, type GitProgressEvent, type MergeDriverParams } from "isomorphic-git";
+import git, { STAGE, TREE, walk, type GitProgressEvent, type MergeDriverParams, type TreeEntry } from "isomorphic-git";
 import diff3Merge from "diff3";
 import { requestUrl, type RequestUrlParam } from "obsidian";
-import type { AssetManifest, CommitChangeDetails, CommitDocumentChange, CommitPluginChange, Logger, CommitSummary, PendingPublicMove, TeamCoreSettings } from "./types";
+import type { AssetManifest, CommitChangeDetails, CommitDocumentChange, CommitPluginChange, Logger, CommitSummary, PendingPublicMove, PublicSyncTransaction, TeamCoreSettings } from "./types";
 import { collectMarkdownReferences, isAssetPath, isManagedPath, isPrivatePath, normalizeVaultPath, type BinaryVault } from "./vault";
 import { DEFAULT_BRANCH, FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
 import { ensureAgentsGuide } from "./agents-guide";
 import { ensureGitCliGuardHooks } from "./git-guard";
+import { formatSyncGuardError, validatePublicChangesBeforeCommit } from "./sync-guard";
 import { mergeAssetManifests, serializeManifest, validateManifest } from "./manifest";
 import { isPotentialPluginPath, isSharedPluginPath, mergeSharedPluginIds, mergeSharedPluginState, parseSharedPluginState, pluginIdFromPath, readSharedPluginIds, readSharedPluginIdsFromGitignore, readSharedPluginState, SHARED_PLUGIN_STATE_PATH, serializeSharedPluginState, stripSharedPluginsFromGitignore, updateSharedPluginsInGitignore, writeSharedPluginIds } from "./shared-plugins";
 import { mergeFileAuthorRegistries, parseFileAuthorRegistry, serializeFileAuthorRegistry } from "./file-authors";
@@ -30,10 +31,7 @@ interface GitConflictState {
   transactionId?: string;
 }
 
-interface GitFileVersion {
-  oid: string;
-  data: Uint8Array;
-}
+type AuthorChange = { path: string; currentOid?: string; parentOid?: string };
 
 interface GitHttpRequest {
   url: string;
@@ -423,6 +421,9 @@ export class GitRepository {
   private readonly http: ReturnType<typeof createGitHttp>;
   /** Git trees are immutable; reuse security validation within one operation. */
   private readonly validatedManagedTrees = new Map<string, { files: string[]; sharedPluginIds: string[] }>();
+  // Cache only immutable per-commit deltas on the author service's repository.
+  // The current history order, rename matching and attribution are re-evaluated.
+  private readonly authorChanges = new Map<string, Promise<AuthorChange[]>>();
   constructor(
     private readonly vault: BinaryVault,
     private readonly settings: TeamCoreSettings,
@@ -532,20 +533,26 @@ export class GitRepository {
 
   /** Standardize knowledge-base repositories on content-only file tracking. */
   async configureWorktreeMode(): Promise<void> {
-    await git.setConfig({ fs: this.fs, dir: "", path: "core.filemode", value: "false" });
+    if (await git.getConfig({ fs: this.fs, dir: "", path: "core.filemode" }) !== false) {
+      await git.setConfig({ fs: this.fs, dir: "", path: "core.filemode", value: "false" });
+    }
     await this.withHealthyIndex(() => this.clearIgnoredModeOnlyIndexChanges());
     await ensureGitCliGuardHooks(this.vault, this.configDir);
   }
 
   async ensureRemote(): Promise<void> {
     await this.configureWorktreeMode();
+    await this.ensureOrigin();
+  }
+
+  private async ensureOrigin(): Promise<void> {
     const gitUrl = normalizeGitUrl(this.settings.gitUrl);
     if (!gitUrl) throw new Error("Git URL is not configured");
     const remotes = await git.listRemotes({ fs: this.fs, dir: "" });
     if (remotes.some((remote) => remote.remote === "origin")) {
       const current = await this.remoteUrl();
       if (current && normalizeGitUrl(current) !== gitUrl) throw new Error("本地和远端知识库不一致：origin URL 不同");
-      await git.setConfig({ fs: this.fs, dir: "", path: "remote.origin.url", value: gitUrl });
+      if (current !== gitUrl) await git.setConfig({ fs: this.fs, dir: "", path: "remote.origin.url", value: gitUrl });
       return;
     }
     await git.addRemote({ fs: this.fs, dir: "", remote: "origin", url: gitUrl });
@@ -630,6 +637,15 @@ export class GitRepository {
     return git.resolveRef({ fs: this.fs, dir: "", ref: "HEAD" }).catch(() => undefined);
   }
 
+  /** A clean index does not mean a commit survived a failed push on the server. */
+  async hasUnpublishedCommits(): Promise<boolean> {
+    const head = await this.headOid();
+    if (!head) return false;
+    const remote = await git.resolveRef({ fs: this.fs, dir: "", ref: `refs/remotes/origin/${DEFAULT_BRANCH}` }).catch(() => undefined);
+    if (!remote) return true;
+    return head !== remote && !await git.isDescendent({ fs: this.fs, dir: "", oid: remote, ancestor: head });
+  }
+
   /** Read one file from the current local HEAD without touching the worktree. */
   async readHeadFile(path: string): Promise<ArrayBuffer | undefined> {
     const filepath = normalizeVaultPath(path);
@@ -657,7 +673,9 @@ export class GitRepository {
     const restored: string[] = [];
     for (const candidate of [...new Set(paths.map(normalizeVaultPath).filter(Boolean))].sort()) {
       if (candidate === MANIFEST_PATH || !isManagedPath(candidate, this.configDir, sharedPluginIds) || !tracked.has(candidate)) continue;
-      await this.writeTreeFile(head, candidate);
+      const { blob } = await git.readBlob({ fs: this.fs, dir: "", oid: head, filepath: candidate });
+      if (await this.vault.exists(candidate)) throw new Error(`删除确认期间文件已重新出现，已保留本地修改：${candidate}`);
+      await this.vault.write(candidate, copyToArrayBuffer(blob));
       await this.withHealthyIndex(() => git.resetIndex({ fs: this.fs, dir: "", filepath: candidate }));
       restored.push(candidate);
     }
@@ -692,9 +710,11 @@ export class GitRepository {
       if (value.version !== 1
         || typeof value.localOid !== "string" || !/^[0-9a-f]{40}$/i.test(value.localOid)
         || typeof value.remoteOid !== "string" || !/^[0-9a-f]{40}$/i.test(value.remoteOid)
-        || !Array.isArray(value.files) || !value.files.every((path) => typeof path === "string" && path.length > 0)
+        || !Array.isArray(value.files) || !value.files.length || new Set(value.files).size !== value.files.length
+        || !value.files.every((path) => typeof path === "string" && !!path && path === normalizeVaultPath(path) && !isPrivatePath(path))
         || typeof value.detectedAt !== "string"
         || (value.mode !== undefined && value.mode !== "branch-merge" && value.mode !== "index-replay")
+        || (value.mode === "index-replay" && (!value.transactionId || value.headOid !== value.remoteOid))
         || (value.headOid !== undefined && (typeof value.headOid !== "string" || !/^[0-9a-f]{40}$/i.test(value.headOid)))
         || (value.transactionId !== undefined && (typeof value.transactionId !== "string" || !/^[0-9a-f]{24}$/i.test(value.transactionId)))) throw new Error("invalid shape");
       return value as GitConflictState;
@@ -721,6 +741,15 @@ export class GitRepository {
     return state;
   }
 
+  async verifyReplayConflict(transaction: PublicSyncTransaction): Promise<string[]> {
+    const state = await this.requireConflictState();
+    if (state.mode !== "index-replay" || state.transactionId !== transaction.id || state.localOid !== transaction.stashOid
+      || state.remoteOid !== transaction.remoteOid || !await this.findTeamCoreStash(transaction.id, transaction.stashOid, transaction.baseOid)) {
+      throw new Error("冲突记录与同步事务不匹配，已停止恢复");
+    }
+    return [...state.files];
+  }
+
   private async readConflictText(oid: string, filepath: string): Promise<string | undefined> {
     try {
       const { blob } = await git.readBlob({ fs: this.fs, dir: "", oid, filepath });
@@ -736,40 +765,33 @@ export class GitRepository {
     }
   }
 
-  private async readFileVersion(oid: string, filepath: string): Promise<GitFileVersion | undefined> {
-    try {
-      const result = await git.readBlob({ fs: this.fs, dir: "", oid, filepath });
-      return { oid: result.oid, data: result.blob };
-    } catch (error) {
-      if (error && typeof error === "object" && (error as { code?: unknown }).code === "NotFoundError") return undefined;
-      throw error;
-    }
-  }
-
-  private mergeFileVersions(
+  private async mergeFileVersions(
     path: string,
     branches: [string, string, string],
-    base: GitFileVersion | undefined,
-    local: GitFileVersion | undefined,
-    remote: GitFileVersion | undefined,
+    [base, local, remote]: (string | undefined)[],
     resolutions: ReadonlyMap<string, string | undefined>
-  ): Uint8Array | undefined {
-    if (local?.oid === remote?.oid) return local?.data;
-    if (local?.oid === base?.oid) return remote?.data;
-    if (remote?.oid === base?.oid) return local?.data;
+  ): Promise<string | undefined> {
+    // Carry unchanged objects by ID. Only divergent blobs need decoding;
+    // an unreadable object must never be interpreted as a deletion.
+    if (local === remote) return local;
+    if (local === base) return remote;
+    if (remote === base) return local;
+    const write = (content: string) => git.writeBlob({ fs: this.fs, dir: "", blob: new TextEncoder().encode(content) });
     if (resolutions.has(path)) {
       const content = resolutions.get(path);
-      return content === undefined ? undefined : new TextEncoder().encode(content);
+      return content === undefined ? undefined : write(content);
     }
     if (!local || !remote) throw new Error(`文件仍存在未解决的删除冲突：${path}`);
+    const read = async (oid: string) => (await git.readBlob({ fs: this.fs, dir: "", oid })).blob;
+    const [original, ours, theirs] = await Promise.all([base ? read(base) : undefined, read(local), read(remote)]);
     try {
       const decoder = new TextDecoder("utf-8", { fatal: true });
       const merged = teamCoreMergeDriver({
         path,
         branches,
-        contents: [base ? decoder.decode(base.data) : "", decoder.decode(local.data), decoder.decode(remote.data)]
+        contents: [original ? decoder.decode(original) : "", decoder.decode(ours), decoder.decode(theirs)]
       }, this.configDir);
-      if (merged.cleanMerge) return new TextEncoder().encode(merged.mergedText);
+      if (merged.cleanMerge) return write(merged.mergedText);
     } catch {
       // Binary or invalid UTF-8 content requires an explicit external resolution.
     }
@@ -790,8 +812,54 @@ export class GitRepository {
     return { baseOid, localOid: state.localOid, remoteOid: state.remoteOid, files };
   }
 
-  async resolveConflicts(resolutions: readonly ConflictResolution[]): Promise<string> {
+  /** Build an editor result without changing HEAD, index or worktree. */
+  private async planResolution(state: GitConflictState, files: ReadonlyMap<string, string>): Promise<string> {
+    const directories = new Map<string, TreeEntry[]>([["", []]]);
+    const append = (path: string, entry: Omit<TreeEntry, "path">) => {
+      const slash = path.lastIndexOf("/");
+      const parent = path.slice(0, Math.max(0, slash));
+      if (!directories.has(parent)) directories.set(parent, []);
+      directories.get(parent)!.push({ ...entry, path: path.slice(slash + 1) });
+    };
+    for (const [path, oid] of files) {
+      append(path, { type: "blob", mode: "100644", oid });
+    }
+    // Include intermediate directories even if they have no direct files.
+    for (const path of directories.keys()) {
+      const slash = path.lastIndexOf("/");
+      if (slash > 0 && !directories.has(path.slice(0, slash))) directories.set(path.slice(0, slash), []);
+    }
+    for (const path of [...directories.keys()].filter(Boolean).sort((a, b) => b.length - a.length)) {
+      const oid = await git.writeTree({ fs: this.fs, dir: "", tree: directories.get(path)! });
+      append(path, { type: "tree", mode: "040000", oid });
+    }
+    const tree = await git.writeTree({ fs: this.fs, dir: "", tree: directories.get("")! });
+    const replay = state.mode === "index-replay";
+    const name = this.settings.gitUsername.trim() || "unknown";
+    const email = `${name.toLowerCase().replace(/[^a-z0-9._-]+/g, "-")}@knowledgebase.local`;
+    const oid = await git.commit({ fs: this.fs, dir: "", tree, noUpdateBranch: true,
+      parent: replay ? [state.remoteOid, state.localOid] : [state.localOid, state.remoteOid],
+      message: replay ? `Team Core resolved replay ${state.transactionId}` : "Resolve synchronization conflicts", author: { name, email } });
+    await this.validateManagedTree(oid);
+    return oid;
+  }
+
+  async clearReplayConflict(transactionId: string, stashOid: string): Promise<void> {
+    const state = await this.readConflictState();
+    if (!state) return;
+    if (state.mode !== "index-replay" || state.transactionId !== transactionId || state.localOid !== stashOid) {
+      throw new Error("冲突记录与同步暂存不匹配，已停止恢复");
+    }
+    await this.clearConflictState();
+  }
+
+  async resolveConflicts(resolutions: readonly ConflictResolution[], checkpoint?: {
+    replay?: PublicSyncTransaction; save: (baseOid: string, mergedOid: string) => Promise<void>;
+  }): Promise<string> {
     const state = await this.requireConflictState();
+    const replay = checkpoint?.replay;
+    if (checkpoint && (state.mode === "index-replay") !== !!replay) throw new Error("冲突记录与同步事务不匹配，已停止恢复");
+    if (replay) await this.verifyReplayConflict(replay);
     if (await this.hasUncommittedChanges()) {
       throw new Error("冲突发生后本地文件又有修改，已拒绝覆盖；请先备份或提交这些修改，再重新打开冲突编辑器");
     }
@@ -843,45 +911,30 @@ export class GitRepository {
     const mergeBases: unknown = await git.findMergeBase({ fs: this.fs, dir: "", oids: [state.localOid, state.remoteOid] });
     const baseOid = Array.isArray(mergeBases) ? mergeBases.find((oid): oid is string => typeof oid === "string" && /^[0-9a-f]{40}$/i.test(oid)) : undefined;
     if (!baseOid) throw new Error("无法确定冲突的共同版本，请使用外部 Git 工具处理");
-    const tracked = await Promise.all([baseOid, state.localOid, state.remoteOid].map((ref) => git.listFiles({ fs: this.fs, dir: "", ref })));
-    const paths = [...new Set(tracked.flat())].sort();
     const resolutionMap = new Map(normalized.map(({ path, content }) => [path, content]));
-    const mergedFiles = new Map<string, Uint8Array | undefined>();
+    const mergedFiles = new Map<string, string>();
     const branches: [string, string, string] = [baseOid, state.localOid, state.remoteOid];
-    for (const path of paths) {
-      const [base, local, remote] = await Promise.all(branches.map((oid) => this.readFileVersion(oid, path)));
-      mergedFiles.set(path, this.mergeFileVersions(path, branches, base, local, remote, resolutionMap));
+    const files = new Map<string, (string | undefined)[]>();
+    await walk({ fs: this.fs, dir: "", trees: branches.map(ref => TREE({ ref })), map: async (path, entries) => {
+      const types = new Set<string>();
+      for (const entry of entries) if (entry) types.add(await entry.type());
+      if (types.size === 1 && types.has("tree")) return;
+      if (types.size !== 1 || !types.has("blob")) throw new Error(`无法合并不同类型的文件：${path}`);
+      const versions = [];
+      for (const entry of entries) versions.push(await entry?.oid());
+      files.set(path, versions);
+    } });
+    for (const [path, versions] of files) {
+      const oid = await this.mergeFileVersions(path, branches, versions, resolutionMap);
+      if (oid) mergedFiles.set(path, oid);
     }
 
-    const gitignore = mergedFiles.get(".gitignore");
-    const mergedSharedPluginIds = gitignore
-      ? readSharedPluginIdsFromGitignore(new TextDecoder().decode(gitignore), this.configDir)
-      : [];
     if (state.mode === "index-replay") {
-      const changedPaths: string[] = [];
-      for (const path of paths) {
-        const content = mergedFiles.get(path);
-        const remote = await this.readFileVersion(state.remoteOid, path);
-        const unchanged = content === undefined
-          ? remote === undefined
-          : remote !== undefined
-            && content.byteLength === remote.data.byteLength
-            && content.every((value, index) => value === remote.data[index]);
-        if (unchanged) continue;
-        if (!isManagedPath(path, this.configDir, mergedSharedPluginIds)) {
-          throw new Error(`冲突解决结果包含禁止同步路径：${path}`);
-        }
-        if (content === undefined) {
-          if (await this.vault.exists(path)) await this.vault.remove(path);
-          await git.remove({ fs: this.fs, dir: "", filepath: path }).catch(() => undefined);
-        } else {
-          const data = copyToArrayBuffer(content);
-          await this.vault.write(path, data);
-          await git.add({ fs: this.fs, dir: "", filepath: path });
-        }
-        changedPaths.push(path);
-      }
-      await this.clearConflictState();
+      if (!state.transactionId) throw new Error("冲突记录缺少同步事务标识");
+      const mergedOid = await this.planResolution(state, mergedFiles);
+      await checkpoint?.save(state.remoteOid, mergedOid);
+      const changedPaths = await this.applyTeamCoreMergedSnapshot(mergedOid, state.remoteOid, state.localOid);
+      await this.clearReplayConflict(state.transactionId, state.localOid);
       this.logger.debug("Resolved pull-first replay conflicts into the public index", {
         transactionId: state.transactionId,
         files: expected,
@@ -889,47 +942,24 @@ export class GitRepository {
       });
       return state.remoteOid;
     }
-    const personalPluginFiles = await this.snapshotPersonalPluginFiles();
-    const currentBranch = await git.currentBranch({ fs: this.fs, dir: "", fullname: false }).catch(() => undefined);
-    const checkoutRef = currentBranch ?? DEFAULT_BRANCH;
-    try {
-      await git.checkout({ fs: this.fs, dir: "", ref: checkoutRef, force: true });
-      for (const path of paths) {
-        const content = mergedFiles.get(path);
-        if (!isManagedPath(path, this.configDir, mergedSharedPluginIds)) {
-          await git.remove({ fs: this.fs, dir: "", filepath: path }).catch(() => undefined);
-          continue;
-        }
-        if (content === undefined) {
-          if (await this.vault.exists(path)) await this.vault.remove(path);
-          await git.remove({ fs: this.fs, dir: "", filepath: path }).catch(() => undefined);
-          continue;
-        }
-        const data = copyToArrayBuffer(content);
-        await this.vault.write(path, data);
-        await git.add({ fs: this.fs, dir: "", filepath: path });
-      }
-    } catch (error) {
-      await git.checkout({ fs: this.fs, dir: "", ref: checkoutRef, force: true }).catch(() => undefined);
-      await this.restorePersonalPluginFiles(personalPluginFiles).catch(() => undefined);
-      throw error;
+    const gitignore = mergedFiles.get(".gitignore");
+    const mergedSharedPluginIds = gitignore
+      ? readSharedPluginIdsFromGitignore(new TextDecoder().decode((await git.readBlob({ fs: this.fs, dir: "", oid: gitignore })).blob), this.configDir)
+      : [];
+    for (const path of mergedFiles.keys()) {
+      if (!isManagedPath(path, this.configDir, mergedSharedPluginIds)) mergedFiles.delete(path);
     }
-
-    const username = this.settings.gitUsername.trim() || "unknown";
-    const email = `${username.toLowerCase().replace(/[^a-z0-9._-]+/g, "-")}@knowledgebase.local`;
-    const oid = await git.commit({
-      fs: this.fs,
-      dir: "",
-      message: "Resolve synchronization conflicts",
-      parent: [state.localOid, state.remoteOid],
-      author: { name: username, email },
-      committer: { name: username, email }
-    });
+    const oid = await this.planResolution(state, mergedFiles);
+    await this.guardPublicBlobs(new Map([...mergedFiles].filter(([path, oid]) => {
+      const versions = files.get(path)!;
+      return resolutionMap.has(path) || (oid !== versions[1] && oid !== versions[2]);
+    })));
     const commit = await git.readCommit({ fs: this.fs, dir: "", oid });
     if (commit.commit.parent[0] !== state.localOid || commit.commit.parent[1] !== state.remoteOid) {
       throw new Error("冲突解决提交未包含完整的本地和远端历史，已停止同步");
     }
-    await this.restorePersonalPluginFiles(personalPluginFiles);
+    await checkpoint?.save(state.localOid, oid);
+    await this.integrateCommit(state.localOid, oid);
     await this.clearConflictState();
     this.logger.debug("Created conflict resolution commit", { oid, files: expected });
     return oid;
@@ -1018,14 +1048,14 @@ export class GitRepository {
       .map((entry) => [normalizeVaultPath(entry[0]), entry]));
     for (const path of candidates) {
       if (excluded.has(path)) {
-        await git.resetIndex({ fs: this.fs, dir: "", filepath: path }).catch(() => undefined);
+        await git.resetIndex({ fs: this.fs, dir: "", filepath: path });
       } else if (isManagedPath(path, this.configDir, sharedPluginIds)) {
         const status = statusByPath.get(path);
         if (status && status[1] === status[2]) continue;
         if (await this.vault.exists(path)) await git.add({ fs: this.fs, dir: "", filepath: path });
-        else await git.remove({ fs: this.fs, dir: "", filepath: path }).catch(() => undefined);
+        else await git.remove({ fs: this.fs, dir: "", filepath: path });
       } else {
-        await git.remove({ fs: this.fs, dir: "", filepath: path }).catch(() => undefined);
+        await git.remove({ fs: this.fs, dir: "", filepath: path });
       }
     }
     return this.changedIndexPaths(candidates.filter((path) => !excluded.has(path)));
@@ -1069,13 +1099,18 @@ export class GitRepository {
     // so a deleted config file can be removed from the index too.
     const candidates = await this.sharedPluginWorktreePaths(sharedPluginIds, true);
     if (!candidates.length) return [];
-    // Do not use statusMatrix here. Some adapters can report a same-size
-    // direct rewrite with unchanged/coarse mtime, which makes Git's stat
-    // shortcut miss the new bytes. This intentionally asks Git to recalculate
-    // blobs for the bounded whitelist only.
+    // Direct writes can keep both size and mtime. Compare actual bytes to
+    // the index, but avoid rewriting the index for every unchanged plugin.
+    const indexed = new Map<string, string>();
+    const wanted = new Set(candidates);
+    await this.withHealthyIndex(() => walk({ fs: this.fs, dir: "", trees: [STAGE()], map: async (path, [entry]) => {
+      if (entry && wanted.has(path) && await entry.type() === "blob") indexed.set(path, await entry.oid());
+    } }));
     for (const path of candidates) {
-      if (await this.vault.exists(path)) await git.add({ fs: this.fs, dir: "", filepath: path });
-      else await git.remove({ fs: this.fs, dir: "", filepath: path }).catch(() => undefined);
+      if (await this.vault.exists(path)) {
+        if (indexed.has(path) && (await git.hashBlob({ object: new Uint8Array(await this.vault.read(path)) })).oid === indexed.get(path)) continue;
+        await git.add({ fs: this.fs, dir: "", filepath: path });
+      } else if (indexed.has(path)) await git.remove({ fs: this.fs, dir: "", filepath: path });
     }
     return this.changedIndexPaths(candidates);
   }
@@ -1183,18 +1218,17 @@ export class GitRepository {
   /** Create a single-use Team Core checkpoint without touching refs/stash or its reflog. */
   async createTeamCoreStash(transactionId: string): Promise<string> {
     if (!/^[a-f0-9]{24}$/i.test(transactionId)) throw new Error("同步暂存事务标识无效");
-    // isomorphic-git's stash implementation reads identity from .git/config
-    // (unlike our normal commit wrapper, which passes it per call). We use
-    // `create` only: push/apply rely on a reflog path that is not portable
-    // across Obsidian's filesystem adapters.
+    // Snapshot the index only. A generic stash scans the whole worktree and
+    // can silently absorb an edit made after the unstaged-change check.
+    const base = await this.headOid();
+    if (!base) throw new Error("同步暂存缺少基线提交");
     const username = this.settings.gitUsername.trim() || "unknown";
     const email = `${username.toLowerCase().replace(/[^a-z0-9._-]+/g, "-")}@knowledgebase.local`;
-    await git.setConfig({ fs: this.fs, dir: "", path: "user.name", value: username });
-    await git.setConfig({ fs: this.fs, dir: "", path: "user.email", value: email });
-    const oid = await git.stash({ fs: this.fs, dir: "", op: "create", message: `Team Core sync ${transactionId}` });
-    if (typeof oid !== "string" || !/^[a-f0-9]{40}$/i.test(oid)) throw new Error("创建同步暂存失败，未生成有效的 Git 快照");
-    await git.writeRef({ fs: this.fs, dir: "", ref: this.teamCoreStashRef(transactionId), value: oid, force: true });
-    const base = await this.stashBaseOid(oid);
+    const oid = await git.commit({ fs: this.fs, dir: "", noUpdateBranch: true, parent: [base], disallowEmpty: true,
+      message: `Team Core sync ${transactionId}: index`, author: { name: username, email } });
+    await this.validateManagedTree(oid);
+    if (await this.headOid() !== base) throw new Error("创建同步暂存期间 HEAD 已变化，已停止写入");
+    await git.writeRef({ fs: this.fs, dir: "", ref: this.teamCoreStashRef(transactionId), value: oid });
     const paths = await this.changedTreePaths(base, oid);
     await this.materializeIndexTreePaths(base, paths, oid);
     const verified = await this.findTeamCoreStash(transactionId, oid);
@@ -1202,12 +1236,20 @@ export class GitRepository {
     return verified;
   }
 
-  async findTeamCoreStash(transactionId: string, expectedOid?: string): Promise<string | undefined> {
-    const oid = await git.resolveRef({ fs: this.fs, dir: "", ref: this.teamCoreStashRef(transactionId) }).catch(() => undefined);
-    if (!oid || (expectedOid && oid !== expectedOid)) return undefined;
-    const commit = await git.readCommit({ fs: this.fs, dir: "", oid }).catch(() => undefined);
-    const message = commit?.commit.message ?? "";
-    return message.startsWith(`Team Core sync ${transactionId}:`) ? oid : undefined;
+  async findTeamCoreStash(transactionId: string, expectedOid?: string, expectedBase?: string): Promise<string | undefined> {
+    const ref = this.teamCoreStashRef(transactionId);
+    const oid = await git.resolveRef({ fs: this.fs, dir: "", ref }).catch(async (error: unknown) => {
+      if (error && typeof error === "object" && "code" in error && error.code === "NotFoundError"
+        && !await this.vault.exists(`.git/${ref}`)) return undefined;
+      throw error;
+    });
+    if (!oid) return undefined;
+    const { commit } = await git.readCommit({ fs: this.fs, dir: "", oid });
+    if ((expectedOid && oid !== expectedOid) || (expectedBase && commit.parent[0] !== expectedBase)
+      || !commit.message.startsWith(`Team Core sync ${transactionId}:`)) {
+      throw new Error("同步暂存与事务记录不匹配，已停止恢复并保留暂存");
+    }
+    return oid;
   }
 
   /**
@@ -1221,7 +1263,7 @@ export class GitRepository {
     const baseOid = stash.commit.parent?.[0];
     if (!baseOid) return false;
     const paths = await this.changedTreePaths(baseOid, stashOid);
-    return Promise.all(paths.map((path) => this.indexMatchesTreePath(stashOid, path))).then((values) => values.every(Boolean));
+    return this.indexMatchesTreePaths(stashOid, paths);
   }
 
   async teamCoreStashPaths(stashOid: string): Promise<string[]> {
@@ -1279,14 +1321,23 @@ export class GitRepository {
   }
 
   /** Idempotently materialize a planned three-way tree as HEAD ↔ index changes. */
-  async applyTeamCoreMergedSnapshot(mergedOid: string): Promise<string[]> {
+  async applyTeamCoreMergedSnapshot(mergedOid: string, expectedHead?: string, expectedStash?: string): Promise<string[]> {
     const head = await this.headOid();
     if (!head) throw new Error("无法读取当前 HEAD，拒绝恢复三方合并结果");
+    if (expectedHead && head !== expectedHead) throw new Error("恢复期间 HEAD 已变化，已保留同步暂存");
+    if (expectedStash && mergedOid === head && !await git.isDescendent({ fs: this.fs, dir: "", oid: head, ancestor: expectedStash })) {
+      throw new Error("合并快照与同步暂存不匹配，已停止恢复");
+    }
+    if (expectedStash && mergedOid !== head) {
+      const { commit } = await git.readCommit({ fs: this.fs, dir: "", oid: mergedOid });
+      if (commit.parent.length !== 2 || commit.parent[0] !== head || commit.parent[1] !== expectedStash) {
+        throw new Error("合并快照与同步暂存不匹配，已停止恢复");
+      }
+    }
     await this.validateManagedTree(mergedOid);
     const paths = await this.changedTreePaths(head, mergedOid);
     await this.materializeIndexTreePaths(mergedOid, paths, head);
-    const complete = await Promise.all(paths.map((path) => this.indexMatchesTreePath(mergedOid, path)));
-    if (!complete.every(Boolean)) throw new Error("三方合并结果只恢复了一部分文件，已保留事务以便重新恢复");
+    if (!await this.indexMatchesTreePaths(mergedOid, paths)) throw new Error("三方合并结果只恢复了一部分文件，已保留事务以便重新恢复");
     return paths;
   }
 
@@ -1294,7 +1345,7 @@ export class GitRepository {
     const head = await this.headOid();
     if (!head) return false;
     const paths = await this.changedTreePaths(head, mergedOid);
-    return Promise.all(paths.map((path) => this.indexMatchesTreePath(mergedOid, path))).then((values) => values.every(Boolean));
+    return this.indexMatchesTreePaths(mergedOid, paths);
   }
 
   async applyTeamCoreStash(transactionId: string, stashOid: string): Promise<void> {
@@ -1316,7 +1367,23 @@ export class GitRepository {
     await git.deleteRef({ fs: this.fs, dir: "", ref: this.teamCoreStashRef(transactionId) });
   }
 
-  /** Commit the existing managed index delta without re-reading the worktree. */
+  /** Scan immutable Git bytes, even if a newer edit has already replaced the working file. */
+  private async guardPublicBlobs(blobs: ReadonlyMap<string, string>): Promise<void> {
+    let current: { path: string; data: ArrayBuffer } | undefined;
+    const read = async (path: string) => {
+      if (current?.path === path) return current.data;
+      const oid = blobs.get(path);
+      if (!oid) throw new Error(`找不到待提交的 Git 对象：${path}`);
+      const data = copyToArrayBuffer((await git.readBlob({ fs: this.fs, dir: "", oid })).blob);
+      current = { path, data };
+      return data;
+    };
+    const violations = await validatePublicChangesBeforeCommit({
+      read, stat: async path => ({ type: "file", size: (await read(path)).byteLength, mtime: 0 })
+    }, [...blobs.keys()], this.settings, this.configDir);
+    if (violations.length) throw new Error(formatSyncGuardError(violations));
+  }
+
   /**
    * Build the message from the repaired, final index when the caller wants to
    * describe a file count. Event queues are only scheduling hints and can be
@@ -1326,32 +1393,58 @@ export class GitRepository {
     await this.repairIndexBoundary();
     const changed = await this.listPublicStagedChanges();
     if (!changed.length) return undefined;
+    return this.commitIndex(typeof message === "function" ? message(changed) : message, changed.map(change => change.path));
+  }
+
+  private async commitIndex(message: string, files: readonly string[]): Promise<string> {
     const username = this.settings.gitUsername.trim() || "unknown";
     const email = `${username.toLowerCase().replace(/[^a-z0-9._-]+/g, "-")}@knowledgebase.local`;
-    const resolvedMessage = typeof message === "function" ? message(changed) : message;
-    const oid = await git.commit({ fs: this.fs, dir: "", message: resolvedMessage, author: { name: username, email }, committer: { name: username, email } });
-    this.logger.debug("Created Git commit from staged public changes", { oid, files: changed.map((change) => change.path) });
+    const ref = await git.currentBranch({ fs: this.fs, dir: "", fullname: true });
+    if (!ref?.startsWith("refs/heads/")) throw new Error("无法确定本地分支，已停止提交");
+    const head = await this.headOid();
+    const oid = await git.commit({ fs: this.fs, dir: "", message, author: { name: username, email }, noUpdateBranch: true });
+    const { commit } = await git.readCommit({ fs: this.fs, dir: "", oid });
+    if (commit.parent[0] !== head) throw new Error("提交期间 HEAD 已变化，请重新同步");
+    await this.validateManagedTree(oid);
+    const blobs = new Map<string, string>();
+    await walk({ fs: this.fs, dir: "", trees: [TREE({ ref: oid }), TREE({ ref: head ?? "HEAD" })], map: async (path, [next, previous]) => {
+      if (!next || (previous && await next.oid() === await previous.oid())) return null;
+      if (await next.type() === "blob") blobs.set(path, await next.oid());
+      return undefined;
+    } });
+    await this.guardPublicBlobs(blobs);
+    if (await this.headOid() !== head || await git.currentBranch({ fs: this.fs, dir: "", fullname: true }) !== ref) {
+      throw new Error("提交期间本地分支已变化，请重新同步");
+    }
+    await git.writeRef({ fs: this.fs, dir: "", ref, value: oid, force: true });
+    this.logger.debug("Created Git commit from staged public changes", { oid, files });
     return oid;
   }
 
   async commit(message: string, excludedPaths: readonly string[] | (() => readonly string[]) = [], paths?: readonly string[]): Promise<string | undefined> {
     const changed = paths ? await this.stageManagedPaths(paths, excludedPaths) : await this.stageManagedChanges(excludedPaths);
     if (!changed.length) return undefined;
-    const username = this.settings.gitUsername.trim() || "unknown";
-    const email = `${username.toLowerCase().replace(/[^a-z0-9._-]+/g, "-")}@knowledgebase.local`;
-    const oid = await git.commit({ fs: this.fs, dir: "", message, author: { name: username, email }, committer: { name: username, email } });
-    this.logger.debug("Created Git commit", { oid, files: changed });
-    return oid;
+    await this.repairIndexBoundary();
+    return this.commitIndex(message, changed);
   }
 
-  async fetch(): Promise<void> {
+  /** The cycle already prepared the worktree. Only a live advertisement that
+   * agrees with both local refs can replace an actual pack negotiation. */
+  async refreshRemote(): Promise<string | undefined> {
+    const head = await this.headOid();
+    const tracking = await git.resolveRef({ fs: this.fs, dir: "", ref: `refs/remotes/origin/${DEFAULT_BRANCH}` }).catch(() => undefined);
+    if (head && head === tracking && (await this.remoteInfo()).heads[DEFAULT_BRANCH] === head) return head;
+    return this.fetch();
+  }
+
+  async fetch(): Promise<string | undefined> {
     const startedAt = Date.now();
     await this.ensureRemote();
     const preparedAt = Date.now();
     const remoteRef = `refs/remotes/origin/${DEFAULT_BRANCH}`;
     const before = await git.resolveRef({ fs: this.fs, dir: "", ref: remoteRef }).catch(() => undefined);
     let lastProgress: Pick<GitProgressEvent, "phase" | "loaded" | "total"> | undefined;
-    await git.fetch({
+    const result = await git.fetch({
       ...(await this.gitOptions()),
       remote: "origin",
       ref: DEFAULT_BRANCH,
@@ -1367,9 +1460,11 @@ export class GitRepository {
       remoteRefChanged: before !== after,
       ...(lastProgress ? { progress: lastProgress } : {})
     });
+    if (result.fetchHead && result.fetchHead !== after) throw new Error("远端提交与本地跟踪分支不一致，请重试同步");
+    return result.fetchHead ?? undefined;
   }
 
-  async mergeRemote(): Promise<{ merged: boolean; conflicts: string[] }> {
+  async mergeRemote(save?: (baseOid: string, remoteOid: string) => Promise<void>): Promise<{ merged: boolean; conflicts: string[] }> {
     const pendingConflicts = await this.conflictedFiles();
     if (pendingConflicts.length) return { merged: false, conflicts: pendingConflicts };
     const remote = await git.resolveRef({ fs: this.fs, dir: "", ref: `refs/remotes/origin/${DEFAULT_BRANCH}` }).catch(() => undefined);
@@ -1383,8 +1478,9 @@ export class GitRepository {
       const result = await git.merge({
         fs: this.fs,
         dir: "",
-        // Pass the branch ref, not its current OID, so isomorphic-git updates
-        // the branch pointer after creating a merge commit.
+        // Plan first. The branch pointer is the final commit point, after
+        // every changed path has been reconciled with the working tree.
+        noUpdateBranch: true,
         ours: currentBranch ? `refs/heads/${currentBranch}` : undefined,
         theirs: `refs/remotes/origin/${DEFAULT_BRANCH}`,
         fastForward: true,
@@ -1395,12 +1491,9 @@ export class GitRepository {
       });
       const conflicts = (result as { conflictedFiles?: string[] }).conflictedFiles ?? [];
       if (!conflicts.length && !result.alreadyMerged) {
-        // merge() updates the index/tree but does not materialize a clean
-        // merge into the working tree. Do not use checkout: even a path-
-        // limited checkout analyzes the root worktree and visits ignored
-        // private notes. Materialize changed Git-tree files directly.
-        const merged = await git.resolveRef({ fs: this.fs, dir: "", ref: "HEAD" });
-        await this.materializeMergedWorktree(local, merged);
+        if (!result.oid) throw new Error("无法取得远端合并结果");
+        await save?.(local, result.oid);
+        await this.integrateCommit(local, result.oid);
       }
       await this.clearConflictState();
       return { merged: true, conflicts };
@@ -1415,26 +1508,22 @@ export class GitRepository {
     }
   }
 
-  private async materializeMergedWorktree(before: string, after: string): Promise<void> {
+  /** Resume only the recorded integration. Once HEAD moved, newer edits belong
+   * to the next run and must not be rematerialized from the result tree. */
+  async integrateCommit(before: string, after: string): Promise<void> {
+    const head = await this.headOid();
+    if (head === after) return;
+    if (head !== before || !await git.isDescendent({ fs: this.fs, dir: "", oid: after, ancestor: before })) {
+      throw new Error("恢复期间 HEAD 已变化或合并目标不匹配，已停止写入");
+    }
+    const ref = await git.currentBranch({ fs: this.fs, dir: "", fullname: true });
+    if (!ref || !ref.startsWith("refs/heads/")) throw new Error("无法确定本地分支，已停止写入");
     const changed = await this.changedTreePaths(before, after);
-    // The whitelist is itself shared. Apply it before materializing changed
-    // plugin paths so a newly shared plugin is recognized in this same merge.
-    if (changed.includes(".gitignore")) {
-      await this.writeTreeFile(after, ".gitignore");
-      await git.add({ fs: this.fs, dir: "", filepath: ".gitignore" });
+    await this.materializeIndexTreePaths(after, changed, before, true);
+    if (await this.headOid() !== before || await git.currentBranch({ fs: this.fs, dir: "", fullname: true }) !== ref) {
+      throw new Error("合并期间本地分支已变化，已停止更新 HEAD");
     }
-    const sharedPluginIds = await this.currentSharedPluginIds();
-    for (const path of changed) {
-      if (path === ".gitignore" || !isManagedPath(path, this.configDir, sharedPluginIds)) continue;
-      const existsAfterMerge = await git.readBlob({ fs: this.fs, dir: "", oid: after, filepath: path }).then(() => true).catch(() => false);
-      if (existsAfterMerge) {
-        await this.writeTreeFile(after, path);
-        await git.add({ fs: this.fs, dir: "", filepath: path });
-      } else if (await this.vault.exists(path)) {
-        await this.vault.remove(path);
-        await git.remove({ fs: this.fs, dir: "", filepath: path });
-      }
-    }
+    await git.writeRef({ fs: this.fs, dir: "", ref, value: after, force: true });
   }
 
   /** Walk only differing Git trees; equal directory OIDs prune whole subtrees. */
@@ -1458,19 +1547,27 @@ export class GitRepository {
     return changed.map(normalizeVaultPath).sort();
   }
 
-  private async indexMatchesTreePath(treeOid: string, targetPath: string): Promise<boolean> {
-    let matches = false;
+  /** On restart each path may be at either checkpoint, never a third staged version. */
+  private async indexMatchesTreePaths(treeOid: string, paths: readonly string[], sourceOid?: string): Promise<boolean> {
+    if (!paths.length) return true;
+    const wanted = new Set(paths);
+    const parents = new Set(["."]);
+    for (const path of wanted) {
+      for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) parents.add(path.slice(0, slash));
+    }
+    const trees = [STAGE(), TREE({ ref: treeOid })];
+    if (sourceOid) trees.push(TREE({ ref: sourceOid }));
+    // A deleted path is absent from both walkers, so map will not visit it.
+    let matches = true;
     await this.withHealthyIndex(() => walk({
       fs: this.fs,
       dir: "",
-      trees: [STAGE(), TREE({ ref: treeOid })],
-      map: async (path, [stage, tree]) => {
-        if (normalizeVaultPath(path) !== normalizeVaultPath(targetPath)) return undefined;
-        if (!stage || !tree) {
-          matches = !stage && !tree;
-          return undefined;
-        }
-        matches = await stage.oid() === await tree.oid() && await stage.mode() === await tree.mode();
+      trees,
+      map: async (path, [stage, tree, source]) => {
+        if (!wanted.has(path)) return parents.has(path) ? undefined : null;
+        const same = async (entry: typeof tree) => !entry || !stage ? !entry && !stage
+          : await stage.oid() === await entry.oid() && await stage.mode() === await entry.mode();
+        if (!await same(tree) && !(sourceOid && await same(source))) matches = false;
         return undefined;
       }
     }));
@@ -1493,24 +1590,41 @@ export class GitRepository {
    * their exact index entries. The whitelist itself can change in the same
    * replay, so worktree-derived plugin IDs are not authoritative here.
    */
-  private async materializeIndexTreePaths(treeOid: string, paths: readonly string[], sourceTreeOid?: string): Promise<void> {
+  private async materializeIndexTreePaths(treeOid: string, paths: readonly string[], sourceTreeOid: string, integrating = false): Promise<void> {
     const targetTree = await this.validateManagedTree(treeOid);
-    const sourceTree = sourceTreeOid ? await this.validateManagedTree(sourceTreeOid) : undefined;
+    const sourceTree = await this.validateManagedTree(sourceTreeOid);
+    const source = new Set(sourceTree.files);
     const tracked = new Set(targetTree.files);
+    if (!await this.indexMatchesTreePaths(treeOid, paths, sourceTreeOid)) {
+      throw new Error("同步期间 Git 索引已变化，已保留暂存修改和恢复点");
+    }
     for (const path of [...new Set(paths.map(normalizeVaultPath).filter(Boolean))].sort()) {
       const targetManaged = isManagedPath(path, this.configDir, targetTree.sharedPluginIds);
-      const sourceManaged = sourceTree
-        ? isManagedPath(path, this.configDir, sourceTree.sharedPluginIds)
-        : false;
+      const sourceManaged = isManagedPath(path, this.configDir, sourceTree.sharedPluginIds);
       if (tracked.has(path) ? !targetManaged : !targetManaged && !sourceManaged) {
         throw new Error(`同步暂存包含禁止同步路径：${path}`);
       }
-      if (tracked.has(path)) {
-        await this.writeTreeFile(treeOid, path);
+      if (integrating && !targetManaged) {
+        // A plugin removed from the whitelist is now personal. Untrack only.
+        await git.remove({ fs: this.fs, dir: "", filepath: path });
+        continue;
+      }
+      // A restart may find a partially written tree, or newer user edits. Only
+      // source -> target and target -> target are safe; never overwrite a third value.
+      const read = async (oid: string) => (await git.readBlob({ fs: this.fs, dir: "", oid, filepath: path })).blob;
+      const before = source.has(path) ? await read(sourceTreeOid) : undefined;
+      const after = tracked.has(path) ? await read(treeOid) : undefined;
+      const local = await this.vault.exists(path) ? new Uint8Array(await this.vault.read(path)) : undefined;
+      const matches = (blob?: Uint8Array) => local === undefined ? blob === undefined
+        : blob?.length === local.length && local.every((byte, i) => byte === blob[i]);
+      const applied = matches(after);
+      if (!applied && !matches(before)) throw new Error(`同步暂存期间文件已变化，已保留本地修改和恢复点：${path}`);
+      if (after) {
+        if (!applied) await this.vault.write(path, copyToArrayBuffer(after));
         await git.resetIndex({ fs: this.fs, dir: "", filepath: path, ref: treeOid });
       } else {
-        if (await this.vault.exists(path)) await this.vault.remove(path);
-        await git.remove({ fs: this.fs, dir: "", filepath: path }).catch(() => undefined);
+        if (!applied) await this.vault.remove(path);
+        await git.remove({ fs: this.fs, dir: "", filepath: path });
       }
     }
   }
@@ -1599,7 +1713,7 @@ export class GitRepository {
   }
 
   async push(): Promise<void> {
-    await this.ensureRemote();
+    await this.ensureOrigin();
     await git.push({ ...(await this.gitOptions()), remote: "origin", ref: DEFAULT_BRANCH, onAuth: this.auth() ? () => this.auth() : undefined });
   }
 
@@ -1863,16 +1977,16 @@ export class GitRepository {
   }
 
   async fileAuthorsIndex(onProgress?: (current: number, total: number) => void): Promise<Map<string, string[]>> {
-    const commits = (await git.log({ fs: this.fs, dir: "" })).reverse();
+    const cache = {};
+    const commits = (await git.log({ fs: this.fs, dir: "", cache })).reverse();
     const authorsByPath = new Map<string, Set<string>>();
     const bulkInitPaths = new Set<string>();
-    const cache = {};
     const configDirectory = normalizeVaultPath(this.configDir);
-    type WalkChange = { path: string; currentOid?: string; parentOid?: string };
+    const reachable = new Set(commits.map(entry => entry.oid));
+    for (const oid of this.authorChanges.keys()) if (!reachable.has(oid)) this.authorChanges.delete(oid);
 
-    for (const [index, entry] of commits.entries()) {
-      const author = entry.commit.author.name.trim();
-      const changed = (await walk({
+    const changesFor = async (entry: typeof commits[number]): Promise<AuthorChange[]> => {
+      return (await walk({
         fs: this.fs,
         dir: "",
         trees: [TREE({ ref: entry.oid }), ...entry.commit.parent.map((oid) => TREE({ ref: oid }))],
@@ -1881,7 +1995,9 @@ export class GitRepository {
           const treeEntry = current ?? parents.find(Boolean);
           if (!treeEntry) return undefined;
           if (await treeEntry.type() === "tree") {
-            return filepath === "assets" || filepath === configDirectory || filepath === "私人笔记" || filepath === ".trash" ? null : undefined;
+            if (filepath === "assets" || filepath === configDirectory || filepath === "私人笔记" || filepath === ".trash") return null;
+            if (current && parents.length === 1 && parents[0] && await current.oid() === await parents[0].oid()) return null;
+            return undefined;
           }
           if (!filepath.endsWith(".md") || filepath.startsWith(".team/")) return undefined;
           const currentOid = current ? await current.oid() : undefined;
@@ -1896,7 +2012,20 @@ export class GitRepository {
           }
           return currentOid === parentOids[0] ? undefined : { path: filepath, currentOid, parentOid: parentOids[0] };
         }
-      }) as WalkChange[]).filter(Boolean);
+      }) as AuthorChange[] | undefined)?.filter(Boolean) ?? [];
+    };
+
+    for (const [index, entry] of commits.entries()) {
+      const author = entry.commit.author.name.trim();
+      let request = this.authorChanges.get(entry.oid);
+      if (!request) {
+        request = changesFor(entry).catch((error: unknown) => {
+          this.authorChanges.delete(entry.oid);
+          throw error;
+        });
+        this.authorChanges.set(entry.oid, request);
+      }
+      const changed = await request;
 
       if (this.isBulkInitialImportCommit(entry.commit.parent.length, entry.commit.message, changed.length)) {
         for (const item of changed) {
@@ -1908,8 +2037,8 @@ export class GitRepository {
         // without falsely attributing moved notes to the person who moved them.
         const deletedByOid = new Map<string, string[]>();
         const deletedByBase = new Map<string, string[]>();
-        const added: WalkChange[] = [];
-        const modified: WalkChange[] = [];
+        const added: AuthorChange[] = [];
+        const modified: AuthorChange[] = [];
 
         for (const item of changed) {
           if (!item.currentOid && item.parentOid) {
@@ -2174,7 +2303,7 @@ export class GitRepository {
         return await head.oid() === await stage.oid() && await head.mode() !== await stage.mode() ? normalizeVaultPath(path) : undefined;
       }
     }) as string[];
-    await Promise.all(paths.map((filepath) => git.resetIndex({ fs: this.fs, dir: "", filepath })));
+    for (const filepath of paths) await git.resetIndex({ fs: this.fs, dir: "", filepath });
   }
 
   /** Compare HEAD and the index only. Neither walker touches Vault files. */
@@ -2231,7 +2360,7 @@ export class GitRepository {
         return null;
       }
     }) as string[];
-    await Promise.all(privatePaths.map((filepath) => git.remove({ fs: this.fs, dir: "", filepath }).catch(() => undefined)));
+    for (const filepath of privatePaths) await git.remove({ fs: this.fs, dir: "", filepath });
   }
 
   /** Remove every index entry outside the managed public boundary before committing. */
@@ -2242,6 +2371,6 @@ export class GitRepository {
     const forbidden = staged
       .map(normalizeVaultPath)
       .filter((path) => path && !isManagedPath(path, this.configDir, sharedPluginIds));
-    await Promise.all(forbidden.map((filepath) => git.remove({ fs: this.fs, dir: "", filepath }).catch(() => undefined)));
+    for (const filepath of forbidden) await git.remove({ fs: this.fs, dir: "", filepath });
   }
 }

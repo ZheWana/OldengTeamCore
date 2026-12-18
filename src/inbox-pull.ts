@@ -1,5 +1,6 @@
 import { requestUrl, TFile, type App } from "obsidian";
 import { PRIVATE_FOLDER } from "./constants";
+import { assertPrivateRootCanBeCreated } from "./config";
 import { sha256Hex } from "./crypto";
 import { isKanbanBoardFrontmatter } from "./kanban-parser";
 import type { TeamCoreSettings } from "./types";
@@ -412,7 +413,7 @@ export class InboxReceipts {
 
 export async function pullRemoteInboxToPrivateNote(
   app: App,
-  settings: Pick<TeamCoreSettings, "gitUrl" | "gitUsername" | "gitPassword"> & Partial<Pick<TeamCoreSettings, "inboxTargetNotePath" | "inboxTargetSection" | "inboxFeedbackSection">>,
+  settings: Pick<TeamCoreSettings, "gitUrl" | "gitUsername" | "gitPassword"> & Partial<Pick<TeamCoreSettings, "inboxTargetNotePath" | "inboxTargetSection" | "inboxFeedbackSection" | "privateSyncState">>,
   options: { receipts: InboxReceipts; notePath?: string; targetSection?: string; feedbackSection?: string; requestImpl?: typeof requestUrl; onReceiptCleanupError?: (error: unknown) => void }
 ): Promise<InboxPullResult> {
   const notePath = resolveInboxTargetPath(options.notePath ?? settings.inboxTargetNotePath);
@@ -472,6 +473,7 @@ export async function pullRemoteInboxToPrivateNote(
     const applyDeliveries = (current: string): string => insertInboxItemsIntoMarkdown(current, inserted, targetSection, feedbackSection);
     const folder = notePath.includes("/") ? notePath.slice(0, notePath.lastIndexOf("/")) : "";
     if (folder && !(await app.vault.adapter.exists(folder))) {
+      if (settings.privateSyncState && !await app.vault.adapter.exists(PRIVATE_FOLDER)) assertPrivateRootCanBeCreated(settings.privateSyncState);
       await app.vault.createFolder(folder).catch(async () => {
         if (!(await app.vault.adapter.exists(folder))) await app.vault.adapter.mkdir(folder);
       });

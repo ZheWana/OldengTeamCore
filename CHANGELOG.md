@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Inspect the actual Git content before updating the branch, including initial commits and manual merge results. Pause interrupted merges if the working file or staged version has since changed.
+- Skip redundant Git transfers and index writes on unchanged vaults, reuse author history, and read the private WebDAV manifest without recreating folders. Retry failed staging and show commits still awaiting push after a restart.
+- Serialize sync operations and track public and private results separately. A private retry preserves public conflicts, and public maintenance cannot reuse or authorize a private reset. Resume interrupted public transactions before normal sync.
 - Fix a data-loss bug in 0.3.1: public initialization, import and reset no longer touch private files, history or storage, even with joint sync enabled. Private reset requires separate confirmation and a usable remote index.
 - Preserve private sync history across toggles and credential changes, recheck edits made while disabled, and stop on unreadable folders or recovery journals. Keep edits arriving during transfers queued.
 - Pause private sync on a damaged local history without blocking public sync. A failed attachment transfer no longer moves edits made in a private note back into the public folder.

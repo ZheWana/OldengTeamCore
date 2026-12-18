@@ -151,6 +151,10 @@ When Markdown files move between public and private areas, Team Core moves exclu
 
 ## Synchronization and Recovery Boundaries
 
+Routine sync checks the team remote first. It skips redundant fetches and pushes when nothing changed. Local commits awaiting push still appear as local changes after a restart. Manual operations run in order; automatic sync waits for the next idle window if busy.
+
+Joint sync records each result separately. **Public synced · Private offline** means the team update completed. Retry **Sync private notes** when personal storage is available. A private retry also preserves any unresolved public conflict. After an interruption, let recovery run first. If newer edits or inconsistent recovery records block it, back up the edits outside the vault before proceeding.
+
 | Scenario | Action | Remote effect |
 |---|---|---|
 | Normal creation, editing, or intentional deletion | Select the bottom-right status item | Pushes local edits and deletions |

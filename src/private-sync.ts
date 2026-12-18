@@ -7,7 +7,7 @@ import type { Logger, PrivateSyncEntry, PrivateSyncState, TeamCoreSettings } fro
 import { mergeProgress, type PersonalState, type ReadingState } from "./reading-state";
 import { normalizeVaultPath, readVaultInChunks, VAULT_TRANSFER_CHUNK_SIZE, type BinaryVault } from "./vault";
 import { PRIVATE_FOLDER } from "./constants";
-import { assertPrivateS3Binding, assertPrivateStateAvailable, parsePrivateEntries, privateS3Prefix } from "./config";
+import { assertPrivateRootCanBeCreated, assertPrivateS3Binding, assertPrivateStateAvailable, parsePrivateEntries, privateS3Prefix } from "./config";
 
 const REMOTE_ROOT = "oldeng-team-core-private/v1";
 const REMOTE_INDEX = `${REMOTE_ROOT}/index.json`;
@@ -375,6 +375,7 @@ export class PrivateNotesSynchronizer {
     this.storageBinding(state);
     if (!state.baselineEstablished) throw new Error("私人笔记尚未建立同步基线，无法按单文件撤销");
     const relativePath = privateRelativePath(path);
+    if (!await vault.exists(PRIVATE_FOLDER)) assertPrivateRootCanBeCreated(state);
     await this.recoverLocalTransaction(vault);
     const previous = state.entries[relativePath];
     const current = await readPrivateFile(vault, relativePath);
@@ -394,9 +395,9 @@ export class PrivateNotesSynchronizer {
 
   private async syncOnce(vault: BinaryVault, state: PrivateSyncState, onProgress: PrivateSyncProgress | undefined, fullScan: boolean): Promise<PrivateSyncResult | undefined> {
     const binding = this.storageBinding(state);
+    if (!await vault.exists(PRIVATE_FOLDER)) assertPrivateRootCanBeCreated(state);
     await vault.mkdir(PRIVATE_FOLDER);
     await this.recoverLocalTransaction(vault);
-    await this.remote.initialize();
     const pendingPaths = [...new Set(state.pendingPaths ?? [])].sort();
     // A missing baseline is an explicit recovery boundary. Every later normal
     // cycle reads only paths recorded from Vault events.
@@ -424,6 +425,8 @@ export class PrivateNotesSynchronizer {
     const merged = reading ? mergeProgress(personal ?? {}, reading.snapshot()) : undefined;
     const changed = merged && JSON.stringify(merged) !== JSON.stringify(mergeProgress(personal ?? {}));
     const publish = changed || !sameManifestEntries(plan.nextEntries, remoteEntries);
+    // Reading an existing WebDAV manifest needs no MKCOL round trips.
+    if (publish || plan.remoteUploads.length) await this.remote.initialize();
     const downloads = plan.localApplications.filter(op => op.kind === "download").length;
     const total = Math.max(plan.remoteUploads.length + plan.localApplications.length + downloads + Number(publish), 1);
     const advance = (path: string): void => { current += 1; onProgress?.(current, total, path); };
@@ -699,9 +702,11 @@ export class PrivateNotesSynchronizer {
   /** Applies remote private notes without uploading local-only files or changing the remote manifest. */
   async pull(vault: BinaryVault, state: PrivateSyncState, onProgress?: PrivateSyncProgress, overwriteLocal = false): Promise<PrivateSyncResult> {
     const binding = this.storageBinding(state);
-    await vault.mkdir(PRIVATE_FOLDER);
+    if (!overwriteLocal && !await vault.exists(PRIVATE_FOLDER)) assertPrivateRootCanBeCreated(state);
     await this.recoverLocalTransaction(vault);
-    const [remoteIndex, local] = await Promise.all([this.remote.readIndex(), scanPrivateFiles(vault)]);
+    // A failed reset (e.g. offline) must not leave an empty replacement root.
+    const localFiles = await vault.exists(PRIVATE_FOLDER) ? scanPrivateFiles(vault) : new Map<string, LocalSnapshot>();
+    const [remoteIndex, local] = await Promise.all([this.remote.readIndex(), localFiles]);
     const manifest = parseManifest(remoteIndex.data);
     const remoteEntries = { ...(manifest?.entries ?? {}) };
     const previous = state.version === 1 ? state.entries : {};

@@ -51,7 +51,7 @@ function containsPrivateMarkdownLink(markdown: string, filepath: string): boolea
 }
 
 export async function validatePublicChangesBeforeCommit(
-  vault: BinaryVault,
+  vault: Pick<BinaryVault, "stat" | "read">,
   paths: readonly string[],
   settings: Pick<
     TeamCoreSettings,

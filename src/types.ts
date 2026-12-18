@@ -87,6 +87,8 @@ export interface TeamCoreSettings {
    * the knowledge base into plugin settings.
    */
   publicSyncTransaction?: PublicSyncTransaction;
+  /** Runtime only: preserve the malformed checkpoint on disk for recovery. */
+  publicSyncTransactionInvalid?: true;
   /** Download remote attachments on demand when opening a note instead of eagerly during sync. */
   lazyAttachments: boolean;
   /** Enable local-only loopback MCP server (127.0.0.1) for external AI agents on desktop. */
@@ -175,10 +177,10 @@ export interface PendingPublicMove {
 export interface PublicSyncTransaction {
   version: 1;
   id: string;
-  /** HEAD when the temporary stash was created. */
+  /** Local HEAD before starting integration or creating a temporary stash. */
   baseOid: string;
   /** Git's temporary-stash lifecycle; persisted before each non-idempotent step. */
-  phase: "preparing" | "stashed" | "remote-merged" | "restoring" | "conflict" | "restored";
+  phase: "preparing" | "stashed" | "integrating" | "remote-merged" | "restoring" | "conflict" | "restored";
   startedAt: string;
   stashOid?: string;
   /** Fetched/integrated remote HEAD used as the three-way replay target. */
@@ -264,6 +266,9 @@ export interface ReferenceInfo {
 
 export interface SyncSnapshot {
   state: SyncState;
+  run?: import("./sync-machine").SyncRun;
+  areas?: { public: import("./sync-machine").SyncStatus; private?: import("./sync-machine").SyncStatus };
+  publicHead?: string;
   lastError?: string;
   lastSyncAt?: number;
   currentAuthor?: string;

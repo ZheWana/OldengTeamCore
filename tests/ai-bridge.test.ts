@@ -83,8 +83,7 @@ function createMockAiContext(overrides: Partial<TeamCoreSettings> = {}) {
     clearAuthors
   } as unknown as FileAuthorService;
 
-  const triggerPublicSync = vi.fn(async () => {});
-  const triggerPrivateSync = vi.fn(async () => {});
+  const triggerSync = vi.fn<AiBridgeContext["triggerSync"]>(async () => ctx.getSnapshot());
   const refreshAuthorDisplays = vi.fn();
 
   const app = {
@@ -158,12 +157,11 @@ function createMockAiContext(overrides: Partial<TeamCoreSettings> = {}) {
     getAuthorService: () => authorService,
     getAuthorDisplay: () => new AuthorDisplayService(settings.authorDisplayMappings),
     getLocalChangeSnapshot: async () => ({ publicChanges: [], privateChanges: [], privateSyncEnabled: settings.privateSyncEnabled }),
-    triggerPublicSync,
-    triggerPrivateSync,
+    triggerSync,
     refreshAuthorDisplays
   };
 
-  return { ctx, settings, files, setAuthors, clearAuthors, triggerPublicSync, triggerPrivateSync, refreshAuthorDisplays };
+  return { ctx, settings, files, setAuthors, clearAuthors, triggerSync, refreshAuthorDisplays };
 }
 
 describe("MCP 2.0", () => {
@@ -492,13 +490,26 @@ describe("MCP 2.0", () => {
     expect(files.get(target)!.content).toBe(original);
   });
 
+  it("checks only the requested area and keeps private failure details out of public-only sessions", async () => {
+    const { ctx, settings, triggerSync } = createMockAiContext({ privateSyncEnabled: true });
+    ctx.getSnapshot = () => ({ state: "offline", lastError: "secret.md", pendingFiles: [], localChangeAreas: ["private"],
+      areas: { public: { state: "synced" }, private: { state: "offline", lastError: "secret.md" } } });
+    expect(await callAiBridgeTool(ctx, "get_vault_overview")).toMatchObject({ sync_state: "synced", last_error: null, local_change_areas: [] });
+    expect(await callAiBridgeTool(ctx, "trigger_sync")).toEqual({ synced: "public", state: "synced" });
+    settings.aiBridgeAllowPrivateNotes = true;
+    ctx.getSnapshot = () => ({ state: "conflict", pendingFiles: [], areas: { public: { state: "conflict" }, private: { state: "synced" } } });
+    expect(await callAiBridgeTool(ctx, "trigger_sync", { target: "private" })).toEqual({ synced: "private", state: "synced" });
+    await expect(callAiBridgeTool(ctx, "trigger_sync", { target: "invalid" })).rejects.toMatchObject({ code: "invalid_arguments" });
+    expect(triggerSync.mock.calls).toEqual([["public"], ["private"]]);
+  });
+
   it("marks all tools, requires explicit unpublish and returns confirmation or conflict without waiting", async () => {
     const { ctx } = createMockAiContext({ aiBridgeAllowPrivateNotes: true });
     for (const tool of AI_BRIDGE_TOOLS) expect(tool.annotations).toMatchObject({ readOnlyHint: expect.any(Boolean), destructiveHint: expect.any(Boolean), idempotentHint: expect.any(Boolean) });
     const move = { source_path: path, target_path: `${PRIVATE_FOLDER}/a.md` };
     await expect(callAiBridgeTool(ctx, "move_note", move)).rejects.toThrow(/allow_unpublish/);
     expect(await callAiBridgeTool(ctx, "move_note", { ...move, allow_unpublish: true })).toMatchObject({ affected_backlinks: 1 });
-    ctx.triggerPublicSync = async () => "confirmation_required";
+    ctx.triggerSync = async () => "confirmation_required";
     await expect(callAiBridgeTool(ctx, "trigger_sync")).rejects.toMatchObject({ code: "confirmation_required" });
     ctx.getSnapshot = () => ({ state: "conflict", pendingFiles: [] });
     await expect(callAiBridgeTool(ctx, "trigger_sync")).rejects.toMatchObject({ code: "conflict" });
