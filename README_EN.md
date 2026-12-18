@@ -156,11 +156,13 @@ When Markdown files move between public and private areas, Team Core moves exclu
 | Normal creation, editing, or intentional deletion | Select the bottom-right status item | Pushes local edits and deletions |
 | Unsynced deletion of a previously synced note | Open Local Changes → Undo on that file | None; restores only that file |
 | Deletion already synced | Locate the deletion in Commit History and ask the maintainer to restore the previous version | Sync after restoring |
-| Rebuild the local vault | Back up outside the vault, check private sync settings, then reset locally | Remote data is preserved |
+| Rebuild the local public vault | Back up outside the vault and check that the prompt says private notes and sync history are preserved | Remote data is preserved |
 | Ordinary content conflict | Use the built-in conflict editor | Creates a merge commit after resolution |
 | Clear a test remote | Test: clear remote Git and public attachments | Deletes remote Git `main` and managed team attachments |
 
-**Reset local vault and resynchronize** removes local public content and Git metadata, then imports the team repository again. If private sync and **Sync together with the public vault** (`随公共知识库一并同步`) are both enabled, it also replaces the local private folder with the contents of your personal storage. Local-only files are deleted and unsynced edits are overwritten without uploading them first. Turn off the second option before a public-only reset and verify that the prompt says private notes will be preserved.
+**Reset local vault and resynchronize** rebuilds public content and Git metadata only. Public initialization, import and reset preserve private files, sync history and personal storage. **Sync together with the public vault** applies to routine sync. Only a separately confirmed **Reset private notes and resynchronize** replaces local private edits and removes private files that exist only on this device.
+
+**Still on 0.3.1?** A public reset can also reset private notes in that version. Back up unsynced files outside the vault and turn off **Sync together with the public vault** before resetting. Toggling the main private sync switch clears sync history in that version.
 
 Remote clearing is for backed-up test data only. Git and attachment deletion can succeed or fail independently.
 

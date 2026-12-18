@@ -7,6 +7,7 @@ import type { Logger, PrivateSyncEntry, PrivateSyncState, TeamCoreSettings } fro
 import { mergeProgress, type PersonalState, type ReadingState } from "./reading-state";
 import { normalizeVaultPath, readVaultInChunks, VAULT_TRANSFER_CHUNK_SIZE, type BinaryVault } from "./vault";
 import { PRIVATE_FOLDER } from "./constants";
+import { assertPrivateS3Binding, assertPrivateStateAvailable, parsePrivateEntries, privateS3Prefix } from "./config";
 
 const REMOTE_ROOT = "oldeng-team-core-private/v1";
 const REMOTE_INDEX = `${REMOTE_ROOT}/index.json`;
@@ -133,7 +134,7 @@ function entryTime(entry: PrivateSyncEntry | undefined): number {
 
 function privateRelativePath(path: string): string {
   const normalized = normalizeVaultPath(path);
-  if (!normalized || normalized.startsWith("../") || normalized.includes("/../")) throw new Error(`私人笔记路径无效：${path}`);
+  if (!normalized || normalized !== path.replace(/\\/g, "/")) throw new Error(`私人笔记路径无效：${path}`);
   return normalized;
 }
 
@@ -153,34 +154,8 @@ function parseManifest(data: ArrayBuffer | undefined): PrivateRemoteManifest | u
   if (!data) return undefined;
   try {
     const parsed = JSON.parse(new TextDecoder().decode(data)) as Partial<PrivateRemoteManifest>;
-    if (parsed.version !== 1 || !parsed.entries || typeof parsed.entries !== "object" || Array.isArray(parsed.entries)) throw new Error("invalid shape");
-    const entries: Record<string, PrivateSyncEntry> = {};
-    for (const [path, raw] of Object.entries(parsed.entries)) {
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error(`${path}: 条目不是对象`);
-      const entry = raw;
-      const normalizedPath = privateRelativePath(path);
-      if (normalizedPath !== path.replace(/\\/g, "/")) throw new Error(`${path}: 路径不是规范相对路径`);
-      if (entries[normalizedPath]) throw new Error(`${path}: 规范化后路径重复`);
-      const validHash = typeof entry.sha256 === "string" && /^[0-9a-f]{64}$/i.test(entry.sha256);
-      const validSize = Number.isSafeInteger(entry.size) && (entry.size ?? -1) >= 0;
-      const validUpdated = Number.isFinite(entry.updatedAt) && (entry.updatedAt ?? 0) > 0;
-      const validDeleted = Number.isFinite(entry.deletedAt) && (entry.deletedAt ?? 0) > 0;
-      const validObjectKey = entry.objectKey === undefined || (typeof entry.objectKey === "string" && entry.objectKey.startsWith(`${REMOTE_ROOT}/files/`) && !entry.objectKey.includes(".."));
-      if (entry.deletedAt !== undefined) {
-        if (!validDeleted || entry.sha256 !== undefined || entry.size !== undefined || entry.updatedAt !== undefined || entry.objectKey !== undefined) {
-          throw new Error(`${path}: 删除条目字段无效`);
-        }
-        entries[normalizedPath] = { deletedAt: entry.deletedAt };
-        continue;
-      }
-      if (!validHash || !validSize || !validUpdated || !validObjectKey) throw new Error(`${path}: 活跃条目字段无效`);
-      entries[normalizedPath] = {
-        sha256: entry.sha256!.toLowerCase(),
-        size: entry.size,
-        updatedAt: entry.updatedAt,
-        ...(entry.objectKey ? { objectKey: entry.objectKey } : {})
-      };
-    }
+    if (parsed.version !== 1) throw new Error("invalid shape");
+    const entries = parsePrivateEntries(parsed.entries);
     return { version: 1, entries, personalState: parsed.personalState };
   } catch (error) {
     const detail = error instanceof Error ? `：${error.message}` : "";
@@ -241,7 +216,8 @@ async function scanPaths(vault: BinaryVault, paths: readonly string[]): Promise<
   await runPool(paths, async path => {
     const fullPath = `${PRIVATE_FOLDER}/${privateRelativePath(path)}`;
     const stat = await vault.stat(fullPath);
-    if (!stat || stat.type !== "file") files.set(path, undefined);
+    if (stat && stat.type !== "file") throw new Error(`私人笔记文件路径已被文件夹占用：${path}`);
+    if (!stat) files.set(path, undefined);
     else if (stat.size > VAULT_TRANSFER_CHUNK_SIZE) large.push(path);
     else files.set(path, { path, sha256: await hashPrivateFile(vault, fullPath, stat.size), size: stat.size, updatedAt: stat.mtime });
   });
@@ -252,15 +228,15 @@ async function scanPaths(vault: BinaryVault, paths: readonly string[]): Promise<
 async function scanPrivateFiles(vault: BinaryVault): Promise<Map<string, LocalSnapshot>> {
   const files = new Map<string, LocalSnapshot>();
   const visit = async (folder: string): Promise<void> => {
-    const listed = await vault.list(folder).catch(() => undefined);
-    if (!listed) return;
-    const paths = (listed.files ?? []).map(path => privateRelativePath(normalizeVaultPath(path).slice(PRIVATE_FOLDER.length + 1)));
+    // A partial listing is not evidence of a local deletion.
+    const listed = await vault.list(folder);
+    const paths = listed.files.map(path => privateRelativePath(normalizeVaultPath(path).slice(PRIVATE_FOLDER.length + 1)));
     const snapshots = await scanPaths(vault, paths);
     for (const path of paths) {
       const snapshot = snapshots.get(path);
       if (snapshot) files.set(path, snapshot);
     }
-    for (const path of (listed.folders ?? []).map(normalizeVaultPath)) await visit(path);
+    for (const path of listed.folders.map(normalizeVaultPath)) await visit(path);
   };
   await visit(PRIVATE_FOLDER);
   return files;
@@ -270,7 +246,8 @@ async function readPrivateFile(vault: BinaryVault, path: string): Promise<LocalS
   const relative = privateRelativePath(path);
   const fullPath = `${PRIVATE_FOLDER}/${relative}`;
   const stat = await vault.stat(fullPath);
-  if (!stat || stat.type !== "file") return undefined;
+  if (stat && stat.type !== "file") throw new Error(`私人笔记文件路径已被文件夹占用：${relative}`);
+  if (!stat) return undefined;
   return { path: relative, sha256: await hashPrivateFile(vault, fullPath, stat.size), size: stat.size, updatedAt: stat.mtime };
 }
 
@@ -325,7 +302,7 @@ function planPrivateSync(
       ? localEntry ? !sameContent(localEntry, previousEntry) : Boolean(isLive(previousEntry))
       : fullLocalSnapshot ? Boolean(isLive(previousEntry)) : false;
     const remoteChanged = !equalEntries(remoteEntry, previousEntry);
-    const expectedLocal = expectedLocalSnapshot(path, local, previousEntry);
+    const expectedLocal = fullLocalSnapshot ? localEntry : expectedLocalSnapshot(path, local, previousEntry);
 
     if (localChanged && remoteChanged) {
       if (sameContent(localEntry, remoteEntry) || (!localEntry && remoteEntry?.deletedAt)) continue;
@@ -376,6 +353,14 @@ export class PrivateNotesSynchronizer {
     private readonly reading?: ReadingState
   ) {}
 
+  private storageBinding(state: PrivateSyncState): Pick<PrivateSyncState, "s3Prefix" | "targetId"> {
+    assertPrivateStateAvailable(state);
+    const binding = state.targetId ? { targetId: state.targetId } : {};
+    if (this.settings.privateSyncProvider !== "s3") return binding;
+    assertPrivateS3Binding(this.settings, state);
+    return { ...binding, s3Prefix: privateS3Prefix(this.settings) };
+  }
+
   async sync(vault: BinaryVault, state: PrivateSyncState, onProgress?: PrivateSyncProgress, fullScan = false): Promise<PrivateSyncResult> {
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       const result = await this.syncOnce(vault, state, onProgress, fullScan);
@@ -387,11 +372,13 @@ export class PrivateNotesSynchronizer {
 
   /** Restore one private path to the last confirmed local sync baseline. */
   async restoreBaselinePath(vault: BinaryVault, state: PrivateSyncState, path: string): Promise<"restored" | "removed"> {
+    this.storageBinding(state);
+    if (!state.baselineEstablished) throw new Error("私人笔记尚未建立同步基线，无法按单文件撤销");
     const relativePath = privateRelativePath(path);
+    await this.recoverLocalTransaction(vault);
     const previous = state.entries[relativePath];
     const current = await readPrivateFile(vault, relativePath);
     await vault.mkdir(PRIVATE_FOLDER);
-    await this.remote.initialize();
     if (isLive(previous)) {
       const operation: PrivateLocalApplication = { kind: "download", path: relativePath, entry: previous, expectedLocal: current };
       await this.downloadAndStage(vault, [operation]);
@@ -406,13 +393,14 @@ export class PrivateNotesSynchronizer {
   }
 
   private async syncOnce(vault: BinaryVault, state: PrivateSyncState, onProgress: PrivateSyncProgress | undefined, fullScan: boolean): Promise<PrivateSyncResult | undefined> {
+    const binding = this.storageBinding(state);
     await vault.mkdir(PRIVATE_FOLDER);
     await this.recoverLocalTransaction(vault);
     await this.remote.initialize();
     const pendingPaths = [...new Set(state.pendingPaths ?? [])].sort();
     // A missing baseline is an explicit recovery boundary. Every later normal
     // cycle reads only paths recorded from Vault events.
-    const useFullScan = fullScan || state.baselineEstablished !== true;
+    const useFullScan = fullScan || state.fullScanPending || state.baselineEstablished !== true;
     const [remoteIndex, local] = await Promise.all([
       this.remote.readIndex(),
       useFullScan ? scanPrivateFiles(vault) : scanPaths(vault, pendingPaths)
@@ -421,6 +409,14 @@ export class PrivateNotesSynchronizer {
     const remoteEntries = { ...(parsedManifest?.entries ?? {}) };
     const previous = state.version === 1 ? state.entries : {};
     ensureRemoteContinuity(remoteEntries, previous);
+    // Some adapters omit inaccessible children without throwing. Never infer a
+    // deletion from an incomplete listing if the file still exists on disk.
+    if (useFullScan) {
+      const missing = Object.keys(previous).filter(path => isLive(previous[path]) && !local.has(path));
+      await runPool(missing, async path => {
+        if (await vault.exists(`${PRIVATE_FOLDER}/${privateRelativePath(path)}`)) throw new Error(`私人笔记目录扫描不完整，已停止同步：${path}`);
+      });
+    }
     const plan = planPrivateSync(remoteEntries, local, previous, this.logger, useFullScan);
     let current = 0;
     const reading = this.settings.privateSyncEnabled ? this.reading : undefined;
@@ -472,7 +468,7 @@ export class PrivateNotesSynchronizer {
     // Re-read live progress after CAS: the user may have turned a page during upload.
     if (reading && merged) await reading.mergeRemote(merged);
     return {
-      state: { version: 1, entries: plan.nextEntries, baselineEstablished: true, pendingPaths: [] },
+      state: { version: 1, entries: plan.nextEntries, baselineEstablished: true, pendingPaths: [], ...binding },
       uploaded,
       downloaded: applied.downloaded,
       deletedRemote: plan.logicalRemoteDeletes,
@@ -502,7 +498,8 @@ export class PrivateNotesSynchronizer {
 
   private async stageExistingPrivateFile(vault: BinaryVault, path: string, snapshot: LocalSnapshot): Promise<PrivateStagedFile> {
     const staged: PrivateStagedFile = { path: this.stagedPath("before", path), sha256: snapshot.sha256, size: snapshot.size };
-    await vault.remove(staged.path).catch(() => undefined);
+    if (await vault.exists(staged.path)) await vault.remove(staged.path);
+    if (!snapshot.size) await vault.write(staged.path, new ArrayBuffer(0));
     const hasher = await createSHA256();
     hasher.init();
     await readVaultInChunks(vault, `${PRIVATE_FOLDER}/${path}`, snapshot.size, async (chunk) => {
@@ -510,6 +507,7 @@ export class PrivateNotesSynchronizer {
       await vault.append(staged.path, chunk);
     });
     if (hasher.digest() !== snapshot.sha256) throw new Error(`私人笔记在事务准备期间已被修改：${path}`);
+    await this.verifyStagedFile(vault, staged);
     return staged;
   }
 
@@ -573,6 +571,7 @@ export class PrivateNotesSynchronizer {
     advance: (path: string) => void,
     phase: string
   ): Promise<{ downloaded: number; deletedLocal: number }> {
+    if (!operations.length) return { downloaded: 0, deletedLocal: 0 };
     const journalOperations: PrivateLocalTransactionEntry[] = [];
     for (const operation of operations) {
       const current = await readPrivateFile(vault, operation.path);
@@ -590,14 +589,16 @@ export class PrivateNotesSynchronizer {
       operations: journalOperations
     };
     await vault.write(this.transactionPath, new TextEncoder().encode(JSON.stringify(journal)).buffer);
+    let started = 0;
     let downloaded = 0;
     let deletedLocal = 0;
     try {
-      for (const operation of operations) {
+      for (const [index, operation] of operations.entries()) {
         const current = await readPrivateFile(vault, operation.path);
         if (!sameLocalSnapshot(current, operation.expectedLocal)) throw new Error(`私人笔记在${phase}期间已被修改：${operation.path}`);
+        started = index + 1;
         if (operation.kind === "download") {
-          const target = journalOperations.find((entry) => entry.path === operation.path)?.target;
+          const target = journalOperations[index].target;
           if (!target) throw new Error(`私人笔记下载计划丢失：${operation.path}`);
           await this.replaceFromStage(vault, target, `${PRIVATE_FOLDER}/${operation.path}`);
           downloaded += 1;
@@ -614,7 +615,9 @@ export class PrivateNotesSynchronizer {
     } catch (error) {
       let rollbackError: unknown;
       try {
-        await this.rollbackLocalTransaction(vault, journal);
+        // An untouched later path may now contain a user's new edit, even if
+        // those bytes happen to match the planned download.
+        await this.rollbackLocalTransaction(vault, { ...journal, operations: journal.operations.slice(0, started) });
       } catch (rollback) {
         rollbackError = rollback;
       }
@@ -626,18 +629,18 @@ export class PrivateNotesSynchronizer {
   }
 
   private async recoverLocalTransaction(vault: BinaryVault): Promise<void> {
-    const data = await vault.read(this.transactionPath).catch(() => undefined);
-    if (!data) {
+    if (!await vault.exists(this.transactionPath)) {
       await vault.rmdir(this.transactionStageRoot(), true).catch(() => undefined);
       return;
     }
     let journal: PrivateLocalTransaction;
     try {
+      const data = await vault.read(this.transactionPath);
       const parsed = JSON.parse(new TextDecoder().decode(data)) as PrivateLocalTransaction;
       if (parsed.version !== 2 || !Array.isArray(parsed.operations)) throw new Error("事务结构无效");
       journal = parsed;
       for (const operation of journal.operations) {
-        privateRelativePath(operation.path);
+        operation.path = privateRelativePath(operation.path);
         const validStaged = (staged: PrivateStagedFile | undefined, kind: "before" | "target"): boolean => !staged || (
           typeof staged.path === "string" && staged.path === this.stagedPath(kind, operation.path)
           && typeof staged.sha256 === "string" && /^[0-9a-f]{64}$/i.test(staged.sha256)
@@ -666,6 +669,9 @@ export class PrivateNotesSynchronizer {
       if (!matches(current, operation.before) && !interruptedReplacement) throw new Error(`私人笔记事务恢复发现新的本地编辑：${operation.path}；已停止同步以保护数据`);
       if (operation.kind === "download") {
         if (!operation.target) throw new Error(`私人笔记事务缺少下载目标：${operation.path}`);
+        if (await hashPrivateFile(vault, operation.target.path, operation.target.size) !== operation.target.sha256) {
+          throw new Error(`私人笔记事务暂存内容校验失败：${operation.path}`);
+        }
         await this.replaceFromStage(vault, operation.target, `${PRIVATE_FOLDER}/${operation.path}`);
       } else if (await vault.exists(`${PRIVATE_FOLDER}/${operation.path}`)) {
         await vault.remove(`${PRIVATE_FOLDER}/${operation.path}`);
@@ -692,14 +698,17 @@ export class PrivateNotesSynchronizer {
 
   /** Applies remote private notes without uploading local-only files or changing the remote manifest. */
   async pull(vault: BinaryVault, state: PrivateSyncState, onProgress?: PrivateSyncProgress, overwriteLocal = false): Promise<PrivateSyncResult> {
+    const binding = this.storageBinding(state);
     await vault.mkdir(PRIVATE_FOLDER);
     await this.recoverLocalTransaction(vault);
-    await this.remote.initialize();
     const [remoteIndex, local] = await Promise.all([this.remote.readIndex(), scanPrivateFiles(vault)]);
     const manifest = parseManifest(remoteIndex.data);
     const remoteEntries = { ...(manifest?.entries ?? {}) };
     const previous = state.version === 1 ? state.entries : {};
     ensureRemoteContinuity(remoteEntries, previous);
+    if (overwriteLocal && !Object.values(remoteEntries).some(isLive)) {
+      throw new Error("个人网盘清单中没有可恢复的文件，已停止重置并保留本机私人笔记。请核对网盘地址和路径。");
+    }
     const operations: PrivateLocalApplication[] = [];
     let preservedLocal = 0;
     const preservedPaths = new Set<string>();
@@ -761,7 +770,7 @@ export class PrivateNotesSynchronizer {
     if (this.settings.privateSyncEnabled && manifest?.personalState) await this.reading?.mergeRemote(manifest.personalState);
     if (!operations.length) onProgress?.(1, 1, "私人笔记已是最新");
     return {
-      state: { version: 1, entries: remoteEntries, baselineEstablished: true, pendingPaths: [...new Set([...(state.pendingPaths ?? []), ...preservedPaths])].sort() },
+      state: { version: 1, entries: remoteEntries, baselineEstablished: true, pendingPaths: [...preservedPaths].sort(), ...binding },
       uploaded: 0,
       downloaded: applied.downloaded,
       deletedRemote: 0,
@@ -944,8 +953,12 @@ class WebDavPrivateRemote implements PrivateSyncRemote {
 
 class S3PrivateRemote implements PrivateSyncRemote {
   private readonly transport: S3Transport;
+  private readonly prefix: string;
 
   constructor(settings: TeamCoreSettings, logger: Logger) {
+    const prefix = privateS3Prefix(settings);
+    if (prefix.split("/").some(part => part === "." || part === "..")) throw new Error("私人笔记 S3 Prefix 无效");
+    this.prefix = prefix ? `${prefix}/` : "";
     this.transport = new S3Transport({
       ...settings,
       s3Endpoint: settings.privateS3Endpoint,
@@ -959,17 +972,17 @@ class S3PrivateRemote implements PrivateSyncRemote {
   }
 
   async initialize(): Promise<void> {}
-  read(path: string): Promise<ArrayBuffer | undefined> { return this.transport.readObject(path); }
+  read(path: string): Promise<ArrayBuffer | undefined> { return this.transport.readObject(this.prefix + path); }
   readInChunks(path: string, expectedSize: number, onChunk: PrivateRemoteChunkTarget): Promise<void> {
-    return this.transport.readObjectInChunks(path, expectedSize, onChunk);
+    return this.transport.readObjectInChunks(this.prefix + path, expectedSize, onChunk);
   }
-  write(path: string, data: ArrayBuffer, contentType: string): Promise<void> { return this.transport.writeObject(path, data, contentType); }
+  write(path: string, data: ArrayBuffer, contentType: string): Promise<void> { return this.transport.writeObject(this.prefix + path, data, contentType); }
   writeFromChunks(path: string, sha256: string, size: number, contentType: string, source: ChunkUploadSource): Promise<void> {
-    return this.transport.writeObjectFromChunks(path, sha256, size, contentType, source);
+    return this.transport.writeObjectFromChunks(this.prefix + path, sha256, size, contentType, source);
   }
-  readIndex(): Promise<PrivateRemoteIndex> { return this.transport.readObjectWithVersion(REMOTE_INDEX); }
+  readIndex(): Promise<PrivateRemoteIndex> { return this.transport.readObjectWithVersion(this.prefix + REMOTE_INDEX); }
   writeIndex(data: ArrayBuffer, version: string | undefined): Promise<PrivateIndexWriteResult> {
-    return this.transport.writeObjectIfUnchanged(REMOTE_INDEX, data, "application/json", version);
+    return this.transport.writeObjectIfUnchanged(this.prefix + REMOTE_INDEX, data, "application/json", version);
   }
 }
 

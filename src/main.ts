@@ -6,7 +6,7 @@ import { MINDMAP_SVG } from "./ui/mindmap-view";
 import { DEFAULT_SETTINGS, type SyncSnapshot, type TeamCoreSettings } from "./types";
 import { MobileSyncSession, progressDetail } from "./sync-progress";
 import { MobileSyncProgressModal } from "./ui/mobile-sync-progress";
-import { mergeSettings } from "./config";
+import { mergeSettings, PRIVATE_STATE_ERROR } from "./config";
 import { DiagnosticsModal } from "./diagnostics-ui";
 import { parseLogEntries, PluginLogger, type LogEntry } from "./logger";
 import { SyncCoordinator, type RemoteDeletionDecision, type RemoteDeletionGroups } from "./sync";
@@ -90,6 +90,7 @@ export default class TeamCorePlugin extends Plugin {
     this.persistentData = this.files.settings;
     this.inboxReceipts = new InboxReceipts(local.inboxReceipts, inboxReceipts => state.update({ inboxReceipts }));
     this.teamCoreSettings = mergeSettings({ ...storedData, privateSyncState });
+    if (this.teamCoreSettings.privateSyncState.unavailable) new Notice(PRIVATE_STATE_ERROR, 15_000);
     this.trackNoteWindow(window);
     this.app.workspace.iterateAllLeaves(leaf => this.trackNoteWindow(leaf.view.containerEl.win));
     this.registerEvent(this.app.workspace.on("window-open", (_, win) => this.trackNoteWindow(win)));
@@ -123,8 +124,8 @@ export default class TeamCorePlugin extends Plugin {
       onSnapshot: (snapshot) => this.updateSnapshot(snapshot),
       onNotice: (message) => new Notice(message),
       onRestartRequired: () => this.openRestartRequiredModal(),
+      onPrivateSettings: fields => this.persistentData.update(fields),
       onPrivateSyncState: async (state) => {
-        this.teamCoreSettings.privateSyncState = state;
         await this.files.privateState.update({ value: state });
       },
       onPendingDeletionPaths: async (paths) => {
@@ -175,9 +176,7 @@ export default class TeamCorePlugin extends Plugin {
       preview: (...args) => this.inlineAi?.preview(...args) ?? Promise.resolve(false),
       triggerPrivateSync: async () => { await this.coordinator.syncPrivateNotes(); },
       refreshAuthorDisplays: () => this.refreshAuthorDisplays(),
-      onAttachmentImported: (path) => {
-        if (!isPrivatePath(path)) this.coordinator.markManagedPathChanged(path);
-      },
+      onAttachmentImported: path => this.coordinator.markAttachmentImported(path),
       logger: this.logger
     });
     const desktop = desktopTools(Platform);
@@ -396,6 +395,9 @@ export default class TeamCorePlugin extends Plugin {
       }
       else if (file instanceof TFolder) this.coordinator.markFolderDeleted(file);
     }));
+    this.registerEvent(this.app.workspace.on("editor-change", (_editor, info) => {
+      if (info.file) this.coordinator.markPrivateMoveEdited(info.file);
+    }));
     this.registerEvent(this.app.workspace.on("editor-paste", (event, editor, info) => {
       if (event.defaultPrevented) return;
       if (this.coordinator.handleEditorPaste(event, editor, info.file)) event.preventDefault();
@@ -447,8 +449,10 @@ export default class TeamCorePlugin extends Plugin {
 
   async saveSettings(): Promise<void> {
     for (const win of this.noteWindows) applyParagraphSpacing(win.document.body, this.teamCoreSettings.editorParagraphSpacing);
-    const { privateSyncState, ...settings } = this.teamCoreSettings;
-    await Promise.all([this.files.privateState.update({ value: privateSyncState }), this.persistentData.update(settings)]);
+    // Private settings are committed by the coordinator under the sync lock.
+    // A queued save of unrelated public settings must not restore an old target.
+    const settings = Object.fromEntries(Object.entries(this.teamCoreSettings).filter(([key]) => !key.startsWith("private")));
+    await this.persistentData.update(settings);
     this.authorService = this.createFileAuthorService();
     void this.refreshNoteAuthors();
     this.coordinator?.start();
@@ -888,7 +892,7 @@ export default class TeamCorePlugin extends Plugin {
       { category: "冲突与恢复", label: "解决同步冲突", description: "和队友改到同一段话时，点这里并排对比选择保留哪个版本", keywords: "conflict", run: () => void this.openConflictEditor() },
       { category: "视图与看板", label: "将当前笔记转为看板视图", description: "为当前打开的任意 Markdown 笔记启用看板视图（可随时切回原文）", keywords: "kanban convert board", run: () => void this.convertActiveNoteToKanban() },
       { category: "视图与看板", label: "新建空白看板", description: "在私人笔记目录新建一个包含灵感/在做/维护/放弃四列的看板", keywords: "kanban board new", run: () => void this.createNewKanbanBoard() },
-      { category: "冲突与恢复", label: "重置本地并重新同步", description: "清空并恢复本机公共知识库；启用私人同步并随公共库同步时，也会重置本机私人笔记", keywords: "reset overwrite", run: () => void this.confirmRemoteOverwrite() },
+      { category: "冲突与恢复", label: "重置本地并重新同步", description: "仅清空并恢复本机公共知识库，保留私人笔记及其同步记录", keywords: "reset overwrite", run: () => void this.confirmRemoteOverwrite() },
       { category: "附件", label: "下载全部远端附件", description: "把云端所有历史图片和附件一次性下载到本机，方便离线浏览", keywords: "attachment download", run: () => void this.downloadAllRemoteAttachments() },
       { category: "附件", label: "规范化全部附件", description: "批量整理所有公共图片名称与链接（仅在初次迁移或图片乱了时使用）", keywords: "normalize", run: () => void this.normalizeAllAttachments() },
       { category: "附件", label: "迁移已有公共附件到当前存储", description: "换了新图片存储后，把旧存储里的全部图片复制过来", keywords: "migrate s3 webdav", run: () => void this.migratePublicAttachments() },
@@ -1254,7 +1258,7 @@ export default class TeamCorePlugin extends Plugin {
           message: "远端仓库已有内容，将按普通同步流程合并本地与远端更改。是否继续？",
           confirmText: "继续同步"
         })) return;
-        await this.coordinator.runManual();
+        await this.coordinator.runCycle(true);
         new Notice("已执行同步；请查看状态栏确认结果");
         return;
       }
@@ -1283,13 +1287,10 @@ export default class TeamCorePlugin extends Plugin {
         new Notice("当前知识库已连接该远端。“从远端知识库导入”不会覆盖本地；需要完整重新下载时，请使用“重置本地并重新同步”。", 10_000);
         return;
       }
-      if (!info.localHasManagedFiles) {
-        const privateImport = this.teamCoreSettings.privateSyncEnabled && this.teamCoreSettings.privateSyncWithTeam
-          ? "同时应用个人网盘的更新和删除，保留本机未同步的私人改动，不改动网盘。"
-          : "私人笔记保持独立，不会处理。";
+      if (!info.localHasManagedFiles && !info.localRepository) {
         if (!await requestConfirmation(this.app, {
           title: "导入远端知识库",
-          message: `本机公共区为空，将从团队远端导入。${privateImport}是否继续？`,
+          message: "本机公共区为空，将从团队远端导入。私人笔记和个人网盘均不受影响。是否继续？",
           confirmText: "开始导入"
         })) return;
         await this.coordinator.cloneRemote();
@@ -1304,12 +1305,9 @@ export default class TeamCorePlugin extends Plugin {
 
   private confirmLocalReset(title: string): Promise<boolean> {
     const path = this.coordinator.getVaultBasePath();
-    const privateReset = this.teamCoreSettings.privateSyncEnabled && this.teamCoreSettings.privateSyncWithTeam
-      ? "已开启「随公共知识库一并同步」，本机私人笔记也将以个人网盘为准。仅本机有的私人文件会被删除，同名文件的未同步改动会被覆盖。"
-      : "私人笔记和私人远端均会保留。";
     return requestConfirmation(this.app, {
       title,
-      message: `将清空本机公共知识库和 Git 元数据，再从团队远端恢复。不会先上传本机修改，也不会改动远端。\n\n${privateReset}`,
+      message: "将清空本机公共知识库和 Git 元数据，再从团队远端恢复。不会先上传本机修改，也不会改动远端。\n\n私人笔记、私人同步记录和个人网盘均会保留。",
       warning: `请先自行备份到知识库外。${path ? `需要备份的知识库：${path}` : ""}`,
       confirmText: "清空并重新同步",
       destructive: true
@@ -1334,9 +1332,7 @@ export default class TeamCorePlugin extends Plugin {
     new ClearRemoteConfirmationModal(this.app, this.teamCoreSettings, async () => {
       const result = await this.coordinator.clearRemoteData();
       const git = result.deletedGitBranch ? "远端 Git main 已删除" : "远端 Git main 原本为空";
-      const attachments = this.teamCoreSettings.attachmentStorageProvider === "webdav"
-        ? "已删除 Oldeng Team Core 公共附件目录"
-        : `删除 ${result.deletedS3Objects} 个 Oldeng Team Core 附件对象`;
+      const attachments = `删除 ${result.deletedS3Objects} 个 Oldeng Team Core 公共附件对象`;
       new Notice(`测试数据已清空：${git}，${attachments}。本地笔记和附件已保留。`, 10_000);
     }).open();
   }
@@ -1416,7 +1412,7 @@ class ClearRemoteConfirmationModal extends Modal {
     const targets = this.contentEl.createEl("ul", { cls: "team-core-clear-targets" });
     targets.createEl("li", { text: `Git：${safeRemoteLabel(this.settings.gitUrl)}` });
     const attachmentTarget = this.settings.attachmentStorageProvider === "webdav"
-      ? `WebDAV：${this.settings.attachmentWebdavUrl || "未配置"}/oldeng-team-core-attachments/v1`
+      ? `WebDAV：${this.settings.attachmentWebdavUrl || "未配置"}/oldeng-team-core-attachments/v1/sha256/`
       : `S3：${this.settings.s3Bucket || "未配置"}/${[this.settings.s3Prefix.replace(/^\/+|\/+$/g, ""), "sha256/"].filter(Boolean).join("/")}`;
     targets.createEl("li", { text: attachmentTarget });
     this.contentEl.createEl("p", { text: "“私人笔记”文件夹、知识库中的本地笔记和本地附件不会删除；本地 Git 元数据会重置，避免自动同步把测试内容立即推回远端。", cls: "team-core-clear-note" });

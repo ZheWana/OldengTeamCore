@@ -6,7 +6,8 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { exportPrivateSettings, exportSettings, importPrivateSettings, importSettings, mergeSettings } from "../src/config";
+import { applyFetchedTeamSettings, exportPrivateSettings, exportSettings, importPrivateSettings, importSettings, mergeSettings } from "../src/config";
+import type { SyncAttachments } from "../src/sync-attachments";
 import { base64UrlDecode, base64UrlEncode, base64UrlEncodeBytes, copyToArrayBuffer, sha256Hex } from "../src/crypto";
 import { conflictFilesFromError, GitRepository, isNonFastForwardPushError, isPushReconciliationError, normalizeGitUrl, normalizeRemoteInfo } from "../src/git";
 import { createEmptyManifest, mergeAssetManifests, serializeManifest, validateManifest } from "../src/manifest";
@@ -26,6 +27,7 @@ import { PluginLogger, parseLogEntries } from "../src/logger";
 import { AuthorDisplayService, parseAuthorDisplayMappings, serializeAuthorDisplayMappings } from "../src/author-display";
 import { SerializedPluginData } from "../src/persistence";
 import { compressSync, strToU8 } from "fflate";
+import { DOMParser } from "linkedom";
 
 // Obsidian exposes its request-capable global as window. Keep production code
 // on that API while giving Node-based transport tests the equivalent runtime.
@@ -509,9 +511,9 @@ describe("configuration bundles", () => {
 
   it("keeps attachment recovery metadata out of plugin-local data", () => {
     const restored = mergeSettings({
-      pendingDeletionPaths: ["notes/obsolete.md"],
-      pendingDeletionFolders: ["notes"],
-      pendingPublicMoves: [{ from: "notes/a.md", to: "archive/a.md" }],
+      pendingDeletionPaths: ["notes/obsolete.md", "notes/../私人笔记/secret.md"],
+      pendingDeletionFolders: ["notes", "私人笔记"],
+      pendingPublicMoves: [{ from: "notes/a.md", to: "archive/a.md" }, { from: "assets/a.png", to: "私人笔记/assets/a.png" }],
       assetRetention: [{ sha256: "a".repeat(64), size: 42, markedAt: "2026-09-06T00:00:00.000Z" }]
     });
     expect(restored.pendingDeletionPaths).toEqual(["notes/obsolete.md"]);
@@ -615,6 +617,204 @@ describe("configuration bundles", () => {
 });
 
 describe("private-note synchronization", () => {
+  it("uses the same private S3 prefix for files and index, and stops on a legacy bucket-root baseline", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-private-prefix-"));
+    const objects = new Map<string, Buffer>();
+    const requests: string[] = [];
+    const server = createServer(async (req, res) => {
+      const key = req.url!;
+      requests.push(key);
+      if (req.method === "PUT") {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk);
+        objects.set(key, Buffer.concat(chunks));
+      }
+      res.writeHead(objects.has(key) ? 200 : 404, { etag: '"etag"' });
+      res.end(objects.get(key));
+    });
+    try {
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing test port");
+      const privateSettings = settings({ privateSyncProvider: "s3", privateSyncEnabled: true, privateS3Prefix: "/alice/",
+        privateS3Endpoint: `http://127.0.0.1:${address.port}`, privateS3Bucket: "team", privateS3Region: "us-east-1",
+        privateS3AccessKey: "key", privateS3SecretKey: "secret" });
+      const source = new NodeVault(join(root, "source"));
+      const other = new NodeVault(join(root, "other"));
+      await source.write("私人笔记/A.md", encode("hello"));
+      const sync = new PrivateNotesSynchronizer(privateSettings, logger);
+      const { state } = await sync.sync(source, { version: 1, entries: {} });
+      expect(objects.size).toBe(2);
+      expect(state.s3Prefix).toBe("alice");
+      await sync.pull(other, { version: 1, entries: {} });
+      expect(decode(await other.read("私人笔记/A.md"))).toBe("hello");
+      expect(requests.every(key => key.startsWith("/team/alice/oldeng-team-core-private/v1/"))).toBe(true);
+      requests.length = 0;
+      const legacy = { ...state, s3Prefix: undefined };
+      await expect(sync.pull(source, legacy, undefined, true)).rejects.toThrow(/前缀/);
+      await expect(sync.sync(source, legacy)).rejects.toThrow(/前缀/);
+      const upgraded = mergeSettings(privateSettings);
+      await expect(sync.sync(source, upgraded.privateSyncState)).rejects.toThrow(/前缀/);
+      expect(() => exportPrivateSettings(upgraded)).toThrow(/前缀/);
+      const legacyBundle = `tcp1.${base64UrlEncodeBytes(compressSync(strToU8(JSON.stringify({ version: 1, settings: privateSettings }))))}`;
+      expect(() => importPrivateSettings(legacyBundle, settings())).toThrow(/旧版/);
+      const fresh = mergeSettings(importPrivateSettings(exportPrivateSettings(privateSettings), settings()));
+      expect(fresh.privateSyncState.s3Prefix).toBe("alice");
+      expect(requests).toEqual([]);
+      const cleared = importPrivateSettings(exportPrivateSettings({ ...privateSettings, privateS3Prefix: "" }), { ...privateSettings, privateSyncState: legacy });
+      expect(cleared.privateSyncState).toEqual(legacy);
+      await createPrivateRemote({ ...privateSettings, privateS3Prefix: "bob" }, logger).readIndex();
+      expect(requests).toEqual(["/team/bob/oldeng-team-core-private/v1/index.json"]);
+    } finally { server.close(); await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps an unreadable transaction and its staging data untouched", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-private-journal-"));
+    try {
+      const vault = new NodeVault(root);
+      const remote = new MemoryPrivateRemote();
+      const journal = "private-sync-transaction.json";
+      const backup = `${journal}.staging/before/backup`;
+      await vault.write(journal, encode("{}"));
+      await vault.write(backup, encode("keep"));
+      const read = vault.read.bind(vault);
+      vi.spyOn(vault, "read").mockImplementation(path => path === journal ? Promise.reject(new Error("locked")) : read(path));
+      const init = vi.spyOn(remote, "initialize");
+      await expect(new PrivateNotesSynchronizer(settings(), logger, remote).sync(vault, { version: 1, entries: {} })).rejects.toThrow(/事务日志.*locked/);
+      expect(await vault.exists(journal)).toBe(true);
+      expect(decode(await read(backup))).toBe("keep");
+      expect(init).not.toHaveBeenCalled();
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("does not pass the private store or journal into public config imports, or vice versa", () => {
+    const current = settings({ privateSyncEnabled: true, privateWebdavUrl: "https://example.com/dav/", privateSyncState: {
+      version: 1, baselineEstablished: true, entries: { "old.md": { deletedAt: 1 } }, pendingPaths: ["draft.md"]
+    } });
+    const bundle = (fields: object) => `tcp1.${base64UrlEncodeBytes(compressSync(strToU8(JSON.stringify({ version: 1, settings: fields }))))}`;
+    const rotated = importPrivateSettings(bundle({ privateWebdavUrl: "https://example.com/dav", privateWebdavPassword: "new", gitUrl: "other", autoSync: true,
+      aiBridgeAllowWrite: true, privateSyncState: { version: 1, entries: {} } }), current);
+    expect(rotated).toEqual({ ...current, privateWebdavUrl: "https://example.com/dav", privateWebdavPassword: "new" });
+    expect(importSettings(exportSettings(settings()), rotated).privateSyncState).toBe(current.privateSyncState);
+    expect(applyFetchedTeamSettings(rotated, settings({ gitUrl: "new" }))).toEqual({ ...rotated, gitUrl: "new" });
+    expect(importPrivateSettings(bundle({ privateWebdavUsername: "another" }), rotated).privateSyncState).toMatchObject({ entries: {}, baselineEstablished: false, pendingPaths: [] });
+    expect(() => importPrivateSettings(bundle({ privateSyncWithTeam: "false" }), current)).toThrow(/字段/);
+  });
+
+  it.each([true, false])("isolates public clone (reset=%s) from a live private WebDAV store and journal", async force => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-isolation-"));
+    const vault = new NodeVault(join(root, "client"));
+    const requests: string[] = [];
+    const entry = { sha256: await sha256Hex("cloud"), size: 5, updatedAt: 1 };
+    const dav = createServer((req, res) => {
+      requests.push(`${req.method} ${req.url}`);
+      res.writeHead(200, { etag: '"v1"' });
+      res.end(req.url?.endsWith("index.json") ? JSON.stringify({ version: 1, entries: { "A.md": entry } }) : "cloud");
+    });
+    let git: Awaited<ReturnType<typeof startGitHttpServer>> | undefined;
+    try {
+      await new Promise<void>(resolve => dav.listen(0, "127.0.0.1", resolve));
+      const address = dav.address();
+      if (!address || typeof address === "string") throw new Error("Missing test port");
+      const bare = join(root, "repo.git");
+      await runGit(["init", "--bare", "--initial-branch=main", bare]);
+      await runGit(["config", "http.receivepack", "true"], bare);
+      git = await startGitHttpServer(root, async () => undefined);
+      const current = settings({ gitUrl: git.url, gitPassword: "", privateSyncEnabled: true, privateSyncWithTeam: true,
+        privateWebdavUrl: `http://127.0.0.1:${address.port}/`,
+        privateSyncState: { version: 1, entries: { "A.md": entry }, baselineEstablished: true, pendingPaths: ["A.md", "draft.md", "assets/photo.png"] } });
+      const baseline = structuredClone(current.privateSyncState);
+      const persist = vi.fn((state: TeamCoreSettings["privateSyncState"]) => { current.privateSyncState = state; });
+      const coordinator = (client: NodeVault) => new SyncCoordinator(coordinatorTestApp(client), () => current, {
+        onPrivateSyncState: persist, onNotice: vi.fn(), onSnapshot: vi.fn(), onRestartRequired: vi.fn()
+      }, logger);
+      const seed = new NodeVault(join(root, "seed"));
+      await seed.write("public.md", encode("team"));
+      await seed.write("私人笔记/secret.md", encode("never publish"));
+      await coordinator(seed).initializeEmptyRemote();
+      expect(requests).toEqual([]);
+      expect(await runGit(["ls-tree", "-r", "--name-only", "main"], bare)).not.toContain("secret.md");
+      const sync = coordinator(vault);
+      await sync.prepareLocalVault();
+      const guide = decode(await vault.read("AGENTS.md")) + "\nPersonal rules\n";
+      await vault.write("AGENTS.md", encode(guide));
+      expect((await sync.inspectConnection()).localHasManagedFiles).toBe(false);
+      current.pendingDeletionPaths = ["assets/old.png"];
+      current.pendingDeletionFolders = ["assets"];
+      current.pendingPublicMoves = [{ from: "old.md", to: "new.md" }];
+      current.publicSyncTransaction = { version: 1, id: "a".repeat(24), baseOid: "b".repeat(40), phase: "stashed", startedAt: new Date().toISOString() };
+      if (force) await vault.write("old/public.md", encode("old"));
+      for (const path of baseline.pendingPaths!) await vault.write(`私人笔记/${path}`, encode(`local ${path}`));
+      await sync.cloneRemote(force);
+      expect(decode(await vault.read("AGENTS.md"))).toBe(guide);
+      expect(decode(await vault.read("public.md"))).toBe("team");
+      expect(await vault.exists("old/public.md")).toBe(false);
+      expect(requests).toEqual([]);
+      expect(persist).not.toHaveBeenCalled();
+      expect(current.privateSyncState).toEqual(baseline);
+      expect(current).toMatchObject({ pendingDeletionPaths: [], pendingDeletionFolders: [], pendingPublicMoves: [], publicSyncTransaction: undefined });
+      await expect(sync.cloneRemote()).rejects.toThrow(/已有 Git/);
+      expect(await vault.exists(".git/HEAD")).toBe(true);
+      expect(sync.snapshot().localChangeAreas).toEqual(["private"]);
+      for (const path of baseline.pendingPaths!) expect(decode(await vault.read(`私人笔记/${path}`))).toBe(`local ${path}`);
+
+      const recover = vi.spyOn(GitRepository.prototype, "recoverManagedWorktree");
+      try {
+        await sync.pullPrivateNotes(true);
+        expect(recover).not.toHaveBeenCalled();
+      } finally { recover.mockRestore(); }
+      expect(requests.some(request => request.endsWith("index.json"))).toBe(true);
+      expect(requests.every(request => request.startsWith("GET "))).toBe(true);
+      expect(decode(await vault.read("私人笔记/A.md"))).toBe("cloud");
+      expect(await vault.exists("私人笔记/draft.md")).toBe(false);
+      expect(await vault.exists("私人笔记/assets/photo.png")).toBe(false);
+      expect(current.privateSyncState.pendingPaths).toEqual([]);
+      expect(decode(await vault.read("public.md"))).toBe("team");
+    } finally {
+      dav.close();
+      await git?.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("never turns an unreadable private directory into remote deletions", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-private-list-"));
+    try {
+      const vault = new NodeVault(root);
+      const remote = new MemoryPrivateRemote();
+      const sync = new PrivateNotesSynchronizer(settings({ privateSyncEnabled: true }), logger, remote);
+      await vault.write("私人笔记/deep/A.md", encode("keep"));
+      const { state } = await sync.sync(vault, { version: 1, entries: {} });
+      const publish = vi.spyOn(remote, "writeIndex");
+      const list = vault.list.bind(vault);
+      const listing = vi.spyOn(vault, "list").mockImplementation(path => path.endsWith("deep") ? Promise.reject(new Error("read failed")) : list(path));
+      await expect(sync.sync(vault, state, undefined, true)).rejects.toThrow("read failed");
+      listing.mockResolvedValue({ files: [], folders: [] });
+      await expect(sync.sync(vault, state, undefined, true)).rejects.toThrow(/扫描不完整/);
+      listing.mockRestore();
+      await vault.remove("私人笔记/deep/A.md");
+      await vault.write("私人笔记/deep/A.md/draft.md", encode("keep this folder"));
+      await expect(sync.pull(vault, state, undefined, true)).rejects.toThrow(/文件夹占用/);
+      expect(decode(await vault.read("私人笔记/deep/A.md/draft.md"))).toBe("keep this folder");
+      expect(publish).not.toHaveBeenCalled();
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("refuses to wipe private drafts from a missing or empty remote index even without history", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-private-empty-"));
+    try {
+      const vault = new NodeVault(root);
+      const remote = new MemoryPrivateRemote();
+      const sync = new PrivateNotesSynchronizer(settings({ privateSyncEnabled: true }), logger, remote);
+      await vault.write("私人笔记/draft.md", encode("keep"));
+      for (const entries of [undefined, {}, { "old.md": { deletedAt: 1 } }]) {
+        if (entries) await remote.writeIndex(encode(JSON.stringify({ version: 1, entries })), (await remote.readIndex()).version);
+        await expect(sync.pull(vault, { version: 1, entries: {} }, undefined, true)).rejects.toThrow(/清单/);
+        expect(decode(await vault.read("私人笔记/draft.md"))).toBe("keep");
+      }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it("classifies public and private local changes without exposing storage internals", () => {
     expect(classifyPublicLocalChange("notes/plan.md", ".obsidian")).toBe("documents");
     expect(classifyPublicLocalChange(".team/assets-manifest.json", ".obsidian")).toBe("attachments");
@@ -1016,6 +1216,8 @@ describe("private-note synchronization", () => {
       const vault = new NodeVault(root);
       const synchronizer = new PrivateNotesSynchronizer(settings({ privateSyncEnabled: true }), logger, remote);
       await vault.write("私人笔记/restore.md", encode("baseline"));
+      await expect(synchronizer.restoreBaselinePath(vault, { version: 1, entries: {} }, "restore.md")).rejects.toThrow(/尚未建立/);
+      expect(decode(await vault.read("私人笔记/restore.md"))).toBe("baseline");
       await vault.write("私人笔记/keep.md", encode("baseline keep"));
       const baseline = (await synchronizer.sync(vault, { version: 1, entries: {} })).state;
       await vault.write("私人笔记/restore.md", encode("local change"));
@@ -1242,6 +1444,7 @@ describe("private-note synchronization", () => {
       const firstVault = new NodeVault(firstRoot);
       await firstVault.write("私人笔记/a.md", encode("remote a"));
       await firstVault.write("私人笔记/b.md", encode("remote b"));
+      await firstVault.write("私人笔记/c.md", encode("same bytes"));
       await new PrivateNotesSynchronizer(settings({ privateSyncEnabled: true }), logger, remote).sync(firstVault, { version: 1, entries: {} });
 
       const secondVault = new NodeVault(secondRoot);
@@ -1250,6 +1453,8 @@ describe("private-note synchronization", () => {
       secondVault.rename = async (path: string, newPath: string): Promise<void> => {
         if (newPath === "私人笔记/b.md" && !failed) {
           failed = true;
+          // Created by a different writer before the transaction reached c.md.
+          await secondVault.write("私人笔记/c.md", encode("same bytes"));
           throw new Error("simulated disk failure");
         }
         await rename(path, newPath);
@@ -1258,6 +1463,7 @@ describe("private-note synchronization", () => {
         .rejects.toThrow("simulated disk failure");
       expect(await secondVault.exists("私人笔记/a.md")).toBe(false);
       expect(await secondVault.exists("私人笔记/b.md")).toBe(false);
+      expect(decode(await secondVault.read("私人笔记/c.md"))).toBe("same bytes");
       expect(await secondVault.exists("private-sync-transaction.json")).toBe(false);
     } finally {
       await rm(firstRoot, { recursive: true, force: true });
@@ -1916,6 +2122,29 @@ describe("manifest and vault path rules", () => {
 });
 
 describe("S3 transport", () => {
+  it("deletes only direct SHA-256 objects even when a private store is nested under the public prefix", async () => {
+    const valid = `vault/sha256/${"a".repeat(64)}`;
+    const other = ["vault/sha256/oldeng-team-core-private/v1/index.json", `${valid}/extra`, "vault/sha256/other.txt", `other/${valid}`];
+    const deleted: string[] = [];
+    const server = createServer((req, res) => {
+      if (req.method === "DELETE") { deleted.push(req.url!); res.writeHead(204).end(); return; }
+      res.end(`<ListBucketResult>${[valid, ...other].map(key => `<Contents><Key>${key}</Key></Contents>`).join("")}</ListBucketResult>`);
+    });
+    try {
+      vi.stubGlobal("DOMParser", DOMParser);
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing test port");
+      const store = new S3Transport(settings({ s3Endpoint: `http://127.0.0.1:${address.port}` }), logger);
+      const keys = await store.listManagedObjects();
+      expect(keys).toEqual([valid]);
+      await expect(store.deleteManagedObjects([valid, ...other])).rejects.toThrow(/non-attachment/);
+      expect(deleted).toEqual([]);
+      await store.deleteManagedObjects(keys);
+      expect(deleted).toEqual([`/team-kb/${valid}`]);
+    } finally { server.close(); vi.unstubAllGlobals(); }
+  });
+
   it("signs S3 index conditions and preserves the returned ETag", async () => {
     const requests: Array<{ method?: string; headers: import("node:http").IncomingHttpHeaders }> = [];
     const server = createServer((request, response) => {
@@ -2187,8 +2416,12 @@ describe("public WebDAV attachment storage", () => {
         if (!data) { response.writeHead(404); response.end(); return; }
         response.writeHead(200, { "content-length": String(data.byteLength) }); response.end(data); return;
       }
-      if (request.method === "DELETE" && path.endsWith("/oldeng-team-core-attachments/v1")) {
-        for (const key of objects.keys()) if (key.startsWith(`${path}/`)) objects.delete(key);
+      if (request.method === "PROPFIND" && ((path.endsWith("/v1/sha256/") && request.headers.depth === "1") || request.headers.depth === "0")) {
+        const entries = [...objects.keys()].filter(key => request.headers.depth === "1" || key === path).map(key => `<d:response><d:href>${key}</d:href><d:propstat><d:prop><d:resourcetype>${key.endsWith("a".repeat(64)) ? "<d:collection/>" : ""}</d:resourcetype></d:prop><d:status>HTTP/1.1 ${key.endsWith("b".repeat(64)) ? "403 Forbidden" : "200 OK"}</d:status></d:propstat></d:response>`);
+        response.writeHead(207); response.end(`<d:multistatus xmlns:d="DAV:">${entries.join("")}</d:multistatus>`); return;
+      }
+      if (request.method === "DELETE") {
+        objects.delete(path);
         response.writeHead(204); response.end(); return;
       }
       response.writeHead(405); response.end();
@@ -2218,9 +2451,22 @@ describe("public WebDAV attachment storage", () => {
       expect(objects.get(`/team/oldeng-team-core-attachments/v1/sha256/${largeHash}`)?.byteLength).toBe(large.byteLength);
       expect(methods.some((method) => method.includes("MKCOL /team/oldeng-team-core-attachments/v1/sha256"))).toBe(true);
       expect(methods.some((method) => method.includes(`/team/oldeng-team-core-attachments/v1/sha256/${hash}`))).toBe(true);
-      expect(await store.clearManagedObjects()).toBe(1);
-      expect(objects.size).toBe(0);
+      const folder = "/team/oldeng-team-core-attachments/v1/sha256/";
+      const keep = [`${folder}oldeng-team-core-private/v1/index.json`, `${folder}other.txt`, folder + "a".repeat(64), "/unrelated/" + hash];
+      for (const path of keep) objects.set(path, data);
+      vi.stubGlobal("DOMParser", DOMParser);
+      await store.removeObject("a".repeat(64));
+      objects.set(folder + "b".repeat(64), data);
+      await expect(store.listManagedObjects()).rejects.toThrow(/类型/);
+      objects.delete(folder + "b".repeat(64));
+      const keys = await store.listManagedObjects();
+      expect(keys).toHaveLength(2);
+      await expect(store.deleteManagedObjects([...keys, "oldeng-team-core-attachments/v1/sha256/other.txt"])).rejects.toThrow();
+      expect(methods.some(method => method.startsWith("DELETE"))).toBe(false);
+      await store.deleteManagedObjects(keys);
+      expect([...objects.keys()]).toEqual(keep);
     } finally {
+      vi.unstubAllGlobals();
       await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     }
   });
@@ -2243,6 +2489,31 @@ describe("remote attachment materialization", () => {
     uploadedAt: "2026-08-28T00:00:00.000Z",
     uploadedBy: "wangzhe"
   };
+
+  it("never treats an incomplete full scan or a late disappearance as approval to retire attachments", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-attachment-retirement-"));
+    try {
+      const vault = new NodeVault(root);
+      const app = coordinatorTestApp(vault);
+      const current = settings({ lazyAttachments: false });
+      const sync = new SyncCoordinator(app, () => current, { onSnapshot() {}, onNotice() {}, onRestartRequired() {}, onPrivateSyncState() {} }, logger);
+      const { attachments } = sync as unknown as { attachments: SyncAttachments };
+      const manifest = createEmptyManifest();
+      const file = assetPathForHash(entry.sha256, "png");
+      manifest.files[file] = entry;
+      const path = ".team/assets-manifest.json";
+      await vault.write(path, encode(serializeManifest(manifest)));
+      const pending = new Set([file, "私人笔记/assets/secret.png"]);
+      await attachments.prepareAttachments(new Set(), pending, true);
+      expect(decode(await vault.read(path))).toBe(serializeManifest(manifest));
+      await vault.write(file, encode("still here"));
+      await attachments.prepareAttachments(new Set(), pending, true, [file]);
+      expect(decode(await vault.read(path))).toBe(serializeManifest(manifest));
+      await vault.remove(file);
+      await attachments.prepareAttachments(new Set(), pending, true, [file]);
+      expect(JSON.parse(decode(await vault.read(path))).files).toEqual({});
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
 
   it("materializes a chunked attachment in a cold vault without an assets folder", async () => {
     const root = await mkdtemp(join(tmpdir(), "team-core-cold-attachment-"));
@@ -4261,7 +4532,8 @@ describe("Git repository adapter", () => {
       const currentSettings = settings({ gitUrl: server.url, autoSync: false });
       const configPrompts: PublicWorktreeChange[][] = [];
       const deletionPrompts: RemoteDeletionGroups[] = [];
-      const coordinator = new SyncCoordinator(coordinatorTestApp(vault), () => currentSettings, {
+      const app = coordinatorTestApp(vault);
+      const coordinator = new SyncCoordinator(app, () => currentSettings, {
         onSnapshot() {},
         onNotice() {},
         onRestartRequired() {},
@@ -4308,6 +4580,21 @@ describe("Git repository adapter", () => {
       expect(configPrompts).toHaveLength(1);
       expect(await runGit(["rev-parse", "refs/heads/main"], bare)).toBe(baseHead);
       expect(coordinator.snapshot()).toMatchObject({ state: "local-changes", progress: undefined });
+
+      // Three note deletions alone would not prompt. The fourth file has
+      // already gone from disk but Obsidian still returns its old TFile.
+      await repository.discardManagedPathChange("notes/delete-4.md");
+      const file = Object.assign(new TFile(), { path: "assets/gone.png", stat: { size: 5 } });
+      const manifest = createEmptyManifest();
+      manifest.files[file.path] = { sha256: "c".repeat(64), size: 5, mime: "image/png", uploadedAt: new Date().toISOString(), uploadedBy: "alice" };
+      await vault.write(".team/assets-manifest.json", encode(serializeManifest(manifest)));
+      currentSettings.lazyAttachments = false;
+      app.vault.getAbstractFileByPath = path => path === file.path ? file : null;
+      currentSettings.pendingDeletionPaths = [file.path];
+      await coordinator.runManual();
+      expect(deletionPrompts[1]?.knowledgePaths).toEqual([file.path, "notes/delete-1.md", "notes/delete-2.md", "notes/delete-3.md"]);
+      expect(decode(await vault.read(".team/assets-manifest.json"))).toBe(serializeManifest(manifest));
+      expect(await runGit(["rev-parse", "refs/heads/main"], bare)).toBe(baseHead);
     } finally {
       if (server) await server.close();
       await rm(root, { recursive: true, force: true });

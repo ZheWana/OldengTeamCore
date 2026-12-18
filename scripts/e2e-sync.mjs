@@ -34,7 +34,7 @@ let outage = false;
 let denyGitWrite = false;
 const davRoot = '/fixture-assets/oldeng-team-core-attachments/v1';
 const managed = `${davRoot}/sha256/${'a'.repeat(64)}`;
-const unrelated = '/fixture-assets/personal/keep.bin';
+const unrelated = `${davRoot}/sha256/oldeng-team-core-private/v1/index.json`;
 const objects = new Map([[managed, 'managed'], [unrelated, 'unrelated']]);
 const requests = [];
 const routes = new Set(['/fixture.git/info/refs', '/fixture.git/git-upload-pack', '/fixture.git/git-receive-pack']);
@@ -46,8 +46,11 @@ const server = createServer(async (req, res) => {
   const json = (status, object) => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(object));
   if (url.pathname === '/team-core-inbox/api/whoami') return json(200, { username: 'fixture-member', isAdmin: admin });
   if (url.pathname === '/team-core-inbox/api/inbox') return json(200, { items: [] });
-  if (req.method === 'DELETE' && url.pathname === davRoot) {
-    for (const path of objects.keys()) if (path.startsWith(`${davRoot}/`)) objects.delete(path);
+  if (req.method === 'PROPFIND' && url.pathname === `${davRoot}/sha256/`) {
+    return res.writeHead(207, { 'Content-Type': 'application/xml' }).end(`<D:multistatus xmlns:D="DAV:">${[...objects.keys()].map(path => `<D:response><D:href>${path}</D:href><D:propstat><D:prop><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`).join('')}</D:multistatus>`);
+  }
+  if (req.method === 'DELETE' && url.pathname === managed) {
+    objects.delete(url.pathname);
     return res.writeHead(204).end();
   }
   if (!routes.has(url.pathname)) return json(404, {});
@@ -680,7 +683,7 @@ try {
     await call('clearRemoteData');
     const traffic = rows();
     const gitDelete = traffic.findIndex(row => row.path.endsWith('/git-receive-pack') && row.status === 200);
-    const davDelete = traffic.findIndex(row => row.method === 'DELETE' && row.path === davRoot && row.status === 204);
+    const davDelete = traffic.findIndex(row => row.method === 'DELETE' && row.path === managed && row.status === 204);
     assert.ok(gitDelete >= 0 && davDelete > gitDelete, JSON.stringify(traffic));
     assert.equal(ref(remote), '');
     assert.equal(existsSync(desktop.path('.git/HEAD')), false);

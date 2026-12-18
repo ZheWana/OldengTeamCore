@@ -2,7 +2,7 @@ import type { PrivateSyncEntry, PrivateSyncState, PublicSyncTransaction, TeamCor
 import { DEFAULT_SETTINGS } from "./types";
 import { base64UrlDecodeBytes, base64UrlEncodeBytes } from "./crypto";
 import { normalizeAuthorDisplayMappings } from "./author-display";
-import { normalizeVaultPath } from "./vault";
+import { isPrivatePath, normalizeVaultPath } from "./vault";
 import { compressSync, decompressSync, strFromU8, strToU8 } from "fflate/browser";
 
 const IMPORT_VERSION = 1;
@@ -65,6 +65,8 @@ export function exportSettings(settings: TeamCoreSettings): string {
 
 interface PrivateImportBundle {
   version: 1;
+  /** Older exports carried the setting but actually addressed the bucket root. */
+  usesS3Prefix?: true;
   settings: Pick<TeamCoreSettings,
     | "privateSyncProvider"
     | "privateSyncWithTeam"
@@ -79,7 +81,7 @@ interface PrivateImportBundle {
     | "privateS3SecretKey">;
 }
 
-function privateSettings(settings: TeamCoreSettings): PrivateImportBundle["settings"] {
+export function privateSettings(settings: TeamCoreSettings): PrivateImportBundle["settings"] {
   return {
     privateSyncProvider: settings.privateSyncProvider,
     privateSyncWithTeam: settings.privateSyncWithTeam,
@@ -96,8 +98,51 @@ function privateSettings(settings: TeamCoreSettings): PrivateImportBundle["setti
 }
 
 export function exportPrivateSettings(settings: TeamCoreSettings): string {
-  const payload = compressSync(strToU8(JSON.stringify({ version: 1, settings: privateSettings(settings) } satisfies PrivateImportBundle)));
+  assertPrivateStateAvailable(settings.privateSyncState);
+  assertPrivateS3Binding(settings, settings.privateSyncState);
+  const payload = compressSync(strToU8(JSON.stringify({ version: 1, usesS3Prefix: true, settings: privateSettings(settings) } satisfies PrivateImportBundle)));
   return `${PRIVATE_COMPRESSED_PREFIX}${base64UrlEncodeBytes(payload)}`;
+}
+
+export function applyFetchedTeamSettings(current: TeamCoreSettings, fetched: TeamCoreSettings): TeamCoreSettings {
+  return { ...current, ...sharedSettings(fetched).settings, remoteConfigUrl: fetched.remoteConfigUrl };
+}
+
+/** Only the active storage namespace owns the baseline. Signing credentials can rotate. */
+export function samePrivateTarget(a: TeamCoreSettings, b: TeamCoreSettings): boolean {
+  const address = (url: string) => url.trim().replace(/\/+$/, "");
+  if (a.privateSyncProvider !== b.privateSyncProvider) return false;
+  return a.privateSyncProvider === "s3"
+    ? address(a.privateS3Endpoint) === address(b.privateS3Endpoint) && a.privateS3Bucket === b.privateS3Bucket
+      && privateS3Prefix(a) === privateS3Prefix(b)
+    : address(a.privateWebdavUrl) === address(b.privateWebdavUrl) && a.privateWebdavUsername === b.privateWebdavUsername;
+}
+
+export type PrivateSettingsUpdate = Partial<PrivateImportBundle["settings"] & Pick<TeamCoreSettings, "privateSyncEnabled">>;
+
+export function privateS3Prefix(settings: TeamCoreSettings): string {
+  return settings.privateS3Prefix.replace(/^\/+|\/+$/g, "");
+}
+
+export function assertPrivateS3Binding(settings: TeamCoreSettings, state: PrivateSyncState): void {
+  if (settings.privateSyncProvider !== "s3") return;
+  if ((state.s3Prefix !== undefined || state.baselineEstablished || Object.keys(state.entries).length) && (state.s3Prefix ?? "") !== privateS3Prefix(settings)) {
+    throw new Error("私人笔记 S3 前缀与同步记录不符，已停止操作。旧版实际使用桶根目录，请核对后清空私人 S3 Prefix 以继续使用原数据。");
+  }
+}
+
+export function updatePrivateSettings(current: TeamCoreSettings, changes: PrivateSettingsUpdate): TeamCoreSettings {
+  assertPrivateStateAvailable(current.privateSyncState);
+  const next = { ...current, ...privateSettings({ ...current, ...changes }), privateSyncEnabled: changes.privateSyncEnabled ?? current.privateSyncEnabled };
+  const previousTarget = current.privateSyncProvider === "s3" && (current.privateSyncState.s3Prefix !== undefined || current.privateSyncState.baselineEstablished || Object.keys(current.privateSyncState.entries).length)
+    ? { ...current, privateS3Prefix: current.privateSyncState.s3Prefix ?? "" } : current;
+  if (!samePrivateTarget(current, next) && !samePrivateTarget(previousTarget, next)) {
+    next.privateSyncState = { version: 1, entries: {}, baselineEstablished: false, pendingPaths: [], targetId: crypto.randomUUID(),
+      ...(next.privateSyncProvider === "s3" ? { s3Prefix: privateS3Prefix(next) } : {}) };
+  } else if (next.privateSyncEnabled !== current.privateSyncEnabled) {
+    next.privateSyncState = { ...current.privateSyncState, pendingPaths: [], fullScanPending: true };
+  }
+  return next;
 }
 
 export function importPrivateSettings(encoded: string, current: TeamCoreSettings): TeamCoreSettings {
@@ -112,9 +157,15 @@ export function importPrivateSettings(encoded: string, current: TeamCoreSettings
   if (!parsed || typeof parsed !== "object") throw new Error("私人笔记配置字符串格式无效");
   const bundle = parsed as Partial<PrivateImportBundle>;
   if (bundle.version !== 1 || !bundle.settings || typeof bundle.settings !== "object") throw new Error("不支持的私人笔记配置版本");
-  const { editorParagraphSpacing, aiClientMode, aiCliProvider, aiCliCommand, aiCliExtraArgs } = current;
-  const next = { ...current, ...bundle.settings, privateSyncEnabled: true, editorParagraphSpacing, aiClientMode, aiCliProvider, aiCliCommand, aiCliExtraArgs };
-  return normalizeSettings(next);
+  const fields = privateSettings({ ...current, ...bundle.settings });
+  if (Array.isArray(bundle.settings) || !["s3", "webdav"].includes(fields.privateSyncProvider)
+    || Object.entries(fields).some(([key, value]) => typeof value !== (key === "privateSyncWithTeam" ? "boolean" : "string"))) {
+    throw new Error("私人笔记配置字段无效");
+  }
+  if (fields.privateSyncProvider === "s3" && fields.privateS3Prefix.replace(/\//g, "") && bundle.usesS3Prefix !== true) {
+    throw new Error("旧版私人配置未实际使用 S3 前缀，请在原设备核对桶根目录并清空 Prefix 后重新复制配置。");
+  }
+  return updatePrivateSettings(current, { ...fields, privateSyncEnabled: true });
 }
 
 export function importSettings(encoded: string, current: TeamCoreSettings): TeamCoreSettings {
@@ -146,11 +197,25 @@ export function importSettings(encoded: string, current: TeamCoreSettings): Team
   if (typeof merged.autoSync !== "boolean") throw new Error("自动同步开关无效");
   merged.authorDisplayMappings = normalizeAuthorDisplayMappings(merged.authorDisplayMappings);
   if (!Number.isFinite(merged.autoSyncIdleMs) || merged.autoSyncIdleMs < 1_000) throw new Error("同步窗口必须为至少 1 秒的有效时长");
-  return normalizeSettings({ ...current, ...merged });
+  return { ...current, ...selectSettings(normalizeSettings({ ...current, ...merged })) };
 }
 
 export function mergeSettings(data: unknown): TeamCoreSettings {
-  const input = data && typeof data === "object" ? data as Partial<TeamCoreSettings> : {};
+  const input = data && typeof data === "object" ? data as Partial<TeamCoreSettings> & { privateSyncTargetId?: string } : {};
+  let privateSyncState = normalizePrivateSyncState(input.privateSyncState);
+  // The configuration is the commit point of a switch. A crash before the
+  // second file was written must never attach the previous store's history.
+  if (input.privateSyncTargetId !== undefined && (typeof input.privateSyncTargetId !== "string" || !input.privateSyncTargetId)) {
+    privateSyncState = unavailablePrivateState();
+  } else if (!privateSyncState.unavailable && input.privateSyncTargetId && input.privateSyncTargetId !== privateSyncState.targetId) {
+    privateSyncState = { version: 1, entries: {}, targetId: input.privateSyncTargetId, fullScanPending: true, baselineEstablished: false, pendingPaths: [] };
+    if (input.privateSyncProvider === "s3" && typeof input.privateS3Prefix === "string") {
+      privateSyncState.s3Prefix = input.privateS3Prefix.replace(/^\/+|\/+$/g, "");
+    }
+  }
+  // Even an old installation with a cleared history must not silently start
+  // uploading to the previously ignored prefix on its first automatic run.
+  if (input.privateSyncProvider === "s3") privateSyncState.s3Prefix ??= "";
   return normalizeSettings({
     ...DEFAULT_SETTINGS,
     gitUrl: typeof input.gitUrl === "string" ? input.gitUrl : DEFAULT_SETTINGS.gitUrl,
@@ -175,7 +240,7 @@ export function mergeSettings(data: unknown): TeamCoreSettings {
         ? (input as { debounceMs: number }).debounceMs
         : DEFAULT_SETTINGS.autoSyncIdleMs,
     authorDisplayMappings: input.authorDisplayMappings ?? DEFAULT_SETTINGS.authorDisplayMappings,
-    privateSyncEnabled: typeof input.privateSyncEnabled === "boolean" ? input.privateSyncEnabled : DEFAULT_SETTINGS.privateSyncEnabled,
+    privateSyncEnabled: !privateSyncState.unavailable && input.privateSyncEnabled === true,
     privateSyncWithTeam: typeof input.privateSyncWithTeam === "boolean" ? input.privateSyncWithTeam : DEFAULT_SETTINGS.privateSyncWithTeam,
     privateSyncProvider: input.privateSyncProvider === "s3" ? "s3" : "webdav",
     privateWebdavUrl: typeof input.privateWebdavUrl === "string" ? input.privateWebdavUrl : DEFAULT_SETTINGS.privateWebdavUrl,
@@ -187,7 +252,7 @@ export function mergeSettings(data: unknown): TeamCoreSettings {
     privateS3Prefix: typeof input.privateS3Prefix === "string" ? input.privateS3Prefix : DEFAULT_SETTINGS.privateS3Prefix,
     privateS3AccessKey: typeof input.privateS3AccessKey === "string" ? input.privateS3AccessKey : DEFAULT_SETTINGS.privateS3AccessKey,
     privateS3SecretKey: typeof input.privateS3SecretKey === "string" ? input.privateS3SecretKey : DEFAULT_SETTINGS.privateS3SecretKey,
-    privateSyncState: normalizePrivateSyncState(input.privateSyncState),
+    privateSyncState,
     installationId: normalizeInstallationId(input.installationId),
     pendingDeletionPaths: Array.isArray(input.pendingDeletionPaths) ? input.pendingDeletionPaths : DEFAULT_SETTINGS.pendingDeletionPaths,
     pendingDeletionFolders: Array.isArray(input.pendingDeletionFolders) ? input.pendingDeletionFolders : DEFAULT_SETTINGS.pendingDeletionFolders,
@@ -225,35 +290,62 @@ function normalizeKanbanPreferredModes(value: unknown): Record<string, "kanban" 
   return result;
 }
 
-function normalizePrivateSyncState(value: unknown): PrivateSyncState {
-  if (!value || typeof value !== "object") return { version: 1, entries: {} };
-  const input = value as Partial<PrivateSyncState>;
-  if (input.version !== 1 || !input.entries || typeof input.entries !== "object" || Array.isArray(input.entries)) return { version: 1, entries: {} };
+export const PRIVATE_STATE_ERROR = "无法读取私人笔记同步记录，已暂停私人同步。请检查或从备份恢复 private-sync-state.json 后重新加载插件。";
+
+export function assertPrivateStateAvailable(state: PrivateSyncState): void {
+  if (state.unavailable) throw new Error(PRIVATE_STATE_ERROR);
+}
+
+function unavailablePrivateState(): PrivateSyncState {
+  return { version: 1, entries: {}, unavailable: true };
+}
+
+/** Local and remote histories must agree on what counts as a live file or a deletion. */
+export function parsePrivateEntries(value: unknown): Record<string, PrivateSyncEntry> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("记录结构无效");
   const entries: Record<string, PrivateSyncEntry> = {};
-  for (const [path, raw] of Object.entries(input.entries)) {
-    if (!raw || typeof raw !== "object") continue;
-    const entry = raw;
-    const validHash = entry.sha256 === undefined || (typeof entry.sha256 === "string" && /^[0-9a-f]{64}$/i.test(entry.sha256));
-    const validSize = entry.size === undefined || (Number.isSafeInteger(entry.size) && entry.size >= 0);
-    const validUpdated = entry.updatedAt === undefined || (Number.isFinite(entry.updatedAt) && entry.updatedAt > 0);
-    const validDeleted = entry.deletedAt === undefined || (Number.isFinite(entry.deletedAt) && entry.deletedAt > 0);
-    const validObjectKey = entry.objectKey === undefined || (typeof entry.objectKey === "string" && entry.objectKey.startsWith("oldeng-team-core-private/v1/files/") && !entry.objectKey.includes(".."));
-    if (!path || !validHash || !validSize || !validUpdated || !validDeleted || !validObjectKey || (!entry.sha256 && !entry.deletedAt)) continue;
-    entries[path] = {
-      ...(entry.sha256 ? { sha256: entry.sha256.toLowerCase() } : {}),
-      ...(entry.size === undefined ? {} : { size: entry.size }),
-      ...(entry.updatedAt === undefined ? {} : { updatedAt: entry.updatedAt }),
-      ...(entry.deletedAt === undefined ? {} : { deletedAt: entry.deletedAt }),
-      ...(entry.objectKey ? { objectKey: entry.objectKey } : {})
-    };
+  for (const [name, entry] of Object.entries(value as Record<string, PrivateSyncEntry>)) {
+    const path = name.replace(/\\/g, "/");
+    if (!path || normalizeVaultPath(path) !== path || path in entries) throw new Error(`${name}: 路径无效或重复`);
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error(`${name}: 条目不是对象`);
+    const { sha256, size, updatedAt, deletedAt, objectKey } = entry;
+    if (deletedAt !== undefined) {
+      if (!Number.isFinite(deletedAt) || deletedAt <= 0 || sha256 !== undefined || size !== undefined || updatedAt !== undefined || objectKey !== undefined) {
+        throw new Error(`${path}: 删除条目字段无效`);
+      }
+      entries[path] = { deletedAt };
+    } else {
+      if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(sha256) || !Number.isSafeInteger(size) || (size ?? -1) < 0
+        || !Number.isFinite(updatedAt) || (updatedAt ?? 0) <= 0 || (objectKey !== undefined && (typeof objectKey !== "string"
+          || !objectKey.startsWith("oldeng-team-core-private/v1/files/") || objectKey.includes("..")))) throw new Error(`${path}: 活跃条目字段无效`);
+      entries[path] = { sha256: sha256.toLowerCase(), size, updatedAt, ...(objectKey ? { objectKey } : {}) };
+    }
   }
+  return entries;
+}
+
+function normalizePrivateSyncState(value: unknown): PrivateSyncState {
+  if (value === undefined) return { version: 1, entries: {} };
+  if (!value || typeof value !== "object") return unavailablePrivateState();
+  const input = value as Partial<PrivateSyncState>;
+  if (input.unavailable || input.version !== 1 || (input.targetId !== undefined && (typeof input.targetId !== "string" || !input.targetId))
+    || (input.s3Prefix !== undefined && typeof input.s3Prefix !== "string")
+    || (input.baselineEstablished !== undefined && typeof input.baselineEstablished !== "boolean")
+    || (input.fullScanPending !== undefined && typeof input.fullScanPending !== "boolean")) return unavailablePrivateState();
+  let entries: Record<string, PrivateSyncEntry>;
+  try { entries = parsePrivateEntries(input.entries); }
+  catch { return unavailablePrivateState(); }
   const pendingPaths = Array.isArray(input.pendingPaths)
     ? [...new Set(input.pendingPaths
       .filter((path): path is string => typeof path === "string")
       .map((path) => path.replace(/\\/g, "/").replace(/^\/+|\/+$/g, ""))
-      .filter((path) => path.length > 0 && !path.startsWith("../") && !path.includes("/../")))].sort()
+      .filter((path) => path.length > 0 && normalizeVaultPath(path) === path))].sort()
     : [];
-  return { version: 1, entries, baselineEstablished: input.baselineEstablished === true, pendingPaths };
+  return { version: 1, entries, baselineEstablished: input.baselineEstablished === true, pendingPaths,
+    ...(typeof input.targetId === "string" ? { targetId: input.targetId } : {}),
+    ...(typeof input.s3Prefix === "string" ? { s3Prefix: input.s3Prefix } : {}),
+    ...(input.fullScanPending === true || (input.pendingPaths !== undefined && (!Array.isArray(input.pendingPaths) || pendingPaths.length !== input.pendingPaths.length))
+      ? { fullScanPending: true } : {}) };
 }
 
 function normalizeInstallationId(value: unknown): string {
@@ -269,7 +361,7 @@ function normalizePendingPublicMoves(value: unknown): TeamCoreSettings["pendingP
     if (typeof source.from !== "string" || typeof source.to !== "string") continue;
     const from = normalizeVaultPath(source.from);
     const to = normalizeVaultPath(source.to);
-    if (!from || !to || from === to) continue;
+    if (!from || !to || from === to || isPrivatePath(from) || isPrivatePath(to)) continue;
     moves.set(from, { from, to });
   }
   return [...moves.values()].sort((left, right) => left.from.localeCompare(right.from));
@@ -310,13 +402,12 @@ function normalizeSettings(input: TeamCoreSettings): TeamCoreSettings {
     privateSyncWithTeam: typeof input.privateSyncWithTeam === "boolean" ? input.privateSyncWithTeam : false,
     attachmentStorageProvider: input.attachmentStorageProvider === "webdav" ? "webdav" : "s3",
     privateSyncProvider: input.privateSyncProvider === "s3" ? "s3" : "webdav",
-    privateSyncState: normalizePrivateSyncState(input.privateSyncState),
     installationId: normalizeInstallationId(input.installationId),
     pendingDeletionPaths: Array.isArray(input.pendingDeletionPaths)
-      ? [...new Set(input.pendingDeletionPaths.filter((path): path is string => typeof path === "string").map(normalizeVaultPath).filter(Boolean))].sort()
+      ? [...new Set(input.pendingDeletionPaths.filter((path): path is string => typeof path === "string").map(normalizeVaultPath).filter(path => path && !isPrivatePath(path)))].sort()
       : [],
     pendingDeletionFolders: Array.isArray(input.pendingDeletionFolders)
-      ? [...new Set(input.pendingDeletionFolders.filter((path): path is string => typeof path === "string").map(normalizeVaultPath).filter(Boolean))].sort()
+      ? [...new Set(input.pendingDeletionFolders.filter((path): path is string => typeof path === "string").map(normalizeVaultPath).filter(path => path && !isPrivatePath(path)))].sort()
       : [],
     pendingPublicMoves: normalizePendingPublicMoves(input.pendingPublicMoves),
     publicSyncTransaction: normalizePublicSyncTransaction(input.publicSyncTransaction),

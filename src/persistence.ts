@@ -12,8 +12,9 @@ export class SerializedPluginData {
   update(fields: object): Promise<void> {
     const snapshot: Record<string, unknown> = { ...fields };
     const write = this.pending.then(async () => {
-      this.current = { ...this.current, ...snapshot };
-      await this.save({ ...this.current });
+      const next = { ...this.current, ...snapshot };
+      await this.save({ ...next });
+      this.current = next;
     });
     this.pending = write.catch(() => undefined);
     return write;
@@ -25,8 +26,8 @@ export class SerializedPluginData {
     const write = this.pending.then(async () => {
       const next = { ...this.current };
       for (const key of unique) delete next[key];
+      await this.save({ ...next });
       this.current = next;
-      await this.save({ ...this.current });
     });
     this.pending = write.catch(() => undefined);
     return write;

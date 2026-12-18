@@ -1,11 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { App, TFile } from "obsidian";
 import { SyncCoordinator } from "../src/sync";
+import { PrivateNotesSynchronizer } from "../src/private-sync";
+import { mergeSettings } from "../src/config";
+import { SerializedPluginData } from "../src/persistence";
 import type { PublicWorktreeChange } from "../src/git";
 import { sha256Hex } from "../src/crypto";
 import { DEFAULT_SETTINGS, type TeamCoreSettings } from "../src/types";
 
-async function fixture() {
+async function fixture(overrides: Partial<import("../src/sync-callbacks").SyncCallbacks> = {}) {
   const settings: TeamCoreSettings = { ...DEFAULT_SETTINGS, autoSync: false, privateSyncEnabled: true, privateSyncWithTeam: false,
     privateSyncState: { version: 1, baselineEstablished: true, entries: {
       "A.md": { sha256: await sha256Hex("old"), size: 3, updatedAt: 1 }
@@ -21,7 +24,7 @@ async function fixture() {
     listPublicStagedChanges: vi.fn(async (): Promise<PublicWorktreeChange[]> => []), stageSharedPluginWorktreeChanges: async () => [],
     hasManagedPathChanges: vi.fn(async (_paths: string[]) => false) };
   const sync = new SyncCoordinator({ vault: { configDir: ".obsidian", adapter, getFiles: () => [...files.keys()].map(path => ({ path })) } } as unknown as App, () => settings, {
-    onNotice: vi.fn(), onSnapshot: vi.fn(), onRestartRequired: vi.fn(), onPrivateSyncState: state => { settings.privateSyncState = state; }
+    onNotice: vi.fn(), onSnapshot: vi.fn(), onRestartRequired: vi.fn(), onPrivateSyncState: state => { settings.privateSyncState = state; }, ...overrides
   });
   Object.assign(sync, { state: "synced", createRepository: () => repo });
   const change = (path: string, text?: string) => {
@@ -39,7 +42,118 @@ async function fixture() {
 
 describe("undo after the local quiet window", () => {
   beforeEach(() => { vi.useFakeTimers(); vi.stubGlobal("window", globalThis); });
-  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  it("does not reuse another store's baseline after either side of a target switch fails", async () => {
+    let config: Record<string, unknown> = { privateSyncEnabled: true, privateWebdavUrl: "https://old.example.org" };
+    const save = vi.fn(async (next: Record<string, unknown>) => { config = next; });
+    const store = new SerializedPluginData(config, save);
+    const writeState = vi.fn(async (_state: TeamCoreSettings["privateSyncState"]) => {});
+    const { settings, sync } = await fixture({ onPrivateSettings: next => store.update(next), onPrivateSyncState: writeState });
+    Object.assign(settings, config);
+    const old = settings.privateSyncState;
+    const changes = { privateWebdavUrl: "https://new.example.org" };
+    save.mockRejectedValueOnce(new Error("config write failed"));
+    await expect(sync.configurePrivateSync(changes)).rejects.toThrow("config write failed");
+    await store.update({ pendingDeletionPaths: ["public.md"] });
+    expect(config.privateWebdavUrl).toBe("https://old.example.org");
+    expect(settings.privateSyncState).toBe(old);
+    expect(writeState).not.toHaveBeenCalled();
+
+    writeState.mockRejectedValueOnce(new Error("journal write failed"));
+    await expect(sync.configurePrivateSync(changes)).rejects.toThrow("journal write failed");
+    expect(config.privateWebdavUrl).toBe(changes.privateWebdavUrl);
+    const reload = mergeSettings({ ...config, privateSyncState: old });
+    expect(reload.privateSyncState).toMatchObject({ entries: {}, baselineEstablished: false, fullScanPending: true });
+    const saved = { ...settings.privateSyncState, entries: { "B.md": { deletedAt: 2 } }, baselineEstablished: true };
+    expect(mergeSettings({ ...config, privateSyncState: saved }).privateSyncState.entries).toEqual(saved.entries);
+  });
+
+  it("retains history across disable, a failed re-enable scan and reload, including deletions while disabled", async () => {
+    const { settings, sync, change, adapter } = await fixture();
+    const history = structuredClone(settings.privateSyncState.entries);
+    change("私人笔记/A.md", "new");
+    await sync.setPrivateSyncEnabled(false);
+    expect(settings.privateSyncState.entries).toEqual(history);
+    change("私人笔记/A.md");
+    change("私人笔记/B.md", "new");
+    adapter.exists = async (path?: string) => path === "私人笔记";
+    adapter.list.mockRejectedValueOnce(new Error("unavailable"));
+    await sync.setPrivateSyncEnabled(true);
+    expect(mergeSettings(settings).privateSyncState).toMatchObject({ fullScanPending: true, entries: history });
+    adapter.list.mockResolvedValue({ files: ["私人笔记/B.md"], folders: [] });
+    const changes = await sync.getLocalChangeSnapshot();
+    expect(changes.privateChanges).toMatchObject([{ path: "私人笔记/A.md", status: "deleted" }, { path: "私人笔记/B.md", status: "added" }]);
+    expect(settings.privateSyncState).toMatchObject({ pendingPaths: ["A.md", "B.md"], fullScanPending: false, entries: history });
+    await sync.configurePrivateSync({ privateWebdavPassword: "rotated" });
+    expect(settings.privateSyncState.entries).toEqual(history);
+    await sync.configurePrivateSync({ privateWebdavUrl: "https://new.example.org/" });
+    expect(settings.privateSyncState).toMatchObject({ pendingPaths: [], entries: {}, baselineEstablished: false });
+  });
+
+  it("keeps a running generation durable, retries failure and preserves edits arriving during a successful pull", async () => {
+    const { sync, settings, change } = await fixture();
+    settings.privateWebdavUrl = "https://example.org/dav/";
+    change("私人笔记/A.md", "new");
+    const pull = vi.spyOn(PrivateNotesSynchronizer.prototype, "pull");
+    pull.mockImplementationOnce(async () => {
+      change("私人笔记/B.md", "added");
+      expect(settings.privateSyncState.pendingPaths).toEqual(["A.md", "B.md"]);
+      throw new Error("unavailable");
+    });
+    await expect(sync.pullPrivateNotes(true)).rejects.toThrow("unavailable");
+    expect(settings.privateSyncState.pendingPaths).toEqual(["A.md", "B.md"]);
+    pull.mockImplementationOnce(async (_vault, state) => {
+      change("私人笔记/A.md", "later");
+      return { state: { ...state, pendingPaths: [] }, uploaded: 0, downloaded: 1, deletedRemote: 0, deletedLocal: 1, conflictsResolved: 0, preservedLocal: 0 };
+    });
+    await sync.pullPrivateNotes(true);
+    expect(settings.privateSyncState.pendingPaths).toEqual(["A.md"]);
+    expect(sync.snapshot()).toMatchObject({ state: "local-changes", localChangeAreas: ["private"] });
+  });
+
+  it.each([true, false])("limits joint operation to daily sync (follow=%s) even with a pending automatic timer", async follow => {
+    const { sync, settings, repo, change } = await fixture();
+    Object.assign(settings, { autoSync: true, privateSyncWithTeam: follow, privateWebdavUrl: "https://example.org/dav/" });
+    repo.exists = async () => false;
+    const run = vi.spyOn(PrivateNotesSynchronizer.prototype, "sync").mockImplementation(async (_vault, state) => ({
+      state, uploaded: 0, downloaded: 0, deletedRemote: 0, deletedLocal: 0, conflictsResolved: 0, preservedLocal: 0
+    }));
+    change("私人笔记/A.md", "new");
+    Object.assign(sync, { pendingFiles: new Set(["team.md"]) });
+    await sync.runManual();
+    expect(run).toHaveBeenCalledTimes(Number(follow));
+    expect(sync.snapshot().pendingFiles).toEqual(["team.md"]);
+    await sync.runManual(vi.fn());
+    await sync.normalizeAllAttachments();
+    expect(run).toHaveBeenCalledTimes(Number(follow));
+    await sync.flushDebounce();
+    expect(run).toHaveBeenCalledTimes(Number(follow) + 1);
+    expect(sync.snapshot().state).toBe("uninitialized");
+  });
+
+  it("records private attachment imports and both sides of a cross-area move without leaking private paths", async () => {
+    const { sync, settings } = await fixture();
+    sync.markAttachmentImported("私人笔记/assets/paste.png");
+    sync.markFileRenamed({ path: "私人笔记/assets/in.png", extension: "png" } as TFile, "assets/in.png");
+    sync.markFileRenamed({ path: "assets/out.png", extension: "png", stat: { size: 3 } } as TFile, "私人笔记/assets/out.png");
+    expect(sync.snapshot().pendingAssets).toEqual(["assets/in.png", "assets/out.png"]);
+    expect(settings.privateSyncState.pendingPaths).toEqual(["assets/in.png", "assets/out.png", "assets/paste.png"]);
+    expect(settings.pendingPublicMoves).toEqual([]);
+  });
+
+  it("leaves public conflicts intact and rejects undo routed to another area", async () => {
+    const { sync, settings, repo } = await fixture();
+    settings.privateWebdavUrl = "https://example.org/dav/";
+    Object.assign(sync, { state: "conflict", lastError: "team.md" });
+    vi.spyOn(PrivateNotesSynchronizer.prototype, "sync").mockImplementation(async (_vault, state) => ({
+      state, uploaded: 0, downloaded: 0, deletedRemote: 0, deletedLocal: 0, conflictsResolved: 0, preservedLocal: 0
+    }));
+    await sync.syncPrivateNotes();
+    expect(sync.snapshot()).toMatchObject({ state: "conflict", lastError: "team.md" });
+    expect(repo.listPublicStagedChanges).not.toHaveBeenCalled();
+    await expect(sync.discardLocalChange({ path: "team.md", area: "private", status: "added", category: "other" })).rejects.toThrow(/区域/);
+  });
 
   it("settles every stale queue from an empty view, including same-size restored private bytes", async () => {
     const { sync, settings } = await fixture();

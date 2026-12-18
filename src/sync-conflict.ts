@@ -197,7 +197,6 @@ export class SyncConflict {
   async recoverLocalWorktree(git: GitRepository, vault: BinaryVault): Promise<boolean> {
     let recoveredPublicChanges = false;
     if (!this.host.publicRecoveryCheckComplete) {
-      this.host.publicRecoveryCheckComplete = true;
       const recovery = await git.recoverManagedWorktree();
       if (recovery.hasChanges) {
         await git.stageManagedChanges();
@@ -205,12 +204,13 @@ export class SyncConflict {
         this.host.hasPublicStagedChanges = await git.hasStagedPublicChanges();
       }
       recoveredPublicChanges = recovery.hasChanges;
+      this.host.publicRecoveryCheckComplete = true;
     }
     this.host.recoveryCommitPending = false;
 
     if (!this.host.recoveryAttachmentCheckComplete) {
-      this.host.recoveryAttachmentCheckComplete = true;
       if (await this.requiresAttachmentReconciliation(vault)) this.host.fullAttachmentScanPending = true;
+      this.host.recoveryAttachmentCheckComplete = true;
     }
     return recoveredPublicChanges || this.host.fullAttachmentScanPending;
   }

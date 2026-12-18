@@ -6,6 +6,8 @@ interface RequestUrlInput {
 }
 
 export class TFile {}
+export class FileSystemAdapter {}
+export const Platform = { isDesktop: false, isMobile: false };
 export class Modal {
   open(): void { /* Stub for the native folder picker. */ }
 }

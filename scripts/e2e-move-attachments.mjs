@@ -349,8 +349,11 @@ async function runPrivatization(test) {
       if (hook==='late-target') {
         assert.equal(read(source),'replacement note');
         assert.equal(read(target),original);
+      } else if (hook==='edit') {
+        assert.equal(read(target),original+'edited during download');
+        assert.ok(!exists(source), 'never roll edits made in private back into the public tree');
       } else {
-        assert.equal(read(source),original+(hook==='edit'?'edited during download':''));
+        assert.equal(read(source),original);
         assert.ok(!exists(target));
       }
       if (test.large) {

@@ -22,14 +22,16 @@ export async function openLocalState(adapter: Files, configDir: string, data: un
   };
   const write = (name: string, value: unknown) => adapter.write(prefix + name, JSON.stringify(value));
   const [saved, logs, baseline, board, seq] = await Promise.all([
-    read("local-state.json"), read("diagnostic-logs.json"), read("private-sync-state.json"),
+    // `undefined` means absent; a failed read must never fall back to an old
+    // embedded baseline or migrate it over the unreadable file.
+    read("local-state.json"), read("diagnostic-logs.json"), read("private-sync-state.json").catch(() => null),
     read("inbox-board.json"), read("ai-bridge-seq.json")
   ]);
   if (saved !== undefined && (!saved || typeof saved !== "object" || Array.isArray(saved))) throw new Error("本机状态格式无效，已保留原文件");
   const config = { ...fields(data) };
   const local = { ...fields(saved) };
   const diagnosticLogs = logs ?? config.diagnosticLogs;
-  const privateSyncState = baseline ?? config.privateSyncState;
+  const privateSyncState = baseline === undefined ? config.privateSyncState : baseline;
   for (const key of localKeys) if (key in config && !(key in local)) local[key] = config[key];
   if (board !== undefined && !("inboxBoard" in local)) local.inboxBoard = board;
   if (seq !== undefined) {
@@ -40,8 +42,9 @@ export async function openLocalState(adapter: Files, configDir: string, data: un
   if (logs === undefined && diagnosticLogs !== undefined) await write("diagnostic-logs.json", diagnosticLogs);
   if (baseline === undefined && privateSyncState !== undefined) await write("private-sync-state.json", privateSyncState);
   if (JSON.stringify(local) !== JSON.stringify(saved ?? {})) await write("local-state.json", local);
-  if (separateKeys.some(key => key in config)) {
-    for (const key of separateKeys) delete config[key];
+  const migrated = separateKeys.filter(key => key in config && !(key === "privateSyncState" && baseline === null));
+  if (migrated.length) {
+    for (const key of migrated) delete config[key];
     await saveConfig(config);
   }
   if (board !== undefined) await adapter.remove(prefix + "inbox-board.json");

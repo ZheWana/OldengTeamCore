@@ -9,7 +9,7 @@ import { createAttachmentStore } from "./attachment-store";
 import { S3_CHUNKED_DOWNLOAD_THRESHOLD, S3HttpError, S3NotFoundError } from "./s3";
 import { mimeFromPath } from "./mime";
 import type { AssetManifest, AssetManifestEntry, Logger, SyncProgress, SyncSnapshot, SyncState, TeamCoreSettings } from "./types";
-import { assetPathForHash, collectManifestAttachmentReferences, collectMarkdownReferences, hashFromAssetPath, isAssetPath, legacyHashFromAssetPath, normalizeVaultPath, readVaultInChunks, VAULT_TRANSFER_CHUNK_SIZE, type BinaryVault } from "./vault";
+import { assetPathForHash, collectManifestAttachmentReferences, collectMarkdownReferences, hashFromAssetPath, isAssetPath, isPrivatePath, legacyHashFromAssetPath, normalizeVaultPath, readVaultInChunks, VAULT_TRANSFER_CHUNK_SIZE, type BinaryVault } from "./vault";
 import { ATTACHMENT_UPLOAD_CONCURRENCY, runWithConcurrency, shouldMaterializeRemoteAttachment, shouldProtectMismatchedLocalAttachment } from "./sync-policy";
 import { sha256VaultFile } from "./attachment-planner";
 import type { SyncCallbacks } from "./sync-callbacks";
@@ -138,20 +138,17 @@ export class SyncAttachments {
     }
   }
 
-  async prepareAttachments(pendingNotes: ReadonlySet<string>, pendingAssets: ReadonlySet<string>, forceFullScan = false): Promise<boolean> {
+  async prepareAttachments(pendingNotes: ReadonlySet<string>, pendingAssets: ReadonlySet<string>, forceFullScan = false, approvedRemovals: readonly string[] = []): Promise<boolean> {
     const vault = this.host.createVault();
     const manifest = await readManifest(vault);
     let next = manifest;
     if (!this.host.settings().lazyAttachments) {
-      for (const path of pendingAssets) {
+      // An upload candidate can disappear after confirmation. Only the paths
+      // reviewed by this cycle (including confirmed moves) may be retired.
+      for (const path of approvedRemovals) {
         const normalized = normalizeVaultPath(path);
-        if (isAssetPath(normalized) && !(this.host.app.vault.getAbstractFileByPath(normalized) instanceof TFile) && next.files[normalized]) {
+        if (isAssetPath(normalized) && next.files[normalized] && !(await vault.exists(normalized))) {
           next = removeManifestEntry(next, normalized);
-        }
-      }
-      if (forceFullScan) {
-        for (const path of Object.keys(next.files)) {
-          if (!(this.host.app.vault.getAbstractFileByPath(path) instanceof TFile)) next = removeManifestEntry(next, path);
         }
       }
     }
@@ -173,7 +170,7 @@ export class SyncAttachments {
     this.host.startProgress(forceFullScan ? "筛选待规范附件" : "检查改动附件", candidates.size, "assets");
     for (const sourcePath of candidates) {
       const file = this.host.app.vault.getAbstractFileByPath(sourcePath);
-      if (!(file instanceof TFile) || (!isAssetPath(file.path) && !pendingAssets.has(normalizeVaultPath(file.path)))) {
+      if (!(file instanceof TFile) || isPrivatePath(file.path) || (!isAssetPath(file.path) && !pendingAssets.has(normalizeVaultPath(file.path)))) {
         this.host.advanceProgress(sourcePath);
         continue;
       }
@@ -181,7 +178,7 @@ export class SyncAttachments {
       const current = next.files[normalizedSource];
       const namedHash = hashFromAssetPath(normalizedSource) ?? legacyHashFromAssetPath(normalizedSource);
       const isExplicitlyDirty = pendingAssets.has(normalizedSource);
-      const trustedNamedHash = !isExplicitlyDirty
+      const trustedNamedHash = !forceFullScan && !isExplicitlyDirty
         && namedHash
         && current?.sha256 === namedHash
         && current.size === file.stat.size;
@@ -242,11 +239,17 @@ export class SyncAttachments {
         this.host.internalAssetWrites.add(plan.targetPath);
         try {
           if (destination instanceof TFile) {
-            const destinationHash = await sha256Hex(await vault.read(plan.targetPath));
+            const destinationHash = await sha256VaultFile(vault, plan.targetPath, destination.stat.size);
             if (destinationHash !== plan.hash) throw new Error(`哈希附件路径已被不同内容占用：${plan.targetPath}`);
-            await this.host.app.fileManager.trashFile(source);
-          } else if (destination) {
+          } else if (destination || await vault.exists(plan.targetPath)) {
             throw new Error(`哈希附件路径无法使用：${plan.targetPath}`);
+          }
+          if (await sha256VaultFile(vault, plan.sourcePath, plan.size) !== plan.hash || source.path !== plan.sourcePath) {
+            throw new Error(`附件在整理期间已变化：${plan.sourcePath}`);
+          }
+          if (destination instanceof TFile) {
+            if (destination.path !== plan.targetPath) throw new Error(`附件在整理期间已移动：${plan.targetPath}`);
+            await this.host.app.fileManager.trashFile(source);
           } else {
             // Links are updated in one batched pass below, independent of user preferences.
             await this.host.app.vault.rename(source, plan.targetPath);
@@ -298,11 +301,12 @@ export class SyncAttachments {
     const manifest = await readManifest(vault);
     const records = Object.values(manifest.retired);
     if (!records.length) return;
-    const referenced = new Set(Object.values(manifest.files).map(assetObjectId));
+    // The physical key contains only the hash, even if a stale record has a different size.
+    const referenced = new Set(Object.values(manifest.files).map(entry => entry.sha256));
     const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
-    const expired = records.filter((entry) => Date.parse(entry.markedAt) <= cutoff && !referenced.has(assetObjectId(entry)));
+    const expired = records.filter((entry) => Date.parse(entry.markedAt) <= cutoff && !referenced.has(entry.sha256));
     if (!expired.length) return;
-    const store = createAttachmentStore(this.host.settings(), this.host.logger);
+    const store = createAttachmentStore({ ...this.host.settings() }, this.host.logger);
     for (const entry of expired) await store.removeObject(entry.sha256);
     const retired = { ...manifest.retired };
     for (const entry of expired) delete retired[assetObjectId(entry)];
@@ -316,18 +320,21 @@ export class SyncAttachments {
   }
 
   private async collectAttachmentCandidates(pendingNotes: ReadonlySet<string>, pendingAssets: ReadonlySet<string>, fullScan: boolean): Promise<Set<string>> {
-    const candidates = new Set([...pendingAssets].map(normalizeVaultPath));
+    const candidates = new Set([...pendingAssets].map(normalizeVaultPath).filter(path => !isPrivatePath(path)));
     if (fullScan) {
       for (const file of this.host.app.vault.getFiles()) if (isAssetPath(file.path)) candidates.add(normalizeVaultPath(file.path));
     }
     const notes = [...pendingNotes]
       .map((path) => this.host.app.vault.getAbstractFileByPath(path))
-      .filter((file): file is TFile => file instanceof TFile && file.extension === "md");
+      .filter((file): file is TFile => file instanceof TFile && file.extension === "md" && !isPrivatePath(file.path));
     if (!notes.length) return candidates;
     this.host.startProgress("检查改动笔记", notes.length, "notes");
     for (const file of notes) {
+      const source = file.path;
+      if (isPrivatePath(source)) continue;
       const content = await this.host.app.vault.read(file);
-      for (const path of collectMarkdownReferences(content, file.path)) candidates.add(path);
+      if (file.path !== source) continue;
+      for (const path of collectMarkdownReferences(content, source)) if (isAssetPath(path)) candidates.add(path);
       this.host.advanceProgress(file.path);
     }
     return candidates;
@@ -465,7 +472,6 @@ export class SyncAttachments {
         return;
       }
       const verifyDestination = async () => {
-        if (!options.verifyLocalBytes) return;
         const current = await vault.stat(path);
         if (current?.type === "folder" || current?.type !== localStat?.type || current?.size !== localStat?.size || current?.mtime !== localStat?.mtime) {
           throw new Error(`附件路径在下载期间发生变化：${path}，请重试。`);

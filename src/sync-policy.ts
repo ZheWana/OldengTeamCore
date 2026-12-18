@@ -45,13 +45,17 @@ export async function runWithConcurrency<T>(items: readonly T[], limit: number, 
   if (!items.length) return;
   const concurrency = Math.max(1, Math.min(limit, items.length));
   let index = 0;
+  let failure: { error: unknown } | undefined;
   const runners = Array.from({ length: concurrency }, async () => {
-    while (index < items.length) {
+    while (!failure && index < items.length) {
       const current = items[index++];
-      await worker(current);
+      try { await worker(current); }
+      catch (error) { failure ??= { error }; }
     }
   });
+  // Keep the sync lock until every in-flight writer has stopped.
   await Promise.all(runners);
+  if (failure) throw failure.error;
 }
 
 export function classifyPublicLocalChange(path: string, configDir: string): LocalChangeCategory {

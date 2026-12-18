@@ -22,8 +22,16 @@ export interface PrivateSyncEntry {
 export interface PrivateSyncState {
   version: 1;
   entries: Record<string, PrivateSyncEntry>;
+  /** Runtime-only quarantine: never write over a journal that failed to load. */
+  unavailable?: true;
   /** A complete local baseline has been established at least once. */
   baselineEstablished?: boolean;
+  /** Missed events require a full comparison against the retained baseline. */
+  fullScanPending?: boolean;
+  /** Older versions always used the bucket root, even with a configured prefix. */
+  s3Prefix?: string;
+  /** Local generation of the storage target, also saved with its configuration. */
+  targetId?: string;
   /**
    * Local paths changed since the last confirmed private-sync baseline. This
    * journal survives a plugin reload so routine synchronization can inspect

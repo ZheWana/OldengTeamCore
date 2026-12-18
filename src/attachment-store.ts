@@ -13,7 +13,8 @@ export interface AttachmentStore {
   ensureUploadedFromChunks(hash: string, size: number, mime: string, source: ChunkUploadSource): Promise<void>;
   download(hash: string): Promise<ArrayBuffer>;
   downloadInChunks(hash: string, expectedSize: number, onChunk: ChunkDownloadTarget): Promise<void>;
-  clearManagedObjects(onDeleted?: (key: string) => void): Promise<number>;
+  listManagedObjects(): Promise<string[]>;
+  deleteManagedObjects(keys: readonly string[], onDeleted?: (key: string) => void): Promise<void>;
   removeObject(hash: string): Promise<void>;
   managedObjectLocation(): string;
 }
@@ -45,7 +46,7 @@ class WebDavAttachmentStore implements AttachmentStore {
   }
 
   enabled(): boolean { return Boolean(this.root); }
-  managedObjectLocation(): string { return WEB_DAV_ATTACHMENT_ROOT; }
+  managedObjectLocation(): string { return `${WEB_DAV_ATTACHMENT_ROOT}/sha256/`; }
 
   async ensureUploaded(hash: string, data: ArrayBuffer, mime: string): Promise<void> {
     this.validateHash(hash);
@@ -106,15 +107,61 @@ class WebDavAttachmentStore implements AttachmentStore {
     if (hasher.digest() !== hash.toLowerCase()) throw new Error(`WebDAV 附件哈希校验失败：${path}`);
   }
 
-  async clearManagedObjects(onDeleted?: (key: string) => void): Promise<number> {
-    const response = await this.request("DELETE", WEB_DAV_ATTACHMENT_ROOT);
-    if (response.status !== 404 && (response.status < 200 || response.status >= 300)) throw this.httpError("DELETE", WEB_DAV_ATTACHMENT_ROOT, response.status);
-    if (response.status !== 404) onDeleted?.(WEB_DAV_ATTACHMENT_ROOT);
-    return response.status === 404 ? 0 : 1;
+  /** Never DELETE a collection: it can contain unrelated objects or a nested private store. */
+  async listManagedObjects(): Promise<string[]> {
+    return this.findManagedFiles(this.managedObjectLocation(), "1");
+  }
+
+  private async findManagedFiles(path: string, depth: "0" | "1"): Promise<string[]> {
+    const response = await this.request("PROPFIND", path, new TextEncoder().encode(
+      '<propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>'
+    ).buffer, "application/xml", { depth });
+    if (response.status === 404) return [];
+    if (response.status !== 207) throw this.httpError("PROPFIND", path, response.status);
+    const xml = new DOMParser().parseFromString(response.text, "application/xml");
+    const named = (el: Element, name: string) => el.localName.split(":").pop() === name;
+    if (!named(xml.documentElement, "multistatus") || xml.getElementsByTagName("parsererror").length) throw new Error("WebDAV 附件列表格式无效");
+    const base = new URL(this.url(this.managedObjectLocation()));
+    const keys = new Set<string>();
+    for (const item of Array.from(xml.documentElement.children).filter(el => named(el, "response"))) {
+      const href = Array.from(item.children).find(el => named(el, "href"))?.textContent?.trim();
+      if (!href) throw new Error("WebDAV 附件列表缺少路径");
+      const url = new URL(href, base);
+      if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname) || url.search || url.hash) continue;
+      const hash = url.pathname.slice(base.pathname.length);
+      if (!/^[0-9a-f]{64}$/.test(hash)) continue;
+      const propstat = Array.from(item.children).find(el => named(el, "propstat") && Array.from(el.children).some(
+        child => named(child, "status") && /^HTTP\/\S+\s+200\b/.test(child.textContent?.trim() ?? "")
+      ));
+      const prop = propstat && Array.from(propstat.children).find(el => named(el, "prop"));
+      const props = prop && Array.from(prop.children).find(el => named(el, "resourcetype"));
+      if (!props || props.textContent?.trim()) throw new Error("WebDAV 未返回有效的附件类型，无法安全清理");
+      if (!props.children.length) keys.add(this.objectPath(hash));
+    }
+    return [...keys];
+  }
+
+  async deleteManagedObjects(keys: readonly string[], onDeleted?: (key: string) => void): Promise<void> {
+    const hashes = keys.map(key => {
+      const hash = key.split("/").pop() ?? "";
+      this.validateHash(hash);
+      if (key !== this.objectPath(hash)) throw new Error("拒绝删除公共附件以外的路径");
+      return hash;
+    });
+    for (const hash of hashes) {
+      await this.deleteFile(hash);
+      onDeleted?.(this.objectPath(hash));
+    }
   }
 
   async removeObject(hash: string): Promise<void> {
     this.validateHash(hash);
+    // Expiry runs outside bulk cleanup and has no preceding directory listing.
+    const path = this.objectPath(hash);
+    if ((await this.findManagedFiles(path, "0")).includes(path)) await this.deleteFile(hash);
+  }
+
+  private async deleteFile(hash: string): Promise<void> {
     const response = await this.request("DELETE", this.objectPath(hash));
     if (response.status !== 404 && (response.status < 200 || response.status >= 300)) throw this.httpError("DELETE", this.objectPath(hash), response.status);
   }

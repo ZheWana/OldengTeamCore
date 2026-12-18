@@ -297,7 +297,7 @@ export class S3Transport {
       if (document.getElementsByTagName("parsererror").length) throw new S3PermanentError("S3 object listing returned invalid XML");
       for (const element of Array.from(document.getElementsByTagName("Key"))) {
         const key = element.textContent ?? "";
-        if (key.startsWith(this.managedObjectPrefix())) keys.push(key);
+        if (this.isManagedObject(key)) keys.push(key);
       }
       const truncated = document.getElementsByTagName("IsTruncated")[0]?.textContent?.trim().toLowerCase() === "true";
       const nextToken = document.getElementsByTagName("NextContinuationToken")[0]?.textContent?.trim();
@@ -311,10 +311,14 @@ export class S3Transport {
     return keys;
   }
 
-  async deleteManagedObjects(keys: readonly string[], onDeleted?: (key: string) => void): Promise<void> {
+  private isManagedObject(key: string): boolean {
     const prefix = this.managedObjectPrefix();
+    return key.startsWith(prefix) && /^[0-9a-f]{64}$/.test(key.slice(prefix.length));
+  }
+
+  async deleteManagedObjects(keys: readonly string[], onDeleted?: (key: string) => void): Promise<void> {
+    if (keys.some(key => !this.isManagedObject(key))) throw new S3PermanentError("Refusing to delete a non-attachment object");
     for (const key of keys) {
-      if (!key.startsWith(prefix)) throw new S3PermanentError(`Refusing to delete object outside Oldeng Team Core prefix: ${key}`);
       const response = await this.request("DELETE", key);
       if (response.status !== 404 && (response.status < 200 || response.status >= 300)) throw await this.httpError("DELETE", key, response);
       onDeleted?.(key);

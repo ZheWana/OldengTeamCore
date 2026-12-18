@@ -302,7 +302,9 @@ export async function listRemoteOverwriteFiles(vault: BinaryVault, configDir: st
   const visit = async (path: string): Promise<void> => {
     const listed = await vault.list(path);
     for (const file of (listed.files ?? []).map(normalizeVaultPath)) {
-      if (!preserved(file)) files.push(file);
+      // Startup creates this local guide even before the first import. Its
+      // personal section is not part of the public checkout.
+      if (file !== AGENTS_GUIDE_PATH && !preserved(file)) files.push(file);
     }
     for (const folder of (listed.folders ?? []).map(normalizeVaultPath)) {
       if (!preserved(folder)) await visit(folder);
@@ -325,7 +327,7 @@ export async function planFastRemoteReset(vault: BinaryVault, configDir: string)
     return isConfigPath(normalized, configDir) || isPrivatePath(normalized) || isTrashPath(normalized) || normalized === ".git";
   };
   return {
-    files: (listed.files ?? []).map(normalizeVaultPath).filter((path) => !preserve(path)).sort(),
+    files: (listed.files ?? []).map(normalizeVaultPath).filter((path) => path !== AGENTS_GUIDE_PATH && !preserve(path)).sort(),
     directories: (listed.folders ?? []).map(normalizeVaultPath).filter((path) => !preserve(path)).sort(),
     hasGitDirectory: (listed.folders ?? []).map(normalizeVaultPath).includes(".git") || await vault.exists(".git")
   };

@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { openLocalState } from "../src/local-state";
+import { mergeSettings, updatePrivateSettings } from "../src/config";
 import { ReadingState, mergeProgress } from "../src/reading-state";
 import { isManagedPath } from "../src/vault";
 
@@ -43,6 +44,19 @@ it("migrates all three legacy sources once and keeps concurrent device writes in
   expect(again.local).toMatchObject({aiBridgeSeq:43,readingProgress:{...old.readingProgress,"私人笔记/乙.pdf":{page:3}}});
   expect(again.local).not.toHaveProperty("readingPreferences");
 });
+
+it.each(["{", "null", JSON.stringify({version:1,entries:{"lost.md":{sha256:"bad"},"valid.md":{deletedAt:2}}})])(
+  "keeps a damaged private journal intact and public settings usable: %s", async raw => {
+    const {files, open, get} = fixture();
+    files.set(root+"private-sync-state.json", raw);
+    const stores = await open({gitUsername:"Alice", privateSyncEnabled:true, privateSyncTargetId:"new"});
+    const settings = mergeSettings({...stores.config, privateSyncState:stores.privateSyncState});
+    expect(settings).toMatchObject({gitUsername:"Alice", privateSyncEnabled:false, privateSyncState:{unavailable:true}});
+    expect(() => updatePrivateSettings(settings, {privateSyncEnabled:true})).toThrow(/暂停私人同步/);
+    await stores.settings.update({gitUsername:"Bob"});
+    expect(get("data.json")).toMatchObject({gitUsername:"Bob",privateSyncEnabled:true});
+    expect(files.get(root+"private-sync-state.json")).toBe(raw);
+  });
 
 it("keeps temporary PDF history and positions out of config and remote personalState",async()=>{
   const {open,get}=fixture();

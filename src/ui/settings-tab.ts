@@ -1,6 +1,6 @@
 import { AbstractInputSuggest, Notice, Platform, PluginSettingTab, Setting, TFile, setIcon, setTooltip, type App, type Plugin, type SettingDefinition, type SettingDefinitionItem } from "obsidian";
 import { desktopTools } from "../mobile-board";
-import { exportPrivateSettings, exportSettings, importPrivateSettings, importSettings } from "../config";
+import { applyFetchedTeamSettings, exportPrivateSettings, exportSettings, importSettings } from "../config";
 import type { TeamCoreSettings } from "../types";
 import { createVaultAdapter, isPrivatePath } from "../vault";
 import type { SyncCoordinator } from "../sync";
@@ -17,8 +17,8 @@ import { DEFAULT_INBOX_NOTE_PATH, extractNoteSections, resolveInboxTargetPath } 
 import { AgentsRulesModal, AuthorDisplayMappingsModal, SharedPluginsModal } from "./settings-modals";
 import { MINDMAP_ICON } from "./shared";
 
-const resetDescription = "从远端重建本机公共知识库。若已启用私人同步并开启「随公共知识库一并同步」，本机私人笔记也会被个人网盘版本替换。请先备份未同步的改动。";
-const followDescription = "手动同步团队笔记时，也把私人笔记同步到个人网盘。重置本地知识库时，也会按网盘版本重置本机私人笔记。关闭此项不影响私人笔记的自动同步。";
+const resetDescription = "仅重建本机公共知识库，保留私人笔记及其同步记录。请先备份未同步的公共改动。";
+const followDescription = "日常手动同步团队笔记时，也通过个人网盘同步私人笔记。公共库的初始化、导入和重置不处理私人笔记。关闭此项不影响私人笔记的自动同步。";
 const privateImportDescription = "应用个人网盘的更新和删除，保留本机独有的文件和未同步改动，不向网盘推送。";
 const privateTransferDescription = "私人配置串含个人网盘凭据和「随公共知识库一并同步」的选择，未经加密。仅在自己的设备间传递。";
 const cloneDescription = "新成员首次加入时，把团队文章和公共插件导入空白库。公共附件默认按需下载。";
@@ -1083,7 +1083,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
             passInput.value,
             current
           );
-          this.teamPlugin.teamCoreSettings = result.settings;
+          this.teamPlugin.teamCoreSettings = applyFetchedTeamSettings(this.teamPlugin.teamCoreSettings, result.settings);
           await this.teamPlugin.saveSettings();
           this.teamPlugin.refreshAuthorDisplays();
           passInput.value = "";
@@ -1170,15 +1170,18 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     const importButton = transfer.controlEl.createEl("button", { text: "导入私人配置", cls: "team-core-config-action" });
     importButton.type = "button";
     importButton.addEventListener("click", () => {
-      try {
-        this.teamPlugin.teamCoreSettings = importPrivateSettings(input.value, this.teamPlugin.teamCoreSettings);
-        this.resetPrivateSyncState();
-        void this.teamPlugin.saveSettings().then(() => { new Notice("私人笔记配置已导入"); this.refreshSettings(); });
-      } catch (error) { new Notice(error instanceof Error ? error.message : "私人笔记配置导入失败"); }
+      void this.teamPlugin.coordinator.configurePrivateSync(input.value).then(() => {
+        new Notice("私人笔记配置已导入");
+        this.refreshSettings();
+      }).catch(error => new Notice(error instanceof Error ? error.message : "私人笔记配置导入失败"));
     });
     const exportButton = transfer.controlEl.createEl("button", { text: "复制私人配置", cls: "team-core-config-action" });
     exportButton.type = "button";
-    exportButton.addEventListener("click", () => void navigator.clipboard.writeText(exportPrivateSettings(this.teamPlugin.teamCoreSettings)).then(() => new Notice("私人笔记配置字符串已复制")));
+    exportButton.addEventListener("click", () => {
+      void Promise.resolve().then(() => navigator.clipboard.writeText(exportPrivateSettings(this.teamPlugin.teamCoreSettings)))
+        .then(() => new Notice("私人笔记配置字符串已复制"))
+        .catch(error => new Notice(error instanceof Error ? error.message : "复制私人配置失败"));
+    });
   }
 
   private addPrivateSyncAction(setting: Setting): void {
@@ -1271,11 +1274,12 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     setting.addText((component) => {
       component.setValue(this.teamPlugin.teamCoreSettings[key]);
       component.inputEl.type = secret ? "password" : "text";
-      component.onChange(async (value) => {
-        if (this.teamPlugin.teamCoreSettings[key] === value) return;
-        this.teamPlugin.teamCoreSettings[key] = value;
-        this.resetPrivateSyncState();
-        await this.teamPlugin.saveSettings();
+      // Only a committed address is a new storage target, not every keystroke.
+      component.inputEl.addEventListener("change", () => {
+        void this.teamPlugin.coordinator.configurePrivateSync({ [key]: component.inputEl.value }).catch(error => {
+          component.setValue(this.teamPlugin.teamCoreSettings[key]);
+          new Notice(error instanceof Error ? error.message : "保存私人笔记配置失败");
+        });
       });
     });
   }
@@ -1329,8 +1333,9 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     setting.addToggle((component) => {
       component.setValue(this.teamPlugin.teamCoreSettings.privateSyncEnabled);
       component.onChange(async (enabled) => {
-        await this.teamPlugin.coordinator.setPrivateSyncEnabled(enabled);
-        await this.teamPlugin.saveSettings();
+        try {
+          await this.teamPlugin.coordinator.setPrivateSyncEnabled(enabled);
+        } catch (error) { new Notice(error instanceof Error ? error.message : "切换私人笔记同步失败"); }
         this.refreshSettings();
       });
     });
@@ -1340,8 +1345,11 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     setting.addToggle((component) => {
       component.setValue(this.teamPlugin.teamCoreSettings.privateSyncWithTeam);
       component.onChange(async (enabled) => {
-        this.teamPlugin.teamCoreSettings.privateSyncWithTeam = enabled;
-        await this.teamPlugin.saveSettings();
+        try { await this.teamPlugin.coordinator.configurePrivateSync({ privateSyncWithTeam: enabled }); }
+        catch (error) {
+          component.setValue(this.teamPlugin.teamCoreSettings.privateSyncWithTeam);
+          new Notice(error instanceof Error ? error.message : "保存私人笔记配置失败");
+        }
       });
     });
   }
@@ -1354,9 +1362,9 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       dropdown.onChange(async (value) => {
         const provider = value === "s3" ? "s3" : "webdav";
         if (this.teamPlugin.teamCoreSettings.privateSyncProvider === provider) return;
-        this.teamPlugin.teamCoreSettings.privateSyncProvider = provider;
-        this.resetPrivateSyncState();
-        await this.teamPlugin.saveSettings();
+        try {
+          await this.teamPlugin.coordinator.configurePrivateSync({ privateSyncProvider: provider });
+        } catch (error) { new Notice(error instanceof Error ? error.message : "切换私人笔记存储失败"); }
         this.refreshSettings();
       });
     });
@@ -1375,10 +1383,6 @@ export class TeamCoreSettingTab extends PluginSettingTab {
         this.refreshSettings();
       });
     });
-  }
-
-  private resetPrivateSyncState(): void {
-    this.teamPlugin.teamCoreSettings.privateSyncState = { version: 1, entries: {} };
   }
 
   private privateS3Name(key: PrivateTextSettingKey): string {

@@ -2,7 +2,12 @@
 
 ## Unreleased
 
-- Clarify when a local reset also replaces private notes, distinguish single-file undo from a full reset, and correct storage and AI permission descriptions.
+- Fix a data-loss bug in 0.3.1: public initialization, import and reset no longer touch private files, history or storage, even with joint sync enabled. Private reset requires separate confirmation and a usable remote index.
+- Preserve private sync history across toggles and credential changes, recheck edits made while disabled, and stop on unreadable folders or recovery journals. Keep edits arriving during transfers queued.
+- Pause private sync on a damaged local history without blocking public sync. A failed attachment transfer no longer moves edits made in a private note back into the public folder.
+- Honor private S3 prefixes. Existing users with a non-empty prefix must verify their data at the bucket root and clear the private prefix to continue there. Re-export old configurations after verification. Public test cleanup deletes only managed attachment objects; WebDAV cleanup requires PROPFIND.
+- Keep attachment deletions within the reviewed set, preserve pending edits on failed sync, and retire obsolete deletion and recovery records when replacing a public repository.
+- Distinguish single-file undo from a full reset, and correct storage and AI permission descriptions.
 - Check the published guide, search index, local links, images and release documentation in CI and before packaging a release.
 
 ## 0.3.1 - 2026-12-18

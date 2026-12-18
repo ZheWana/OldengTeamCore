@@ -111,6 +111,17 @@ function createTrackedVault() {
 }
 
 describe("Performance pruning and lazyAttachments settings", () => {
+  it("waits for in-flight writes and stops assigning work after an upload failure", async () => {
+    const events: string[] = [];
+    await expect(runWithConcurrency(["fail", "writing", "queued"], 2, async item => {
+      events.push(item);
+      if (item === "fail") throw new Error("offline");
+      await new Promise(resolve => setTimeout(resolve, 5));
+      events.push("finished");
+    })).rejects.toThrow("offline");
+    expect(events).toEqual(["fail", "writing", "finished"]);
+  });
+
   it("keeps attachment worker concurrency bounded and handles empty or invalid limits", async () => {
     const started: Array<number | "invalid-limit"> = [];
     const completed: number[] = [];
