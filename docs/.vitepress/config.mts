@@ -6,6 +6,8 @@ export default defineConfig({
   description: "面向小型团队的 Obsidian 协作同步、共读书房与三件套工具使用指南",
   cleanUrls: true,
   lastUpdated: true,
+  // VitePress also indexes untracked Markdown files outside the sidebar.
+  srcExclude: ["**/*-m[0-9]*.md", "**/regression-*.md", "**/internal/**"],
   head: [
     ["link", { rel: "icon", href: "/images/logo.png" }]
   ],
@@ -28,7 +30,8 @@ export default defineConfig({
         text: "新人上车",
         items: [
           { text: "概览与导航", link: "/" },
-          { text: "5 分钟快速上手", link: "/guide/quick-start" }
+          { text: "5 分钟快速上手", link: "/guide/quick-start" },
+          { text: "管理员：服务器搭建与首次建库", link: "/guide/server-setup" }
         ]
       },
       {

@@ -14,7 +14,7 @@
   - Invalidate the author cache and refresh inline author badges when first entering `synced` state after remote initialization, and use `title.ownerDocument.createRange()` for popout window compatibility.
   - Guard `OutlineMindmapView` against stale out-of-order file loads and disable SVG export until the current file finishes loading.
 - **Desktop E2E Regression Suite**:
-  - Add 7 isolated Windows Obsidian desktop E2E regression scripts (`npm run e2e:*`) and regression coverage docs (`docs/regression-0.1.28-0.1.32.md`).
+  - Add 7 isolated Windows Obsidian desktop E2E regression scripts (`npm run e2e:*`) and document regression coverage.
 
 ## 0.1.32 - 2026-12-08
 

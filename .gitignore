@@ -6,3 +6,9 @@ dist/
 .e2e-reports/
 docs/.vitepress/cache/
 docs/.vitepress/dist/
+
+# Local design notes and regression reports are not part of the user guide.
+/.local-docs/
+/docs/**/*-m[0-9]*.md
+/docs/**/regression-*.md
+/docs/**/internal/
