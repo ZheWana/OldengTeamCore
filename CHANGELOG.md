@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Stream large WebDAV uploads over desktop HTTP/1.1 without browser preflight, checking the digest before sending the last chunk. Set up public folders once per upload batch and verify unknown Range totals with HEAD.
+- Limit small attachment buffering during scans, reuse S3 signing keys within a batch and check single-part upload bytes against their object hash.
 - Inspect the actual Git content before updating the branch, including initial commits and manual merge results. Pause interrupted merges if the working file or staged version has since changed.
 - Skip redundant Git transfers and index writes on unchanged vaults, reuse author history, and read the private WebDAV manifest without recreating folders. Retry failed staging and show commits still awaiting push after a restart.
 - Serialize sync operations and track public and private results separately. A private retry preserves public conflicts, and public maintenance cannot reuse or authorize a private reset. Resume interrupted public transactions before normal sync.

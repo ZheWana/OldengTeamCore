@@ -3,6 +3,7 @@ import { createSHA256 } from "hash-wasm";
 import { base64UrlEncode, sha256Hex } from "./crypto";
 import { mimeFromPath } from "./mime";
 import { S3Transport, type ChunkUploadSource } from "./s3";
+import { putWebDavStream } from "./webdav-stream";
 import type { Logger, PrivateSyncEntry, PrivateSyncState, TeamCoreSettings } from "./types";
 import { mergeProgress, type PersonalState, type ReadingState } from "./reading-state";
 import { normalizeVaultPath, readVaultInChunks, VAULT_TRANSFER_CHUNK_SIZE, type BinaryVault } from "./vault";
@@ -855,81 +856,8 @@ class WebDavPrivateRemote implements PrivateSyncRemote {
     const url = new URL(path.split("/").map(encodeURIComponent).join("/"), this.root).toString();
     const headers: Record<string, string> = { "cache-control": "no-cache", "content-type": contentType };
     if (this.authorization) headers.authorization = this.authorization;
-    const hasher = await createSHA256();
-    hasher.init();
-    let nextOffset = 0;
-    let wakeConsumer: (() => void) | undefined;
-    let cancelled = false;
-    let producerFinished = false;
-    let finishProducer: () => void;
-    let failProducer: (error: unknown) => void;
-    const producer = new Promise<void>((resolve, reject) => {
-      finishProducer = resolve;
-      failProducer = reject;
-    });
-    const cancelProducer = (error: unknown): void => {
-      if (cancelled) return;
-      cancelled = true;
-      wakeConsumer?.();
-      wakeConsumer = undefined;
-      failProducer(error);
-    };
-    const stream = new ReadableStream<Uint8Array>({
-      start: (controller) => {
-        void (async () => {
-          try {
-            await source(async (chunk, offset, total) => {
-              if (cancelled || total !== size || offset !== nextOffset || !chunk.byteLength || offset + chunk.byteLength > size) {
-                throw new Error(`WebDAV 上传源在传输期间发生变化：${path}`);
-              }
-              while (!cancelled && controller.desiredSize !== null && controller.desiredSize <= 0) {
-                await new Promise<void>((resolve) => { wakeConsumer = resolve; });
-              }
-              if (cancelled) throw new Error(`WebDAV 大文件上传已取消：${path}`);
-              hasher.update(new Uint8Array(chunk));
-              controller.enqueue(new Uint8Array(chunk));
-              nextOffset += chunk.byteLength;
-            });
-            if (nextOffset !== size || hasher.digest() !== sha256.toLowerCase()) throw new Error(`私人笔记在上传期间已被修改：${path}`);
-            producerFinished = true;
-            controller.close();
-            finishProducer();
-          } catch (error) {
-            cancelProducer(error);
-            controller.error(error);
-          }
-        })();
-      },
-      pull: () => {
-        wakeConsumer?.();
-        wakeConsumer = undefined;
-      },
-      cancel: () => {
-        cancelProducer(new Error(`WebDAV 大文件上传已取消：${path}`));
-      }
-    });
     this.logger.debug("Private WebDAV streamed upload", { path, size });
-    const request = { method: "PUT", headers, body: stream, duplex: "half" } as RequestInit & { duplex: string };
-    // requestUrl accepts only buffered bodies, not a backpressured ReadableStream.
-    let response: Response;
-    try {
-      response = await window.fetch(url, request);
-    } catch (error) {
-      cancelProducer(error);
-      await producer.catch(() => undefined);
-      throw error;
-    }
-    // A compliant client normally resolves fetch after consuming the request
-    // body. Treat an early server response as a failed upload rather than
-    // publishing an index that could reference an incomplete object.
-    if (!producerFinished) {
-      const error = new Error(`WebDAV 在完整上传前返回响应：${path}`);
-      cancelProducer(error);
-      await producer.catch(() => undefined);
-      throw error;
-    }
-    await producer;
-    if (response.status < 200 || response.status >= 300) throw new Error(`WebDAV 大文件 PUT ${path} 失败（HTTP ${response.status}）`);
+    await putWebDavStream(url, headers, path, sha256, size, source);
   }
 
   async writeIndex(data: ArrayBuffer, version: string | undefined): Promise<PrivateIndexWriteResult> {

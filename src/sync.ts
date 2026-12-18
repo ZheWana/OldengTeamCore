@@ -1007,12 +1007,12 @@ export class SyncCoordinator {
         if (!(file instanceof TFile) || file.stat.size !== entry.size || hashFromAssetPath(path) !== entry.sha256) {
           throw new Error(`无法迁移附件，本地文件缺失或与清单不一致：${path}`);
         }
-        const actualHash = await sha256VaultFile(vault, path, file.stat.size);
-        if (actualHash !== entry.sha256) throw new Error(`无法迁移附件，本地文件哈希不一致：${path}`);
         if (entry.size > VAULT_TRANSFER_CHUNK_SIZE) {
+          if (await sha256VaultFile(vault, path, entry.size) !== entry.sha256) throw new Error(`无法迁移附件，本地文件哈希不一致：${path}`);
           await store.ensureUploadedFromChunks(entry.sha256, entry.size, entry.mime, (onChunk) => readVaultInChunks(vault, path, entry.size, onChunk));
         } else {
           const data = await vault.read(path);
+          if (data.byteLength !== entry.size || await sha256Hex(data) !== entry.sha256) throw new Error(`无法迁移附件，本地文件哈希不一致：${path}`);
           await store.ensureUploaded(entry.sha256, data, entry.mime);
         }
         this.advanceProgress(path);

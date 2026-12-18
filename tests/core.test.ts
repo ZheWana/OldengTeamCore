@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { TFile, TFolder, type App, type Vault } from "obsidian";
+import { Platform, TFile, TFolder, type App, type Vault } from "obsidian";
+import * as desktopHttp from "node:http";
 import { mkdtemp, mkdir, open, readdir, readFile, rm, rmdir, stat, rename, writeFile } from "node:fs/promises";
 import { execFile, spawn } from "node:child_process";
 import { createServer } from "node:http";
@@ -1214,6 +1215,51 @@ describe("private-note synchronization", () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
+  it("streams over desktop HTTP/1.1 and withholds the final chunk on a hash mismatch or early response", async () => {
+    const completed: string[] = [];
+    const server = createServer((req, res) => {
+      if (req.url?.endsWith("/early")) { res.writeHead(201).end(); return; }
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        completed.push(`${req.headers["content-length"]}:${Buffer.concat(chunks).toString()}`);
+        res.writeHead(201).end();
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const previous = Platform.isDesktop;
+    try {
+      Object.assign(Platform, { isDesktop: true });
+      let earlyReply!: () => void;
+      const replied = new Promise<void>(resolve => { earlyReply = resolve; });
+      vi.stubGlobal("require", (id: string) => {
+        expect(id).toBe("http");
+        return { request(url: string, options: desktopHttp.RequestOptions) {
+          const req = desktopHttp.request(url, options);
+          if (url.endsWith("/early")) req.once("response", earlyReply);
+          return req;
+        } };
+      });
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing test port");
+      const remote = createPrivateRemote(settings({ privateSyncProvider: "webdav", privateWebdavUrl: `http://127.0.0.1:${address.port}/` }), logger);
+      const hash = await sha256Hex("abcdef");
+      const upload = (name: string, last: string) => remote.writeFromChunks!(`files/${name}`, hash, 6, "text/plain", async onChunk => {
+        await onChunk(encode("abc"), 0, 6);
+        if (name === "early") await replied;
+        await onChunk(encode(last), 3, 6);
+      });
+      await upload("valid", "def");
+      await expect(upload("changed", "xyz")).rejects.toThrow(/已被修改/);
+      await expect(upload("early", "def")).rejects.toThrow(/完整上传前|上传连接已关闭|socket hang up/);
+      expect(completed).toEqual(["6:abcdef"]);
+    } finally {
+      Object.assign(Platform, { isDesktop: previous });
+      vi.unstubAllGlobals();
+      server.close();
+    }
+  });
+
   it("uploads a large private local file through bounded chunks", async () => {
     const root = await mkdtemp(join(tmpdir(), "team-core-private-large-upload-"));
     try {
@@ -2146,6 +2192,22 @@ describe("manifest and vault path rules", () => {
 });
 
 describe("S3 transport", () => {
+  it("refuses a single-part upload if the signed content differs from the attachment hash", async () => {
+    const methods: string[] = [];
+    const server = createServer((request, response) => {
+      methods.push(request.method!);
+      response.writeHead(404).end();
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing test port");
+      const store = new S3Transport(settings({ s3Endpoint: `http://127.0.0.1:${address.port}` }), logger);
+      await expect(store.ensureUploaded(await sha256Hex("before"), encode("edited"), "text/plain")).rejects.toThrow("changed before upload");
+      expect(methods).toEqual(["HEAD"]);
+    } finally { server.close(); }
+  });
+
   it("deletes only direct SHA-256 objects even when a private store is nested under the public prefix", async () => {
     const valid = `vault/sha256/${"a".repeat(64)}`;
     const other = ["vault/sha256/oldeng-team-core-private/v1/index.json", `${valid}/extra`, "vault/sha256/other.txt", `other/${valid}`];
@@ -2416,6 +2478,56 @@ describe("S3 transport", () => {
 });
 
 describe("public WebDAV attachment storage", () => {
+  it("shares collection setup across concurrent uploads, retries a failed setup and skips it for existing files", async () => {
+    const objects = new Set<string>();
+    const collections: string[] = [];
+    const server = createServer((req, res) => {
+      if (req.method === "MKCOL") {
+        collections.push(req.url!);
+        res.writeHead(collections.length === 1 ? 423 : 201).end();
+      } else if (req.method === "HEAD" && objects.has(req.url!)) res.writeHead(200, { "content-length": "1" }).end();
+      else if (req.method === "PUT") { objects.add(req.url!); req.resume(); res.writeHead(201).end(); }
+      else res.writeHead(404).end();
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing test port");
+      const config = settings({ attachmentStorageProvider: "webdav", attachmentWebdavUrl: `http://127.0.0.1:${address.port}/` });
+      const store = createAttachmentStore(config, logger);
+      await expect(store.ensureUploaded(await sha256Hex("a"), encode("a"), "text/plain")).rejects.toThrow("423");
+      expect(objects.size).toBe(0);
+      await Promise.all(["a", "b", "c", "d"].map(async text => store.ensureUploaded(await sha256Hex(text), encode(text), "text/plain")));
+      expect(objects.size).toBe(4);
+      await createAttachmentStore(config, logger).ensureUploaded(await sha256Hex("a"), encode("a"), "text/plain");
+      expect(collections).toHaveLength(4);
+      expect(new Set(collections).size).toBe(3);
+    } finally { server.close(); }
+  });
+
+  it("requires a matching HEAD length and digest for WebDAV ranges with unknown totals", async () => {
+    const data = encode("range");
+    let length = data.byteLength + 1;
+    const server = createServer((req, res) => {
+      if (req.method === "HEAD") res.writeHead(200, { "content-length": length }).end();
+      else res.writeHead(206, { "content-range": "bytes 0-4/*" }).end(new Uint8Array(data));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing test port");
+      const store = createAttachmentStore(settings({ attachmentStorageProvider: "webdav", attachmentWebdavUrl: `http://127.0.0.1:${address.port}/` }), logger);
+      const hash = await sha256Hex(data);
+      const onChunk = vi.fn(async () => {});
+      await expect(store.downloadInChunks(hash, data.byteLength, onChunk)).rejects.toThrow(/分片下载校验失败/);
+      expect(onChunk).not.toHaveBeenCalled();
+      length = data.byteLength;
+      await store.downloadInChunks(hash, length, onChunk);
+      expect(onChunk).toHaveBeenCalledExactlyOnceWith(data, 0, length);
+      await expect(store.downloadInChunks("a".repeat(64), length, onChunk)).rejects.toThrow(/哈希校验失败/);
+    } finally { server.close(); }
+  });
+
   it("stores, retrieves, and clears content-addressed public attachments under its fixed namespace", async () => {
     const objects = new Map<string, Uint8Array>();
     const methods: string[] = [];
@@ -2473,7 +2585,7 @@ describe("public WebDAV attachment storage", () => {
         await onChunk(second.buffer.slice(second.byteOffset, second.byteOffset + second.byteLength), first.byteLength, large.byteLength);
       });
       expect(objects.get(`/team/oldeng-team-core-attachments/v1/sha256/${largeHash}`)?.byteLength).toBe(large.byteLength);
-      expect(methods.some((method) => method.includes("MKCOL /team/oldeng-team-core-attachments/v1/sha256"))).toBe(true);
+      expect(methods.filter(method => method.startsWith("MKCOL "))).toHaveLength(3);
       expect(methods.some((method) => method.includes(`/team/oldeng-team-core-attachments/v1/sha256/${hash}`))).toBe(true);
       const folder = "/team/oldeng-team-core-attachments/v1/sha256/";
       const keep = [`${folder}oldeng-team-core-private/v1/index.json`, `${folder}other.txt`, folder + "a".repeat(64), "/unrelated/" + hash];
@@ -2497,6 +2609,40 @@ describe("public WebDAV attachment storage", () => {
 });
 
 describe("remote attachment materialization", () => {
+  it("revalidates uncached small files after a batch fills the snapshot budget", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-upload-budget-"));
+    const vault = new CountingVault(root);
+    const first = new Uint8Array(8 * 1024 * 1024).fill(42);
+    const firstHash = await sha256Hex(first);
+    const secondHash = await sha256Hex("original");
+    const paths = [assetPathForHash(firstHash, "bin"), assetPathForHash(secondHash, "bin")];
+    const upload = vi.spyOn(S3Transport.prototype, "ensureUploaded").mockResolvedValue(undefined);
+    try {
+      await vault.write(paths[0], first.buffer);
+      await vault.write(paths[1], encode("original"));
+      const app = coordinatorTestApp(vault);
+      Object.assign(app.vault, { getAbstractFileByPath: (path: string) => Object.assign(new TFile(), {
+        path, extension: "bin", stat: { size: path === paths[0] ? first.byteLength : 8 }
+      }) });
+      const sync = new SyncCoordinator(app, () => settings({ autoSync: false }), {
+        onSnapshot() {}, onNotice() {}, onRestartRequired() {}, onPrivateSyncState() {}
+      }, logger);
+      const read = vault.read.bind(vault);
+      vault.read = async path => {
+        if (path === paths[1] && vault.reads.includes(path)) await vault.write(path, encode("modified"));
+        return read(path);
+      };
+      const { attachments } = sync as unknown as { attachments: SyncAttachments };
+      await expect(attachments.prepareAttachments(new Set(), new Set(paths))).rejects.toThrow(/附件在同步时发生变化/);
+      expect(upload.mock.calls.map(([hash]) => hash)).toEqual([firstHash]);
+      expect(await vault.exists(".team/assets-manifest.json")).toBe(false);
+      expect(decode(await read(paths[1]))).toBe("modified");
+    } finally {
+      upload.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("repairs only uncached relative embeds, preserving labels, code, local paths and URL suffixes", () => {
     const missing = new Set(["assets/100% done.pdf", "assets/image.png"]);
     const unchanged = ["![[../../assets/cached.png]]", "![[../assets/image.png]]", "![[assets/image.png]]", "![[image.png]]",

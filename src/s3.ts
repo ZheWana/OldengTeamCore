@@ -67,8 +67,12 @@ function utcStamp(date: Date): { short: string; long: string } {
 export class S3Transport {
   private readonly endpoint: string;
   private readonly prefix: string;
+  private readonly settings: Pick<TeamCoreSettings, "s3Bucket" | "s3Region" | "s3AccessKey" | "s3SecretKey">;
+  private dailyKey?: { date: string; key: Promise<ArrayBuffer> };
 
-  constructor(private readonly settings: TeamCoreSettings, private readonly logger: Logger) {
+  constructor(settings: TeamCoreSettings, private readonly logger: Logger) {
+    const { s3Bucket, s3Region, s3AccessKey, s3SecretKey } = settings;
+    this.settings = { s3Bucket, s3Region, s3AccessKey, s3SecretKey };
     this.endpoint = settings.s3Endpoint.replace(/\/+$/, "");
     this.prefix = settings.s3Prefix.replace(/^\/+|\/+$/g, "");
   }
@@ -379,6 +383,10 @@ export class S3Transport {
     const now = new Date();
     const stamp = utcStamp(now);
     const payloadHash = body ? await sha256Hex(body) : await sha256Hex("");
+    // A single-part PUT must sign the same bytes that the attachment key names.
+    if (method === "PUT" && extraHeaders[S3_SHA256_METADATA_HEADER] && payloadHash !== extraHeaders[S3_SHA256_METADATA_HEADER]) {
+      throw new S3PermanentError(`Attachment changed before upload: ${key}`);
+    }
     const headers: Record<string, string> = {
       host: parsed.host,
       "x-amz-content-sha256": payloadHash,
@@ -419,7 +427,19 @@ export class S3Transport {
     return { status: response.status, headers: responseHeaders, arrayBuffer: response.arrayBuffer };
   }
 
-  private async signingKey(date: string): Promise<ArrayBuffer> {
+  // One transport has a fixed target and credentials. Only the UTC day can
+  // change the derived key within a batch; every request is signed separately.
+  private signingKey(date: string): Promise<ArrayBuffer> {
+    if (this.dailyKey?.date === date) return this.dailyKey.key;
+    const key = this.deriveSigningKey(date).catch((error: unknown) => {
+      if (this.dailyKey?.key === key) this.dailyKey = undefined;
+      throw error;
+    });
+    this.dailyKey = { date, key };
+    return key;
+  }
+
+  private async deriveSigningKey(date: string): Promise<ArrayBuffer> {
     const dateKey = await hmacSha256(`AWS4${this.settings.s3SecretKey}`, date);
     const regionKey = await hmacSha256(dateKey, this.settings.s3Region);
     const serviceKey = await hmacSha256(regionKey, "s3");

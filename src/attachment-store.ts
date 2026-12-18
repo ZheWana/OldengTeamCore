@@ -4,6 +4,7 @@ import { sha256Hex } from "./crypto";
 import { S3NotFoundError, S3Transport, type ChunkDownloadTarget, type ChunkUploadSource } from "./s3";
 import type { Logger, TeamCoreSettings } from "./types";
 import { VAULT_TRANSFER_CHUNK_SIZE } from "./vault";
+import { putWebDavStream } from "./webdav-stream";
 
 export type { ChunkDownloadTarget, ChunkUploadSource } from "./s3";
 
@@ -36,6 +37,7 @@ function basicAuthorization(username: string, password: string): string | undefi
 class WebDavAttachmentStore implements AttachmentStore {
   private readonly root: string;
   private readonly authorization: string | undefined;
+  private collectionsReady?: Promise<void>;
 
   constructor(settings: TeamCoreSettings, private readonly logger: Logger) {
     const address = settings.attachmentWebdavUrl.trim();
@@ -50,11 +52,8 @@ class WebDavAttachmentStore implements AttachmentStore {
 
   async ensureUploaded(hash: string, data: ArrayBuffer, mime: string): Promise<void> {
     this.validateHash(hash);
-    await this.initialize();
     const path = this.objectPath(hash);
-    const existing = await this.request("HEAD", path);
-    if (existing.status >= 200 && existing.status < 300 && Number(existing.headers["content-length"] ?? 0) === data.byteLength) return;
-    if (existing.status !== 404 && (existing.status < 200 || existing.status >= 300)) throw this.httpError("HEAD", path, existing.status);
+    if (await this.alreadyUploaded(path, data.byteLength)) return;
     if (await sha256Hex(data) !== hash.toLowerCase()) throw new Error(`附件在上传前已变化：${hash}`);
     const response = await this.request("PUT", path, data, mime);
     if (response.status < 200 || response.status >= 300) throw this.httpError("PUT", path, response.status);
@@ -64,12 +63,11 @@ class WebDavAttachmentStore implements AttachmentStore {
   async ensureUploadedFromChunks(hash: string, size: number, mime: string, source: ChunkUploadSource): Promise<void> {
     this.validateHash(hash);
     if (!Number.isSafeInteger(size) || size < 0) throw new Error(`公共附件大小无效：${hash}`);
-    await this.initialize();
     const path = this.objectPath(hash);
-    const existing = await this.request("HEAD", path);
-    if (existing.status >= 200 && existing.status < 300 && Number(existing.headers["content-length"] ?? 0) === size) return;
-    if (existing.status !== 404 && (existing.status < 200 || existing.status >= 300)) throw this.httpError("HEAD", path, existing.status);
-    await this.putFromChunks(path, hash, size, mime, source);
+    if (await this.alreadyUploaded(path, size)) return;
+    const headers: Record<string, string> = { "cache-control": "no-cache", "content-type": mime };
+    if (this.authorization) headers.authorization = this.authorization;
+    await putWebDavStream(this.url(path), headers, path, hash, size, source);
     await this.verifySize(path, size);
   }
 
@@ -90,15 +88,22 @@ class WebDavAttachmentStore implements AttachmentStore {
     const hasher = await createSHA256();
     hasher.init();
     let offset = 0;
+    let checkedSize = false;
     while (offset < expectedSize) {
       const end = Math.min(offset + VAULT_TRANSFER_CHUNK_SIZE, expectedSize) - 1;
       const response = await this.request("GET", path, undefined, undefined, { range: `bytes=${offset}-${end}` });
       if (response.status === 404) throw new S3NotFoundError(path);
       if (response.status !== 206) throw new Error(`WebDAV 未支持公共附件安全分片下载（HTTP ${response.status}）：${path}`);
       const contentRange = response.headers["content-range"] ?? "";
-      const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(contentRange);
-      if (!range || Number(range[1]) !== offset || Number(range[2]) !== end || Number(range[3]) !== expectedSize || response.arrayBuffer.byteLength !== end - offset + 1) {
+      const range = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(contentRange);
+      if (!range || Number(range[1]) !== offset || Number(range[2]) !== end || response.arrayBuffer.byteLength !== end - offset + 1
+        || (range[3] !== "*" && Number(range[3]) !== expectedSize)) {
         throw new Error(`WebDAV 公共附件分片响应无效：${path}`);
+      }
+      // Some WebDAV servers omit the complete length in 206 responses.
+      if (range[3] === "*" && !checkedSize) {
+        await this.verifySize(path, expectedSize, "分片下载");
+        checkedSize = true;
       }
       hasher.update(new Uint8Array(response.arrayBuffer));
       await onChunk(response.arrayBuffer, offset, expectedSize);
@@ -166,6 +171,19 @@ class WebDavAttachmentStore implements AttachmentStore {
     if (response.status !== 404 && (response.status < 200 || response.status >= 300)) throw this.httpError("DELETE", this.objectPath(hash), response.status);
   }
 
+  private async alreadyUploaded(path: string, size: number): Promise<boolean> {
+    const existing = await this.request("HEAD", path);
+    if (existing.status === 200) return Number(existing.headers["content-length"]) === size;
+    if (existing.status !== 404) throw this.httpError("HEAD", path, existing.status);
+    // Concurrent workers share one directory setup per store (one upload batch).
+    this.collectionsReady ??= this.initialize().catch((error: unknown) => {
+      this.collectionsReady = undefined;
+      throw error;
+    });
+    await this.collectionsReady;
+    return false;
+  }
+
   private async initialize(): Promise<void> {
     let collection = "";
     for (const segment of [...WEB_DAV_ATTACHMENT_ROOT.split("/"), "sha256"]) {
@@ -178,66 +196,9 @@ class WebDavAttachmentStore implements AttachmentStore {
   private objectPath(hash: string): string { return `${WEB_DAV_ATTACHMENT_ROOT}/sha256/${hash.toLowerCase()}`; }
   private validateHash(hash: string): void { if (!/^[0-9a-f]{64}$/i.test(hash)) throw new Error("附件 SHA-256 无效"); }
 
-  private async verifySize(path: string, size: number): Promise<void> {
+  private async verifySize(path: string, size: number, operation = "上传"): Promise<void> {
     const response = await this.request("HEAD", path);
-    if (response.status < 200 || response.status >= 300 || Number(response.headers["content-length"] ?? 0) !== size) throw new Error(`WebDAV 公共附件上传校验失败：${path}`);
-  }
-
-  private async putFromChunks(path: string, sha256: string, size: number, mime: string, source: ChunkUploadSource): Promise<void> {
-    const url = this.url(path);
-    const headers: Record<string, string> = { "cache-control": "no-cache", "content-type": mime };
-    if (this.authorization) headers.authorization = this.authorization;
-    const hasher = await createSHA256();
-    hasher.init();
-    let offset = 0;
-    let wake: (() => void) | undefined;
-    let cancelled = false;
-    let resolveProducer: () => void;
-    let rejectProducer: (error: unknown) => void;
-    const producer = new Promise<void>((resolve, reject) => { resolveProducer = resolve; rejectProducer = reject; });
-    const cancel = (error: unknown): void => {
-      if (cancelled) return;
-      cancelled = true;
-      wake?.();
-      wake = undefined;
-      rejectProducer(error);
-    };
-    const stream = new ReadableStream<Uint8Array>({
-      start: (controller) => {
-        void (async () => {
-          try {
-            await source(async (chunk, chunkOffset, total) => {
-              if (cancelled || total !== size || chunkOffset !== offset || !chunk.byteLength || offset + chunk.byteLength > size) throw new Error(`公共附件上传源在传输期间发生变化：${path}`);
-              while (!cancelled && controller.desiredSize !== null && controller.desiredSize <= 0) await new Promise<void>((resolve) => { wake = resolve; });
-              if (cancelled) throw new Error(`公共附件大文件上传已取消：${path}`);
-              hasher.update(new Uint8Array(chunk));
-              controller.enqueue(new Uint8Array(chunk));
-              offset += chunk.byteLength;
-            });
-            if (offset !== size || hasher.digest() !== sha256.toLowerCase()) throw new Error(`公共附件在上传期间已被修改：${path}`);
-            controller.close();
-            resolveProducer();
-          } catch (error) {
-            cancel(error);
-            controller.error(error);
-          }
-        })();
-      },
-      pull: () => { wake?.(); wake = undefined; },
-      cancel: () => cancel(new Error(`公共附件大文件上传已取消：${path}`))
-    });
-    let response: Response;
-    try { response = await window.fetch(url, { method: "PUT", headers, body: stream, duplex: "half" } as RequestInit & { duplex: string }); }
-    catch (error) { cancel(error); await producer.catch(() => undefined); throw error; }
-    // Do not treat a server that responds before consuming the body as a valid object write.
-    if (offset !== size || cancelled) {
-      const error = new Error(`WebDAV 在完整上传前返回响应：${path}`);
-      cancel(error);
-      await producer.catch(() => undefined);
-      throw error;
-    }
-    await producer;
-    if (response.status < 200 || response.status >= 300) throw this.httpError("PUT", path, response.status);
+    if (response.status !== 200 || Number(response.headers["content-length"]) !== size) throw new Error(`WebDAV 公共附件${operation}校验失败：${path}`);
   }
 
   private async request(method: string, path: string, body?: ArrayBuffer, contentType?: string, extraHeaders: Record<string, string> = {}) {

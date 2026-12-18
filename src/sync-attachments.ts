@@ -162,6 +162,9 @@ export class SyncAttachments {
     }
 
     const plans: AttachmentPlan[] = [];
+    // Keep at most one chunk of small-file snapshots across the entire scan.
+    // Anything else is re-read and revalidated by a bounded upload worker.
+    let remainingCacheBytes = VAULT_TRANSFER_CHUNK_SIZE;
     const knownObjects = new Set(Object.values(next.files).map((entry) => `${entry.sha256}:${entry.size}`));
     this.host.startProgress(forceFullScan ? "筛选待规范附件" : "检查改动附件", candidates.size, "assets");
     for (const sourcePath of candidates) {
@@ -198,6 +201,8 @@ export class SyncAttachments {
       const objectId = `${hash}:${size}`;
       const requiresUpload = !knownObjects.has(objectId);
       if (requiresUpload) knownObjects.add(objectId);
+      if (!requiresUpload || size > remainingCacheBytes) data = undefined;
+      else if (data) remainingCacheBytes -= size;
       plans.push({ sourcePath: normalizedSource, targetPath, hash, size, mime: mimeFromPath(targetPath), data, requiresUpload });
       this.host.advanceProgress(normalizedSource);
     }
@@ -214,6 +219,7 @@ export class SyncAttachments {
           await attachmentStore.ensureUploadedFromChunks(plan.hash, plan.size, plan.mime, (onChunk) => readVaultInChunks(vault, plan.sourcePath, plan.size, onChunk));
         } else {
           const data = plan.data ?? await vault.read(plan.sourcePath);
+          plan.data = undefined;
           if (data.byteLength !== plan.size || await sha256Hex(data) !== plan.hash) {
             this.host.logger.error("Attachment changed before upload", { path: plan.sourcePath, expectedSize: plan.size, actualSize: data.byteLength, hash: plan.hash });
             throw new Error(`附件在同步时发生变化：${plan.sourcePath}`);

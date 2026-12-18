@@ -145,5 +145,6 @@ curl -u atlas-files -X PROPFIND -H 'Depth: 0' -i https://notes.example.org/files
 | --- | --- |
 | Git 返回 401 / 403 | 检查个人账号、团队密码或令牌、`main` 推送权限。若站点启用了 `/team-core-inbox/api/whoami`，初始化还需管理员身份。 |
 | 提示远端为空或找不到 `main` | 确认管理员已初始化，成员填的是同一仓库的 HTTPS 克隆地址。 |
-| 能看文字，打开图片失败 | 核对双方的桶、区域、前缀或 WebDAV 目录是否相同。WebDAV 需支持 `MKCOL`、`HEAD`、`PUT`、`GET`；大文件还要检查代理上传上限。 |
+| 能看文字，打开图片失败 | 核对双方的桶、区域、前缀或 WebDAV 目录是否相同。WebDAV 需支持 `MKCOL`、`HEAD`、`PUT`、`GET`。 |
+| 小图正常，但大文件失败 | 用超过 8 MiB 的附件测试。检查代理上传上限、`HEAD` 返回的文件大小，以及分片下载是否返回 `206` 和正确的 `Content-Range`。WebDAV 请填写最终地址，避免大文件上传时重定向。 |
 | 配置拉取报 404 / 解密失败 | 404 先查接口路径和管理员是否已推送；解密失败核对团队口令。若只搭了 Git 和附件存储，改用手填。 |
