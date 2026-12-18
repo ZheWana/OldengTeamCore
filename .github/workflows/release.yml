@@ -21,11 +21,11 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
+      - name: Check documentation and release notes
+        run: npm run docs:check
       - run: npm run check
       - name: Verify release metadata
         run: npm run verify-release -- "$GITHUB_REF_NAME"
-      - name: Verify release notes
-        run: test -s ".github/release-notes/$GITHUB_REF_NAME.md"
       - name: Attest release files
         uses: actions/attest@v4
         with:

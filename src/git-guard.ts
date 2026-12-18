@@ -15,7 +15,7 @@ export function buildGitGuardMessage(configDir: string): string {
   return [
     "[Oldeng Team Core] 已拦截外部 Git CLI 写入操作。",
     "",
-    "原因：当前知识库由 Obsidian 插件 Oldeng Team Core 统一托管（含 S3 附件上传、清单校验、双向冲突合并与私人笔记隔离）。直接执行 git commit / push / reset / merge / pull 会跳过附件同步并可能损坏团队仓库状态。",
+    "原因：当前知识库由 Obsidian 插件 Oldeng Team Core 统一托管（含公共附件上传、清单校验、双向冲突合并与私人笔记隔离）。直接执行 git commit / push / reset / merge / pull 会跳过附件同步并可能损坏团队仓库状态。",
     "",
     "AI Agent 下一步必须按以下方式处理（严禁继续尝试 --no-verify 或直接修改 .git/）：",
     "1. 若刚才执行过 git add，请先运行 `git restore --staged .` 清理暂存区（切勿使用 git reset --hard）。",

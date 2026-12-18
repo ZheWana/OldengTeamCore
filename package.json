@@ -29,6 +29,7 @@
     "verify-release": "node scripts/verify-release.mjs",
     "docs:dev": "vitepress dev docs",
     "docs:build": "vitepress build docs",
+    "docs:check": "npm run docs:build && node scripts/verify-docs.mjs",
     "docs:preview": "vitepress preview docs",
     "version": "node scripts/version-bump.mjs && git add manifest.json versions.json"
   },

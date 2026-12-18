@@ -44,7 +44,7 @@ export class TeamCoreDashboardView extends ItemView {
     auditButton.addEventListener("click", () => void this.renderAudit(container));
     const settings = this.getSettings();
     if (!settings.gitUrl) {
-      container.createEl("p", { text: "请先在插件设置中配置 Git 和 S3。" });
+      container.createEl("p", { text: "请先在插件设置中导入团队配置，或手动填写 Git 远端 URL 和公共附件存储（S3 或 WebDAV）。" });
       return;
     }
     const repo = new GitRepository(createVaultAdapter(this.app.vault.adapter), settings, consoleLogger(), this.app.vault.configDir);

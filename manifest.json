@@ -3,7 +3,7 @@
   "name": "Oldeng Team Core",
   "version": "0.3.1",
   "minAppVersion": "1.12.3",
-  "description": "Synchronize shared Markdown knowledge bases with Git history and S3 attachments.",
+  "description": "Sync shared Markdown notes with Git history and store attachments in S3 or WebDAV.",
   "author": "ZheWana",
   "authorUrl": "https://github.com/ZheWana",
   "isDesktopOnly": false

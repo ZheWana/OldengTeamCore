@@ -869,7 +869,7 @@ export default class TeamCorePlugin extends Plugin {
     if (!this.teamCoreSettings.privateSyncEnabled) { new Notice("请先在设置中启用“私人笔记多端同步”"); return; }
     if (!await requestConfirmation(this.app, {
       title: "重置本地私人笔记",
-      message: "远端私人笔记不会修改。本机“私人笔记/”中的内容将被清空，再从你配置的 WebDAV 或 S3 完整下载。请先确认本地未同步内容不需要保留。",
+      message: "本机「私人笔记/」将以个人网盘为准。仅本机有的文件会被删除，同名文件的未同步改动会被覆盖。不会先上传，也不会修改网盘。请先备份到知识库外。",
       confirmText: "清空并从远端恢复",
       destructive: true
     })) return;
@@ -888,12 +888,12 @@ export default class TeamCorePlugin extends Plugin {
       { category: "冲突与恢复", label: "解决同步冲突", description: "和队友改到同一段话时，点这里并排对比选择保留哪个版本", keywords: "conflict", run: () => void this.openConflictEditor() },
       { category: "视图与看板", label: "将当前笔记转为看板视图", description: "为当前打开的任意 Markdown 笔记启用看板视图（可随时切回原文）", keywords: "kanban convert board", run: () => void this.convertActiveNoteToKanban() },
       { category: "视图与看板", label: "新建空白看板", description: "在私人笔记目录新建一个包含灵感/在做/维护/放弃四列的看板", keywords: "kanban board new", run: () => void this.createNewKanbanBoard() },
-      { category: "冲突与恢复", label: "重置本地并重新同步", description: "本地改乱想重来时用：清空本机公共笔记并从云端重拉（不动私人笔记）", keywords: "reset overwrite", run: () => void this.confirmRemoteOverwrite() },
+      { category: "冲突与恢复", label: "重置本地并重新同步", description: "清空并恢复本机公共知识库；启用私人同步并随公共库同步时，也会重置本机私人笔记", keywords: "reset overwrite", run: () => void this.confirmRemoteOverwrite() },
       { category: "附件", label: "下载全部远端附件", description: "把云端所有历史图片和附件一次性下载到本机，方便离线浏览", keywords: "attachment download", run: () => void this.downloadAllRemoteAttachments() },
       { category: "附件", label: "规范化全部附件", description: "批量整理所有公共图片名称与链接（仅在初次迁移或图片乱了时使用）", keywords: "normalize", run: () => void this.normalizeAllAttachments() },
       { category: "附件", label: "迁移已有公共附件到当前存储", description: "换了新图片存储后，把旧存储里的全部图片复制过来", keywords: "migrate s3 webdav", run: () => void this.migratePublicAttachments() },
       { category: "私人笔记", label: "仅同步私人笔记", description: "只通过你的个人网盘同步「私人笔记/」，不影响团队知识库", keywords: "private sync", run: () => void this.syncPrivateNotes() },
-      { category: "私人笔记", label: "从远端导入私人笔记", description: "只把个人网盘里新写的私人笔记拉下来，不改动云端", keywords: "private pull", run: () => void this.pullPrivateNotes() },
+      { category: "私人笔记", label: "从远端导入私人笔记", description: "应用个人网盘的更新和删除，保留本机未同步的改动，不改动云端", keywords: "private pull", run: () => void this.pullPrivateNotes() },
       { category: "私人笔记", label: "重置私人笔记并重新同步", description: "清空本机「私人笔记/」并从个人网盘完整恢复", keywords: "private reset", run: () => void this.confirmPrivateRemoteOverwrite() },
       ...(desktopTools(Platform) ? [{ category: "AI 与诊断", label: "生成知识库 AI 规范与目录级配置", description: "手动重新生成本机 AI 规范与接入配置文件", keywords: "ai agents", run: () => void this.generateAiWorkspaceConfig() }] : []),
       { category: "AI 与诊断", label: "导出诊断日志", description: "导出不含密码和正文的排查日志，方便发给管理员定位问题", keywords: "diagnostics log export", run: () => void this.exportDiagnosticsFile() },
@@ -1285,31 +1285,35 @@ export default class TeamCorePlugin extends Plugin {
       }
       if (!info.localHasManagedFiles) {
         const privateImport = this.teamCoreSettings.privateSyncEnabled && this.teamCoreSettings.privateSyncWithTeam
-          ? "同时会从远端导入私人笔记，不会向私人远端上传或删除文件。"
+          ? "同时应用个人网盘的更新和删除，保留本机未同步的私人改动，不改动网盘。"
           : "私人笔记保持独立，不会处理。";
         if (!await requestConfirmation(this.app, {
           title: "导入远端知识库",
-          message: `本地知识库为空，将从远端导入。${privateImport}是否继续？`,
+          message: `本机公共区为空，将从团队远端导入。${privateImport}是否继续？`,
           confirmText: "开始导入"
         })) return;
         await this.coordinator.cloneRemote();
       } else {
-        const path = this.coordinator.getVaultBasePath();
-        const location = path ? `\n\n备份目录：${path}` : "";
-        const privateReset = this.teamCoreSettings.privateSyncEnabled && this.teamCoreSettings.privateSyncWithTeam
-          ? "本地私人笔记也会清空并从其私人远端恢复。"
-          : "私人笔记和私人远端均会保留。";
-        if (!await requestConfirmation(this.app, {
-          title: "确认重置本地知识库",
-          message: `远端 Git 与公共附件存储不会修改。本地已有内容，请先备份。${location}\n\n确定后将清空本地公共知识库和 Git 元数据，再从远端完整下载。${privateReset}`,
-          confirmText: "清空并重新同步",
-          destructive: true
-        })) return;
+        if (!await this.confirmLocalReset("确认重置本地知识库")) return;
         await this.coordinator.cloneRemote(true);
       }
       if (!this.mobileSession.notified) new Notice("远端知识库已导入");
     }
     catch (error) { new Notice(`导入失败：${error instanceof Error ? error.message : String(error)}`); }
+  }
+
+  private confirmLocalReset(title: string): Promise<boolean> {
+    const path = this.coordinator.getVaultBasePath();
+    const privateReset = this.teamCoreSettings.privateSyncEnabled && this.teamCoreSettings.privateSyncWithTeam
+      ? "已开启「随公共知识库一并同步」，本机私人笔记也将以个人网盘为准。仅本机有的私人文件会被删除，同名文件的未同步改动会被覆盖。"
+      : "私人笔记和私人远端均会保留。";
+    return requestConfirmation(this.app, {
+      title,
+      message: `将清空本机公共知识库和 Git 元数据，再从团队远端恢复。不会先上传本机修改，也不会改动远端。\n\n${privateReset}`,
+      warning: `请先自行备份到知识库外。${path ? `需要备份的知识库：${path}` : ""}`,
+      confirmText: "清空并重新同步",
+      destructive: true
+    });
   }
 
   async confirmRemoteOverwrite(): Promise<void> {
@@ -1320,17 +1324,7 @@ export default class TeamCorePlugin extends Plugin {
         new Notice("远端仓库为空，无法重新同步。请使用“初始化并同步当前知识库”。");
         return;
       }
-      const path = this.coordinator.getVaultBasePath();
-      const location = path ? `\n\n备份目录：${path}` : "";
-      const privateReset = this.teamCoreSettings.privateSyncEnabled && this.teamCoreSettings.privateSyncWithTeam
-        ? "本地私人笔记也会清空并从其私人远端恢复。"
-        : "私人笔记和私人远端均会保留。";
-      if (!await requestConfirmation(this.app, {
-        title: "重置本地知识库并重新同步",
-        message: `远端 Git 与公共附件存储不会修改。将清空本地公共知识库和 Git 元数据，再从远端完整下载。${privateReset}请确认已备份本地知识库。${location}`,
-        confirmText: "清空并重新同步",
-        destructive: true
-      })) return;
+      if (!await this.confirmLocalReset("重置本地知识库并重新同步")) return;
       await this.coordinator.cloneRemote(true);
       if (!this.mobileSession.notified) new Notice("已重置本地知识库并从远端重新同步");
     } catch (error) { new Notice(`重新同步失败：${error instanceof Error ? error.message : String(error)}`, 10_000); }

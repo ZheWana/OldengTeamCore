@@ -32,11 +32,11 @@
   <!-- Private Zone -->
   <rect x="496" y="28" width="356" height="214" rx="12" fill="url(#privGrad)" stroke="#14b8a6" stroke-width="1.8"/>
   <rect x="514" y="46" width="132" height="28" rx="14" fill="#0d9488"/>
-  <text x="580" y="65" fill="#ffffff" font-family="system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" text-anchor="middle">🔒 私人区（仅自己）</text>
+  <text x="580" y="65" fill="#ffffff" font-family="system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" text-anchor="middle">🔒 私人笔记区</text>
 
   <text x="516" y="102" fill="#e5e7eb" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="600">📂 私人笔记/（草稿、随笔、剪藏）</text>
   <text x="516" y="128" fill="#e5e7eb" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="600">📖 私人笔记/书库/ &amp; 读书批注/</text>
-  <text x="516" y="154" fill="#9ca3af" font-family="system-ui, -apple-system, sans-serif" font-size="12.5">🛡 绝不会随着团队同步误推给其他人</text>
+  <text x="516" y="154" fill="#9ca3af" font-family="system-ui, -apple-system, sans-serif" font-size="12.5">🛡 不进团队 Git 和公共附件存储，AI 权限单独设置</text>
 
   <rect x="516" y="176" width="316" height="46" rx="8" fill="#0d1b1e" stroke="#0f766e" stroke-width="1"/>
   <text x="674" y="196" fill="#5eead4" font-family="system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="600" text-anchor="middle">默认仅存本机 · 可选连个人网盘多端同步</text>

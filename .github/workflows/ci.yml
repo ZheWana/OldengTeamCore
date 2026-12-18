@@ -19,5 +19,7 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
+      - name: Check documentation and release notes
+        run: npm run docs:check
       - run: npm run check
       - run: npm run verify-release

@@ -13,7 +13,7 @@ Obsidian knowledge-base synchronization for small teams
 
 </div>
 
-Oldeng Team Core synchronizes Markdown notes and shared plugin configuration through Git, stores attachments in S3-compatible object storage, and provides the same progress, history, conflict-resolution, and recovery workflow on desktop and mobile.
+Oldeng Team Core synchronizes shared Markdown notes and plugin configuration through Git and stores team attachments in S3-compatible storage or WebDAV. Desktop and mobile users can sync, view history, resolve conflicts, and recover files.
 
 > [!IMPORTANT]
 > **AI development disclosure**
@@ -22,19 +22,21 @@ Oldeng Team Core synchronizes Markdown notes and shared plugin configuration thr
 
 ## Quick Start
 
+**Setting up a new team?** Follow the [server setup guide (Chinese)](docs/guide/server-setup.md) to prepare a private Git repository and an S3 bucket or WebDAV directory. One administrator initializes the empty repository. Everyone else imports it into an empty local vault. The encrypted configuration service is optional.
+
 ### Installation
 
 1. Open Obsidian **Settings → Community plugins → Browse**.
 2. Search for **Oldeng Team Core**, then install and enable it.
 3. Open **Settings → Oldeng Team Core** and use the top **Personal Identity & Quick Config** section:
-   - **Recommended (Encrypted Remote Config)**: enter your `username` (lowercase full-name pinyin, e.g. `wangxiaoming`), remote config URL, and team passphrase, then select **Pull from server**;
+   - **Encrypted Remote Config**: enter your Git username, team password, configuration URL and team passphrase, then select **Pull from server**;
    - **Or offline import**: paste the `tc1.` configuration string supplied by an administrator, click **Import**, and verify your `username`.
-4. Select **Import from remote** (or run **Oldeng Team Core: Import from remote knowledge base** from the command palette).
+4. If your team uses individual Git passwords or tokens, re-enter yours after importing the settings. Select **Import from remote** in an empty vault. If prompted to reset an existing vault, cancel and check its contents first.
 
 Normal use does not require the command palette. Select the Team Core status item in Obsidian's bottom-right status bar to start a bidirectional sync. Automatic synchronization is disabled by default and can be enabled in settings.
 
 > [!WARNING]
-> **Sync Now is bidirectional.** A local deletion is a valid change and will be pushed to the remote repository. If a file was deleted accidentally and has not been synchronized, do not run Sync Now; use **Reset local vault and resynchronize** instead.
+> **Sync is bidirectional. Small deletions can sync without a prompt.** Before syncing, run **Open Local Changes** (`打开本地修改`), select **Undo** (`撤销`) on the affected note and confirm. This restores its last synced version. If a deletion prompt is already open, select **Undo deletion** (`撤回删除`) and confirm the restoration at the bottom. Any remaining deletions will still sync. For a new file that never synced, check the trash or a backup.
 
 If the Community Plugins directory is unavailable, download the matching `main.js`, `manifest.json`, and `styles.css` from [GitHub Releases](https://github.com/ZheWana/OldengTeamCore/releases) and place them in:
 
@@ -47,15 +49,16 @@ If the Community Plugins directory is unavailable, download the matching `main.j
 ### Note synchronization
 
 - Batches, commits, fetches, merges, and pushes Markdown files through standard Git Smart HTTP.
+- Adjust paragraph spacing under **Editing and views → Paragraph spacing** (`正文段间距`). This changes the display on this device without editing the note.
 - Reconciles a non-fast-forward race with a bounded fetch/merge retry and never force-pushes automatically.
 - Shows phase, current item, and numeric progress in the desktop status bar and a mobile progress modal.
 - Provides explicit initialization, remote import, local reset, and destructive remote test-reset workflows.
 
 ### Attachment synchronization
 
-- Keeps `assets/` outside Git and uploads files with 4x concurrency as `tc-sha256-<sha256>.<extension>` to S3-compatible or WebDAV object storage.
+- Keeps `assets/` outside Git and uploads team attachments as `tc-sha256-<sha256>.<extension>` to S3-compatible storage or WebDAV.
 - Tracks only `.team/assets-manifest.json` in Git, commits the manifest after uploads succeed, and prunes `assets/` during status scans when no legacy asset is tracked.
-- Enables **on-demand attachment downloads** (`lazyAttachments`) by default, plus a **Download all remote attachments** command.
+- Downloads attachments on demand by default. Use **Download all attachments** in plugin settings to fetch them in advance.
 - Downloads files larger than 8 MiB in 8 MiB Range chunks, writing to a temporary file before atomic replacement and SHA-256 verification.
 - Provides attachment auditing, orphan cleanup, and normalization of existing attachments.
 - Hides `assets/`, `私人笔记/assets/`, and local `AGENTS.md` from Obsidian's file explorer.
@@ -70,7 +73,9 @@ If the Community Plugins directory is unavailable, download the matching `main.j
 
 ### AI collaboration and safety guardrails
 
-- **Local loopback MCP & Clipper bridge (desktop-only, enabled by default)**: binds strictly to `127.0.0.1` (preferring port `27124`), automatically maintaining `.mcp.json` and zero-dependency `mcp-stdio.mjs`. Exposes 18 MCP tools for public/private note read/write, full-text search, folder listing, link-safe move/trash, author management, guarded sync, and content-addressed `import_attachment`.
+- **Local MCP bridge (desktop)**: listens on `127.0.0.1`, preferring port `27124`. The 25 tools cover note access, search, link-safe moves, attachments, history, single-file undo, sync, inline replies and edit proposals. Inline proposals require acceptance; direct write tools can apply changes without that preview.
+- **Permissions**: the bridge, write/sync permission and private-note access are on by default. A connected client can read private drafts. Writing to them requires both permissions. These settings govern the bridge, not the client's own filesystem access.
+- **Inline AI**: use an external MCP client or stream responses from a local CLI in the editor and reader. A local client can use a cloud model, so selections, conversation context or PDF crops may be sent to the model provider.
 - **Shared team AI rules**: edits `.team/agents-rules.md` in Settings and automatically synthesizes local-only `AGENTS.md` (git-ignored, preserving personal sections outside the managed block).
 - **Multi-layer hard guardrails**: installs `.git/hooks/{pre-commit, pre-push, reference-transaction}` to block external Git CLI mutations with actionable Agent guidance; enforces real-time image link validation, anti-truncation checks, and a 60s burst circuit breaker on public MCP writes (while letting private drafting and publishing flow freely); runs a Pre-Sync Gate blocking corrupted `.team/*.json`, private-link leaks, leaked credentials, raw images, junk files, and oversized binaries; and verifies admin permission before remote reset/init operations.
 
@@ -82,9 +87,14 @@ Ships with a zero-dependency Chrome/Edge Manifest V3 extension **OldengClipper**
 2. With desktop Obsidian open, click the blue crystal toolbar icon for **zero-config local connection** (auto-authenticated for browser extension origins while rejecting arbitrary websites).
 3. **Highlights**: live fuzzy-searchable public/private Vault folder tree; CORS-free background image localization into content-addressed `assets/tc-sha256-*`; **22 built-in site adapters** (WeChat, Zhihu Column/Answer, CSDN, Cnblogs, Juejin, SegmentFault, OSChina, Geekbang/InfoQ, Aliyun/Tencent Cloud, Bilibili Video/Column, YouTube, Xiaoheihe, Xiaohongshu, Sspai, Douban, GitHub, Stack Overflow, Medium/Substack, Dev.to, and WordPress/Hexo/Hugo/VitePress/MDX blogs); lossless extraction of 8 LaTeX math engines and `published_at` dates; embedded responsive `iframe` players for Bilibili and YouTube; and one-click insertion of the clipped note link into any Kanban column or note heading.
 
+### Bookshelves and reading
+
+- Read EPUBs and PDFs on desktop and mobile. Keep books and annotations private or share them with the team. Private sync merges reading progress separately for each book.
+- On desktop, open a local book for temporary reading without importing it. Progress stays on this device. **Add to bookshelf** copies an external file to your private shelf and keeps the original. Windows users can also register a File Explorer context menu.
+
 ### Encrypted remote config and inbox pull
 
-- **End-to-end encrypted remote config**: encrypts and decrypts team settings client-side using `PBKDF2-SHA256 + AES-256-GCM` so servers never see plaintext credentials while preserving each member's local username, auto-sync, and AI toggles.
+- **Encrypted remote config**: the username and team password authenticate the HTTPS request. A separate passphrase encrypts and decrypts the configuration locally using `PBKDF2-SHA256 + AES-256-GCM`. Members who can decrypt the package can see its shared credentials.
 - **Configurable remote inbox pull**: pulls captured ideas from an optional companion API on startup, every 5 minutes, on window focus (15s debounce), on sync, and via command palette. Members can pick any target note under `私人笔记/` in Settings, which automatically scans Kanban columns or Markdown headings—inserting clean cards into the chosen column for Kanban boards or Obsidian callouts under the chosen heading / end of file for standard notes.
 
 ### Knowledge base mindmap, outline mindmap writing, and Markdown Kanban
@@ -106,16 +116,16 @@ Ships with a zero-dependency Chrome/Edge Manifest V3 extension **OldengClipper**
 - Includes a three-way conflict editor for choosing local, remote, custom, or deleted results.
 - Creates a standard two-parent merge commit after conflicts are resolved, then resumes normal synchronization.
 - Retains the latest 800 redacted diagnostic entries with synchronization and attachment-transfer boundaries.
-- Exports diagnostics as a JSON file under local-only `私人笔记/`; diagnostic data never enters Git or S3.
+- Exports diagnostics as JSON under `私人笔记/`. It stays out of team Git but can sync to personal storage if private sync is enabled.
 
 ## Architecture
 
 ```text
 Obsidian Vault
   └─ Oldeng Team Core
-      ├─ Markdown / shared config ── Git Smart HTTP ── Git repository
-      ├─ assets/ ────────────────── S3 API ────────── Object storage
-      └─ 私人笔记/ ──────────────── Local only
+      ├─ Shared Markdown, plugin settings and attachment manifest → team Git
+      ├─ assets/ → team S3 or WebDAV
+      └─ 私人笔记/ → local by default, optional personal S3 or WebDAV
 ```
 
 Attachment changes follow a fixed order:
@@ -132,26 +142,27 @@ This prevents a published Git commit from referencing an attachment that is not 
 
 ## Private Notes
 
-The plugin creates the exact path `私人笔记/`. That folder and all descendants remain local, and its attachments are never uploaded to S3. A similarly named path such as `私人笔记备份/` is still public and will synchronize normally.
+The exact root folder `私人笔记/` and its attachments stay out of team Git and team attachment storage. They stay on this device by default. Enable private sync with your own S3 or WebDAV storage to use them on other devices. A similarly named path such as `私人笔记备份/` is public and syncs with the team.
 
 When Markdown files move between public and private areas, Team Core moves exclusively referenced attachments and rewrites their links. If another note still references an attachment, the shared copy is preserved.
 
 > [!NOTE]
-> `.gitignore` prevents future tracking but cannot erase an existing Git commit. If an older repository committed private material, an administrator must rewrite or rebuild the repository history.
+> Moving a shared note back to the private folder cannot erase Git history or recall copies already downloaded by teammates.
 
 ## Synchronization and Recovery Boundaries
 
 | Scenario | Action | Remote effect |
 |---|---|---|
 | Normal creation, editing, or intentional deletion | Select the bottom-right status item | Pushes local edits and deletions |
-| Accidental deletion not yet synchronized | Reset local vault and resynchronize | None; remote public content replaces local content |
-| Download the complete vault again | Reset local vault and resynchronize | None; remote Git and S3 are preserved |
+| Unsynced deletion of a previously synced note | Open Local Changes → Undo on that file | None; restores only that file |
+| Deletion already synced | Locate the deletion in Commit History and ask the maintainer to restore the previous version | Sync after restoring |
+| Rebuild the local vault | Back up outside the vault, check private sync settings, then reset locally | Remote data is preserved |
 | Ordinary content conflict | Use the built-in conflict editor | Creates a merge commit after resolution |
-| Clear a test remote | Test: clear remote Git and S3 | Deletes remote Git `main` and managed S3 objects |
+| Clear a test remote | Test: clear remote Git and public attachments | Deletes remote Git `main` and managed team attachments |
 
-**Reset local vault and resynchronize** preserves `私人笔记/`, `.obsidian/`, and local trash, removes other local public content and Git metadata, then imports the remote repository again.
+**Reset local vault and resynchronize** removes local public content and Git metadata, then imports the team repository again. If private sync and **Sync together with the public vault** (`随公共知识库一并同步`) are both enabled, it also replaces the local private folder with the contents of your personal storage. Local-only files are deleted and unsynced edits are overwritten without uploading them first. Turn off the second option before a public-only reset and verify that the prompt says private notes will be preserved.
 
-The destructive remote reset is a testing feature that requires explicit confirmation. Git and S3 deletion cannot be atomic and should be used only against test data with a verified backup.
+Remote clearing is for backed-up test data only. Git and attachment deletion can succeed or fail independently.
 
 ## Configuration and Security
 
@@ -159,12 +170,12 @@ Requirements:
 
 - Obsidian `1.12.3` or later;
 - a standard Git Smart HTTP repository with Basic authentication;
-- a private S3-compatible bucket;
-- team members authorized for the same Git repository and S3 prefix.
+- a private S3-compatible bucket or WebDAV directory;
+- team members authorized for the same Git repository and team attachment storage.
 
-The quick configuration string contains shared Git and S3 credentials plus author display mappings. It uses the compressed `tc1.` format but **is not encrypted**. Treat it as a password and distribute it only through a trusted private channel. Import never replaces the member's local username or automatic-sync preference.
+The `tc1.` team configuration string includes the Git password, S3/WebDAV credentials and author display mappings. Import preserves the local username and auto-sync toggle but replaces the team password. The `tcp1.` private configuration includes personal storage credentials and the joint sync preference. Both formats are compressed, **not encrypted**. Treat them as passwords.
 
-The plugin makes network requests only to the configured Git and S3 services for synchronization. It contains no telemetry or advertising. Credentials are stored locally under `.obsidian/plugins/team-core/data.json` and are never committed by Team Core.
+Sync contacts the configured Git server and attachment storage, plus personal storage for private sync. Other requests can include team configuration, inbox retrieval, and book metadata lookups by title or ISBN (Douban, Open Library and Google Books). AI clients may contact their own model providers. The plugin contains no telemetry or ads. Team Core stores its credentials locally in `.obsidian/plugins/team-core/data.json` and excludes them from team Git.
 
 ## Development
 
@@ -172,11 +183,12 @@ The plugin makes network requests only to the configured Git and S3 services for
 npm install
 npm run dev
 npm run check
+npm run docs:check
 ```
 
 Production output is written to `dist/`. `npm run check` runs the production build, TypeScript, Vitest, ESLint, Stylelint, and the Obsidian plugin validator.
 
-Every release requires `.github/release-notes/<version>.md`. Pushing a tag that exactly matches `manifest.json`, without a `v` prefix, makes GitHub Actions verify and publish `main.js`, `manifest.json`, and `styles.css`.
+`npm run docs:check` builds the guide and checks internal links, anchors, images, public pages, the search index and release documentation. Update both changelogs and `.github/release-notes/<version>.md` for every release. Pushing a tag that exactly matches `manifest.json`, without a `v` prefix, makes GitHub Actions verify and publish `main.js`, `manifest.json`, and `styles.css`.
 
 See [CHANGELOG.md](./CHANGELOG.md) for release history, [CONTRIBUTING.md](./CONTRIBUTING.md) for contribution guidance, and [SECURITY.md](./SECURITY.md) for security reporting.
 

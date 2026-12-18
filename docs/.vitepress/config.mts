@@ -8,8 +8,8 @@ export default defineConfig({
   lastUpdated: true,
   // VitePress also indexes untracked Markdown files outside the sidebar.
   srcExclude: ["**/*-m[0-9]*.md", "**/regression-*.md", "**/internal/**"],
-  head: [
-    ["link", { rel: "icon", href: "/images/logo.png" }]
+  transformHead: ({ siteData }) => [
+    ["link", { rel: "icon", href: `${siteData.base}images/logo.png` }]
   ],
   themeConfig: {
     logo: "/images/logo.png",

@@ -1884,7 +1884,7 @@ export class SyncCoordinator {
   private recordPrivatePullResult(result: PrivateSyncResult): void {
     this.privateSyncDirty = this.privatePendingPaths.size > 0 || result.preservedLocal > 0;
     if (result.preservedLocal) {
-      this.callbacks.onNotice(`已保留 ${result.preservedLocal} 个本地私人笔记改动；使用“重置私人笔记并重新同步”才会以远端覆盖本地。`);
+      this.callbacks.onNotice(`已保留 ${result.preservedLocal} 个本地私人笔记改动。本次导入未向个人网盘推送这些改动。`);
     }
   }
 

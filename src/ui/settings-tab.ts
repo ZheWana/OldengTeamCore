@@ -17,6 +17,14 @@ import { DEFAULT_INBOX_NOTE_PATH, extractNoteSections, resolveInboxTargetPath } 
 import { AgentsRulesModal, AuthorDisplayMappingsModal, SharedPluginsModal } from "./settings-modals";
 import { MINDMAP_ICON } from "./shared";
 
+const resetDescription = "从远端重建本机公共知识库。若已启用私人同步并开启「随公共知识库一并同步」，本机私人笔记也会被个人网盘版本替换。请先备份未同步的改动。";
+const followDescription = "手动同步团队笔记时，也把私人笔记同步到个人网盘。重置本地知识库时，也会按网盘版本重置本机私人笔记。关闭此项不影响私人笔记的自动同步。";
+const privateImportDescription = "应用个人网盘的更新和删除，保留本机独有的文件和未同步改动，不向网盘推送。";
+const privateTransferDescription = "私人配置串含个人网盘凭据和「随公共知识库一并同步」的选择，未经加密。仅在自己的设备间传递。";
+const cloneDescription = "新成员首次加入时，把团队文章和公共插件导入空白库。公共附件默认按需下载。";
+const diagnosticsDescription = "脱敏日志会导出到「私人笔记/」，启用私人同步后也会同步到个人网盘。发送前请核对文件名和路径。";
+const remoteConfigDescription = "用上方的个人用户名和团队密码登录配置服务器。团队口令仅用于在本机解密配置。";
+
 type TeamCorePluginHost = Plugin & {
   teamCoreSettings: TeamCoreSettings;
   coordinator: SyncCoordinator;
@@ -158,7 +166,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     this.addTextControl(new Setting(containerEl).setName("团队密码"), "gitPassword", true);
     this.addRemoteConfigControl(new Setting(containerEl).setName("服务器加密配置"));
     this.addTransferControl(new Setting(containerEl).setName("配置字符串"));
-    this.addCloneRemoteAction(new Setting(containerEl).setName("从远端知识库导入").setDesc("新成员首次加入时用：把团队现有的文章、图片和公共插件一次性导入这个空知识库。"));
+    this.addCloneRemoteAction(new Setting(containerEl).setName("从远端知识库导入").setDesc(cloneDescription));
     new Setting(containerEl).setName("同步与日常操作").setHeading();
     this.addSyncQuickActions(new Setting(containerEl).setName("快捷同步操作").setDesc("手动同步团队笔记、立刻拉取灵感收件箱，或打开冲突处理界面。"));
     this.addToggleControl(new Setting(containerEl).setName("启用自动同步").setDesc("开启后停笔一会儿会自动同步；关闭后需要你手动点右下角状态栏才会同步。"), "autoSync");
@@ -175,7 +183,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     this.renderPrivateSyncSettings(containerEl);
     if (desktopTools(Platform)) this.renderAiBridgeSettings(containerEl);
     new Setting(containerEl).setName("诊断与排错").setHeading();
-    this.addDiagnosticsActions(new Setting(containerEl).setName("诊断日志").setDesc("遇到报错或同步卡住时，点这里导出日志发给管理员排查（已自动隐藏密码和正文，不会泄露隐私）。"));
+    this.addDiagnosticsActions(new Setting(containerEl).setName("诊断日志").setDesc(diagnosticsDescription));
     new Setting(containerEl).setName("高级设置").setHeading();
     this.addAdvancedToggleControl(new Setting(containerEl).setName("团队底层配置与维护").setDesc("包含由团队统一同步的 Git / 附件存储配置、全员生效的公共管理项以及仓库重置等危险操作；普通成员日常无需修改。"));
     if (this.advancedExpanded) {
@@ -313,7 +321,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   private remoteOverwriteDefinition(): SettingDefinition {
     return {
       name: "重置本地并重新同步",
-      desc: "本地改乱想重来时用：清空本机公共笔记并从云端重新拉一份最新的（不会影响云端，也不会动私人笔记；本机未同步的改动会丢失）。",
+      desc: resetDescription,
       aliases: ["清空本地", "覆盖导入", "强制导入", "重新同步整个仓库"],
       render: (setting) => this.addRemoteOverwriteEntry(setting)
     };
@@ -407,7 +415,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   private cloneRemoteDefinition(): SettingDefinition {
     return {
       name: "从远端知识库导入",
-      desc: "新成员首次加入时用：把团队现有的文章、图片和公共插件一次性导入这个空知识库。",
+      desc: cloneDescription,
       aliases: ["克隆远端", "首次导入"],
       render: (setting) => this.addCloneRemoteAction(setting)
     };
@@ -475,7 +483,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   private diagnosticsDefinition(): SettingDefinition {
     return {
       name: "诊断日志",
-      desc: "遇到报错或同步卡住时，点这里导出日志发给管理员排查（已自动隐藏密码和正文，不会泄露隐私）。",
+      desc: diagnosticsDescription,
       aliases: ["导出诊断日志", "复制诊断信息", "排错"],
       render: (setting) => this.addDiagnosticsActions(setting)
     };
@@ -537,7 +545,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   }
 
   private addRemoteOverwriteEntry(setting: Setting): void {
-    setting.setDesc("本地改乱想重来时用：清空本机公共笔记并从云端重新拉一份最新的（不会影响云端，也不会动私人笔记；本机未同步的改动会丢失）。");
+    setting.setDesc(resetDescription);
     setting.addButton((button) => {
       button.setIcon("refresh-cw").setTooltip("重置本地并重新同步");
       button.buttonEl.appendText("清空并重新同步");
@@ -763,7 +771,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     if (!this.teamPlugin.teamCoreSettings.privateSyncEnabled) return definitions;
     definitions.push({
       name: "随公共知识库一并同步",
-      desc: "开启后，平时点右下角同步团队笔记时，顺便把你的私人笔记也一起同步了。",
+      desc: followDescription,
       render: (setting) => this.addPrivateFollowToggle(setting)
     });
     definitions.push({ name: "同步方式", render: (setting) => this.addPrivateProviderControl(setting) });
@@ -786,7 +794,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     });
     definitions.push({
       name: "从远端导入私人笔记",
-      desc: "只把云端新写的私人笔记拉下来，不会覆盖或删除云端已有内容。",
+      desc: privateImportDescription,
       render: (setting) => this.addPrivatePullAction(setting)
     });
     definitions.push({
@@ -802,7 +810,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     const toggle = new Setting(container).setName("启用私人笔记多端同步").setDesc("用你自己的网盘在多台设备间同步「私人笔记/」，和团队知识库完全隔开，队友看不到。");
     this.addPrivateToggle(toggle);
     if (!this.teamPlugin.teamCoreSettings.privateSyncEnabled) return;
-    this.addPrivateFollowToggle(new Setting(container).setName("随公共知识库一并同步").setDesc("开启后，平时点右下角同步团队笔记时，顺便把你的私人笔记也一起同步了。"));
+    this.addPrivateFollowToggle(new Setting(container).setName("随公共知识库一并同步").setDesc(followDescription));
     const provider = new Setting(container).setName("同步方式").setDesc("选择用哪家网盘同步「私人笔记/」。切换方式不会删除任何已有笔记。");
     this.addPrivateProviderControl(provider);
     if (this.teamPlugin.teamCoreSettings.privateSyncProvider === "webdav") {
@@ -816,12 +824,12 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     }
     this.addPrivateTransferControl(new Setting(container).setName("私人笔记配置字符串"));
     this.addPrivateSyncAction(new Setting(container).setName("立即同步私人笔记").setDesc("只同步「私人笔记/」，不会动团队公共笔记。"));
-    this.addPrivatePullAction(new Setting(container).setName("从远端导入私人笔记").setDesc("只把云端新写的私人笔记拉下来，不会覆盖或删除云端已有内容。"));
+    this.addPrivatePullAction(new Setting(container).setName("从远端导入私人笔记").setDesc(privateImportDescription));
     this.addPrivateOverwriteAction(new Setting(container).setName("重置私人笔记并重新同步").setDesc("清空本机「私人笔记/」，从你自己的网盘完整恢复一份（不影响云端）。"));
   }
 
   private privateTransferDefinition(): SettingDefinition {
-    return { name: "私人笔记配置字符串", desc: "方便在你的多台设备间快速复制私人网盘配置，不包含团队配置。内含密码，请妥善保管。", render: (setting) => this.addPrivateTransferControl(setting) };
+    return { name: "私人笔记配置字符串", desc: privateTransferDescription, render: (setting) => this.addPrivateTransferControl(setting) };
   }
 
   private aiBridgeStatusDescription(): string {
@@ -882,13 +890,13 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       },
       {
         name: "允许 AI 执行写操作与同步",
-        desc: "开启后，AI 可以帮你改笔记、调作者并触发同步；关掉后 AI 只能看，不能改。",
+        desc: "默认开启。关闭后，AI 不能通过本地桥接修改笔记、调整作者或触发同步。",
         aliases: ["aiBridgeAllowWrite", "AI 写权限"],
         render: (setting) => this.addAiBridgeToggle(setting, "aiBridgeAllowWrite")
       },
       {
         name: "允许 AI 管理私人笔记",
-        desc: `默认开启。开启后，AI 可以读写「${PRIVATE_FOLDER}/」里的草稿并帮你发布；关掉后私人笔记对 AI 完全隐身。`,
+        desc: `默认开启。允许接入的 AI 通过本地桥接读取「${PRIVATE_FOLDER}/」。修改或发布草稿还需开启写权限。`,
         aliases: ["aiBridgeAllowPrivateNotes", "私人笔记 AI"],
         render: (setting) => this.addAiBridgeToggle(setting, "aiBridgeAllowPrivateNotes")
       },
@@ -1022,7 +1030,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   private remoteConfigDefinition(): SettingDefinition {
     return {
       name: "服务器加密配置",
-      desc: "填好地址和团队口令即可一键拉取团队配置；口令只在本机加解密，安全不泄露。",
+      desc: remoteConfigDescription,
       aliases: ["服务器配置", "remoteConfigUrl", "加密配置", "从服务器拉取"],
       render: (setting) => this.addRemoteConfigControl(setting)
     };
@@ -1038,7 +1046,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   }
 
   private addRemoteConfigControl(setting: Setting): void {
-    setting.setDesc("填好地址和团队口令即可一键拉取团队配置；口令只在本机加解密，安全不泄露。");
+    setting.setDesc(remoteConfigDescription);
     setting.setClass("team-core-config-transfer");
     setting.setClass("team-core-remote-config");
     const urlInput = setting.controlEl.createEl("input", {
@@ -1137,6 +1145,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   }
 
   private addTransferControl(transfer: Setting): void {
+    transfer.setDesc("配置串含团队密码和附件存储凭据，未经加密。导入后如使用个人密码或令牌，请重新填写。");
     transfer.setClass("team-core-config-transfer");
     const configInput = transfer.controlEl.createEl("input", { type: "text", placeholder: "粘贴配置字符串", cls: "team-core-config-input" });
     configInput.setAttr("aria-label", "配置字符串");
@@ -1154,7 +1163,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   }
 
   private addPrivateTransferControl(transfer: Setting): void {
-    transfer.setDesc("方便在你的多台设备间快速复制私人网盘配置，不包含团队配置。内含密码，请妥善保管。");
+    transfer.setDesc(privateTransferDescription);
     transfer.setClass("team-core-config-transfer");
     const input = transfer.controlEl.createEl("input", { type: "text", placeholder: "粘贴私人笔记配置字符串", cls: "team-core-config-input" });
     input.setAttr("aria-label", "私人笔记配置字符串");

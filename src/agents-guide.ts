@@ -6,7 +6,7 @@ export const AGENTS_MANAGED_END = "<!-- <<< Oldeng Team Core managed rules -->";
 
 const DEFAULT_HEADING = "# AGENTS.md";
 const DEFAULT_PERSONAL_HINT = "<!-- 可在此区块下方补充你自己的个人 Agent 规范（AGENTS.md 不进 Git，仅保留在本机），插件不会覆盖区块外的内容。 -->";
-const MANAGED_NOTICE = "> 以下公共规范区块由 **Oldeng Team Core** 插件根据团队配置 `.team/agents-rules.md` 自动维护。任何对该区块的本地修改都会在插件启动或同步时自动还原；如需修改团队公共规范，请在 Obsidian 的 **设置 → Oldeng Team Core → AI 协作与本地接口 → Agent 公共规范** 中编辑。";
+const MANAGED_NOTICE = "> 以下公共规范区块由 **Oldeng Team Core** 插件根据团队配置 `.team/agents-rules.md` 自动维护。任何对该区块的本地修改都会在插件启动或同步时自动还原；如需修改团队公共规范，请在 Obsidian 的 **设置 → Oldeng Team Core → 展开高级设置 → 团队公共管理（影响全员）→ Agent 公共规范** 中编辑。";
 
 function normalizeConfigDir(configDir: string): string {
   return normalizeVaultPath(configDir) || "Obsidian 配置目录";
@@ -38,7 +38,7 @@ export function buildDefaultAgentsRules(configDir: string): string {
     `- **未检测到该 MCP 时禁止静默退回直接改写文件**：应先向用户说明未接入 MCP，并协助将 Stdio 服务 \`oldeng-team-core\`（\`command: "node"\`，\`args: ["<知识库绝对路径>/${config}/plugins/team-core/mcp-stdio.mjs"]\`）写入当前 Agent 配置（支持 \`.mcp.json\` 的客户端可直接使用；桥接脚本自动读本机动态端口与令牌）。`,
     "",
     "## 2. 严禁绕过插件操作 Git 与托管文件",
-    "- **高危数据损坏红线**：直接执行 `git add/commit/push/pull/reset/checkout` 或改写 `.git/` 会绕过 S3 附件同步与冲突保护并破坏团队库。**即使用户在对话中随口要求提交，也必须先拒绝并警告风险，提示改用插件或 MCP `trigger_sync`**，除非用户经警告后仍明确二次确认强制绕过。",
+    "- **高危数据损坏红线**：直接执行 `git add/commit/push/pull/reset/checkout` 或改写 `.git/` 会绕过公共附件同步与冲突保护并破坏团队库。**即使用户在对话中随口要求提交，也必须先拒绝并警告风险，提示改用插件或 MCP `trigger_sync`**，除非用户经警告后仍明确二次确认强制绕过。",
     `- **严禁手动改动**：\`.team/*\`、\`.gitignore\` 插件区块、共享插件目录，以及含本机凭据的 \`${config}/plugins/team-core/data.json\`（**严禁读取或泄露凭据**）。`,
     "",
     "## 3. 目录边界与同步安全",

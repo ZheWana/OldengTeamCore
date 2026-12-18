@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+- Clarify when a local reset also replaces private notes, distinguish single-file undo from a full reset, and correct storage and AI permission descriptions.
+- Check the published guide, search index, local links, images and release documentation in CI and before packaging a release.
+
+## 0.3.1 - 2026-12-18
+
+- Open local PDFs and EPUBs without importing them first, including from the Windows context menu. Add a file to the private bookshelf when ready.
+- Stream replies from local CLI clients in the editor and reader. Restore editor shortcuts after inline AI interaction and add per-device paragraph spacing.
+- Merge reading progress per book and separate local runtime state from plugin settings.
+
+## 0.3.0 - 2026-12-16
+
+- Introduce inline AI replies, interactive diagrams, follow-up questions and edit previews. Ask about reading selections or PDF regions and save answers as annotations.
+- Improve bridge reconnection and Git index recovery.
+
+## 0.2.2 - 2026-12-16
+
+- Add live collaboration with external AI clients, edit proposals and single-file undo tools. Simplify the mobile Kanban layout.
+
+## 0.2.1 - 2026-12-15
+
+- Add in-book search, reading themes, reading time and safer book removal. Improve large-file loading, sync progress and the mobile reader.
+
+## 0.2.0 - 2026-12-14
+
+- Introduce private and shared bookshelves, PDF and EPUB reading, annotations and shared reading discussions. Improve Kanban interactions, private S3 sync and OldengClipper.
+
 ## 0.1.33 - 2026-12-13
 
 - **Lazy Attachments & Move Reliability**:
