@@ -259,7 +259,7 @@ try {
     await select(1,1);await btn('蓝色划线');
     await until(()=>read(shared).match(/team-core-loc:/g)?.length===2,'continue annotating published book');
     await btn('关闭阅读');
-    await until(()=>JSON.parse(read(`${pluginDir}/data.json`)).readingProgress?.[asset]?.spineIndex===1,'published progress');
+    await until(()=>JSON.parse(read(`${pluginDir}/local-state.json`)).readingProgress?.[asset]?.spineIndex===1,'published progress');
     assert.doesNotMatch(read(shared),/私人笔记\//);
   });
   assert.deepEqual(desktop.consoleMessages,[]);

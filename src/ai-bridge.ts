@@ -1,5 +1,6 @@
-import { parseReply, WIDGET_LIMIT, type AiReply } from "./ai-reply";
+import { parseReply, VISUAL_TYPES, WIDGET_LIMIT, type AiReply } from "./ai-reply";
 import type { PromptEvent } from "./ai-events";
+import { isReaderBook } from "./standalone-pdf";
 import { Platform, TFile, type App, type CachedMetadata } from "obsidian";
 import type { AuthorDisplayService } from "./author-display";
 import { PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
@@ -8,8 +9,8 @@ import type { FileAuthorService } from "./file-authors";
 import type { PluginLogger } from "./logger";
 import type { LocalChangeSnapshot, SyncSnapshot, TeamCoreSettings } from "./types";
 import { assetPathForHash, isAssetPath, isConfigPath, isImageAttachmentPath, isManagedPath, isPrivatePath, normalizeVaultPath } from "./vault";
-import { aiBridgeSeqPath, aiBridgeStatePath, ensureAiBridgeShim, ensureProjectMcpConfig } from "./ai-workspace";
-import { NOTE_EDIT_INTENT } from "./agents-guide";
+import { aiBridgeStatePath, ensureAiBridgeShim, ensureProjectMcpConfig } from "./ai-workspace";
+import { NOTE_EDIT_INTENT, VISUAL_GUIDANCE } from "./agents-guide";
 import { BridgeError, PromptQueue, conflict, nonnegative, noteSection, replaceSelection, type BookPrompt, type PromptSelection } from "./ai-events";
 import type { LocalChangeItem } from "./types";
 import type { GitRepository } from "./git";
@@ -63,6 +64,8 @@ function assertNoUnintendedTruncation(
 }
 
 export interface AiBridgeContext {
+  sequence?: number;
+  saveSequence?(sequence: number): Promise<void>;
   app: App;
   getSettings: () => TeamCoreSettings;
   getSnapshot: () => SyncSnapshot;
@@ -120,7 +123,7 @@ const sections = {
 export const MCP_SERVER_INSTRUCTIONS = [
   "与 Obsidian 实时协作流程：先调用 poll_obsidian_events 领取并签收积压请求；队列空时调用 watch_obsidian_events 在后台运行返回的命令，唤醒后再调用 poll_obsidian_events 处理新请求并继续挂起监听。遇插件短暂重载脚本会自动重连；收到 bridge_stopped 断连通知时无需换频道，待恢复后重新 poll + watch。",
   `意图边界：${NOTE_EDIT_INTENT}。`,
-  "阅读器 book_prompt：依据 book.quote 和可选的本机框选截图 book.imagePath 解答，统一使用 reply_to_event 回复；path 是书卡，不要改写书卡。",
+  "阅读器 book_prompt：依据 book.quote 和可选的本机框选截图 book.imagePath 解答，统一使用 reply_to_event 回复；path 是书卡、库内 PDF / EPUB 或本机临时标识，不要改写源文件。",
   "编辑安全：修改现有笔记时传入读取返回的整篇 expected_sha256，遇到 conflict 先重读；撤回单篇本地修改用 discard_local_change；严禁绕过插件直接执行 git 提交、回滚或清理命令。"
 ].join("\n");
 
@@ -129,8 +132,18 @@ const definitions: McpToolDefinition[] = [
     inputSchema: { type: "object", properties: { unread_only: { type: "boolean", default: true }, mark_consumed: { type: "boolean", default: true } }, additionalProperties: false } },
   { name: "watch_obsidian_events", description: "Return a one-shot background shell command to wait for the next Obsidian prompt when the queue is empty. Run it outside MCP, then call poll_obsidian_events on wakeup. Auto-reconnects across brief plugin reloads.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false } },
-  { name: "reply_to_event", description: "Answer questions, explain, summarize, discuss, or render self-contained generative UI inline in Obsidian without modifying the note. Always use this for book_prompt (book.quote and optional local crop book.imagePath). Prefer this over proposing edits unless the user explicitly asks to edit the note. Proactively include widget_html (offline HTML/SVG/Canvas, sliders, diagrams, <= 200 KiB UTF-8, no external links, using --bg, --fg, --accent CSS variables) whenever a visual, architecture diagram, comparison, formula plot, or interactive demo makes the explanation clearer—even if the user didn't explicitly ask for one.",
-    inputSchema: { type: "object", properties: { event_id: { type: "integer", minimum: 1 }, message: { type: "string", minLength: 1 }, widget_html: { type: "string", maxLength: WIDGET_LIMIT, description: "Offline HTML/SVG/Canvas, at most 200 KiB UTF-8, using --bg/--fg/--accent" }, widget_title: { type: "string", maxLength: 160 } }, required: ["event_id", "message"], additionalProperties: false } },
+  { name: "reply_to_event", description: `Answer questions, explain, summarize, discuss, or render generative UI inline without modifying the note. Always use this for book_prompt (book.quote and optional local crop book.imagePath). Prefer this over proposing edits unless the user explicitly asks to edit the note. ${VISUAL_GUIDANCE} Use --bg, --fg and --accent for theme colors.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        event_id: { type: "integer", minimum: 1 },
+        message: { type: "string", minLength: 1 },
+        visual_type: { type: "string", enum: VISUAL_TYPES, description: VISUAL_GUIDANCE },
+        widget_html: { type: "string", minLength: 1, maxLength: WIDGET_LIMIT, description: "Offline HTML/SVG/Canvas, at most 200 KiB UTF-8. Inline scripts and styles only; use data: images. The sandbox blocks external resources including CDNs." },
+        widget_title: { type: "string", maxLength: 160 }
+      },
+      required: ["event_id", "message", "visual_type"], additionalProperties: false
+    } },
   { name: "propose_note_edit", description: "Preview a Diff replacement for the event selection or entire note in Obsidian; only explicit user acceptance saves it. Use only when the user explicitly requests editing, rewriting, or appending note content. Pass expected_sha256 from the full note read to avoid overwriting concurrent edits.",
     inputSchema: { type: "object", properties: { event_id: { type: "integer", minimum: 1 }, path: pathArg, replacement: { type: "string" }, summary: { type: "string" }, expected_sha256 }, required: ["replacement"], anyOf: [{ required: ["path"] }, { required: ["event_id"] }], additionalProperties: false } },
   { name: "discard_local_change", description: "Discard a single pending Markdown change in Obsidian, restoring the HEAD baseline or removing an uncommitted new file.",
@@ -576,6 +589,15 @@ function checkedPath(ctx: AiBridgeContext, raw: unknown): string {
   return resolvePrivateMarkdownPath(raw);
 }
 
+function checkedReaderPath(ctx: AiBridgeContext, path: string): string {
+  // A temporary reader exposes only a per-view identifier, never a disk path.
+  if (/^external-(pdf|epub):[a-f0-9-]{36}\.\1$/.test(path)) return path;
+  if (!/\.(pdf|epub)$/i.test(path)) return checkedPath(ctx, path);
+  if (!isReaderBook(path, ctx.app.vault.configDir)) throw new BridgeError("invalid_path", "无效的电子书路径");
+  if (isPrivatePath(path)) requirePrivatePermission(ctx.getSettings());
+  return path;
+}
+
 function checkWrite(ctx: AiBridgeContext, path: string) {
   const settings = ctx.getSettings();
   if (!settings.aiBridgeEnabled) throw new BridgeError("permission_denied", "AI 服务已关闭");
@@ -656,7 +678,8 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
       const reply = parseReply(args);
       const event = ctx.events?.get(nonnegative(args.event_id));
       if (!event) throw new BridgeError("not_found", "事件已取消、过期或不可访问");
-      checkedPath(ctx, event.path);
+      if (event.type === "book_prompt") checkedReaderPath(ctx, event.path);
+      else checkedPath(ctx, event.path);
       if (!ctx.reply) throw new BridgeError("unavailable", "行内回复不可用");
       await ctx.reply(event, reply);
       return { event_id: event.id, displayed: true };
@@ -1374,25 +1397,26 @@ export class LocalAiBridgeServer {
       () => ctx.getSettings().aiBridgeAllowPrivateNotes,
       seq => this.persistSequence(seq)
     );
+    this.events.seedSequence(ctx.sequence ?? 0);
   }
 
   private persistSequence(sequence: number): void {
-    const seqFile = aiBridgeSeqPath(this.ctx.app.vault.configDir);
     this.seqPersist = this.seqPersist.then(async () => {
       const value = Math.max(sequence, this.events.currentSequence());
-      await this.ctx.app.vault.adapter.write(seqFile, JSON.stringify({ sequence: value }));
+      await this.ctx.saveSequence?.(value);
     }).catch(() => {});
   }
 
-  enqueue(path: string, prompt: string, selection: PromptSelection | null, book?: BookPrompt) {
+  enqueue(path: string, prompt: string, selection: PromptSelection | null, book?: BookPrompt, localOnly = false) {
     if (!this.server || !this.ctx.getSettings().aiBridgeEnabled) throw new Error("请先启用本地 AI MCP 服务");
-    return this.events.push(checkedPath(this.ctx, path), prompt, selection, book);
+    return this.events.push(book ? checkedReaderPath(this.ctx, path) : checkedPath(this.ctx, path), prompt, selection, book, localOnly);
   }
 
   checkBookAccess(path: string, edit = false): void {
     if (!this.server || !this.ctx.getSettings().aiBridgeEnabled) throw new Error("请先启用本地 AI MCP 服务");
+    if (!edit) { checkedReaderPath(this.ctx, path); return; }
     checkedPath(this.ctx, path);
-    if (edit) requireWritePermission(this.ctx.getSettings());
+    requireWritePermission(this.ctx.getSettings());
   }
 
   getRuntimeInfo(): AiBridgeRuntimeInfo {
@@ -1414,15 +1438,6 @@ export class LocalAiBridgeServer {
 
     this.token = generateToken();
     this.epoch = generateToken().slice(0, 16);
-    const seqFile = aiBridgeSeqPath(this.ctx.app.vault.configDir);
-    try {
-      if (await this.ctx.app.vault.adapter.exists(seqFile)) {
-        const parsed = JSON.parse(await this.ctx.app.vault.adapter.read(seqFile)) as { sequence?: unknown };
-        if (typeof parsed?.sequence === "number") this.events.seedSequence(parsed.sequence);
-      }
-    } catch {
-      // Ignore corrupt local sequence cache and continue from current queue sequence.
-    }
     const candidatePorts = [
       ...Array.from({ length: 10 }, (_, idx) => CLIPPER_PREFERRED_PORT + idx),
       0

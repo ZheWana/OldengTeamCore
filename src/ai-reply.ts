@@ -1,5 +1,8 @@
+import { parser as markdown } from "@lezer/markdown";
+import { Parser } from "htmlparser2";
 import { BridgeError } from "./ai-events";
 
+export const VISUAL_TYPES = ["none", "diagram", "interactive_chart", "comparison"] as const;
 export const WIDGET_LIMIT = 200 * 1024;
 export const WIDGET_MIN_HEIGHT = 120;
 export const WIDGET_MAX_HEIGHT = 4096;
@@ -31,20 +34,77 @@ export function nextStage(current: InlineStage | undefined, action: "send" | "re
   throw new BridgeError("conflict", "该请求已处理或正在等待确认");
 }
 
+function checkWidget(html: string): void {
+  if (!html.trim() || new TextEncoder().encode(html).length > WIDGET_LIMIT) {
+    throw new BridgeError("invalid_arguments", "交互图不能为空或超过 200 KB");
+  }
+  const rejectExternal = () => {
+    throw new BridgeError("invalid_arguments", "widget_html 禁止加载外部脚本/样式/图片（沙箱会拦截导致白板），请改用纯内联 HTML/SVG/Canvas 或 data: 图片");
+  };
+  const external = (url: string) => /^(?:https?:)?\/\//i.test(url.trimStart().replace(/[\t\r\n]/g, ""));
+  const checkCss = (css: string) => {
+    const rules = css.replace(/\/\*[\s\S]*?\*\//g, "");
+    if (/(?:@import\b|\burl\()\s*(?:["']\s*)?(?:https?:)?\/\//i.test(rules)) rejectExternal();
+  };
+
+  // Tokenize without creating browser elements or fetching URLs. Only inspect
+  // resource attributes and CSS, not links, comments, script strings or prose.
+  let inStyle = false;
+  new Parser({
+    onopentag(tag, attrs) {
+      inStyle = tag === "style";
+      if (["script", "img", "source", "audio", "video", "iframe", "embed"].includes(tag) && external(attrs.src ?? "")) rejectExternal();
+      if (["link", "image", "use", "script"].includes(tag) && external(attrs.href ?? attrs["xlink:href"] ?? "")) rejectExternal();
+      if ((tag === "img" || tag === "source") && attrs.srcset?.split(",").some(external)) rejectExternal();
+      if (attrs.style) checkCss(attrs.style);
+    },
+    ontext(text) { if (inStyle) checkCss(text); },
+    onclosetag(tag) { if (tag === "style") inStyle = false; }
+  }).end(html);
+}
+
+function fencedWidget(message: string) {
+  let first: { from: number; to: number; html: string } | undefined;
+  if (!message.includes("interactive-html")) return;
+  markdown.parse(message).iterate({
+    enter(ref) {
+      if (ref.name !== "FencedCode") return;
+      const { node, from, to } = ref;
+      const info = node.getChild("CodeInfo");
+      if (!info || message.slice(info.from, info.to).trim() !== "interactive-html") return false;
+      const closing = node.lastChild;
+      if (closing?.name !== "CodeMark") return false;
+      const html = message.slice(message.indexOf("\n", info.to) + 1, closing.from);
+      // Further blocks stay in Markdown and can also be rendered by Obsidian.
+      if (first) checkWidget(html);
+      else first = { from, to, html };
+      return false;
+    }
+  });
+  return first;
+}
+
 export function parseReply(args: Record<string, unknown>): AiReply {
-  const { event_id: id, message, widget_html: html, widget_title: title } = args;
-  if (Object.keys(args).some(k => !["event_id", "message", "widget_html", "widget_title"].includes(k)) ||
+  const { event_id: id, message, visual_type: visual, widget_html: html, widget_title: title } = args;
+  if (!VISUAL_TYPES.some(type => type === visual)) {
+    throw new BridgeError("invalid_arguments", `visual_type 必须为 ${VISUAL_TYPES.join("、")} 之一`);
+  }
+  if (Object.keys(args).some(k => !["event_id", "message", "visual_type", "widget_html", "widget_title"].includes(k)) ||
     typeof id !== "number" || !Number.isSafeInteger(id) || id < 1 || typeof message !== "string" || !message.trim() ||
-    (html !== undefined && (typeof html !== "string" || !html.trim())) ||
     (title !== undefined && (typeof title !== "string" || title.length > 160))) {
     throw new BridgeError("invalid_arguments", "请提供有效的事件编号、回复正文和可选交互图");
   }
-  const fence = /^```interactive-html[ \t]*\r?\n([\s\S]*?)^```[ \t]*\r?$/m.exec(message);
-  const widget = html ?? fence?.[1];
-  if (widget !== undefined && (!widget.trim() || new TextEncoder().encode(widget).length > WIDGET_LIMIT)) {
-    throw new BridgeError("invalid_arguments", "交互图不能为空或超过 200 KB");
+  const fence = fencedWidget(message);
+  const widget = html === undefined ? fence?.html : html;
+  if (visual !== "none" && (typeof widget !== "string" || !widget.trim())) {
+    throw new BridgeError("invalid_arguments", "visual_type 不为 none 时必须提供自包含的 widget_html");
   }
-  return { message: fence ? message.replace(fence[0], "").trim() : message, html: widget, title };
+  if (widget !== undefined) {
+    if (typeof widget !== "string") throw new BridgeError("invalid_arguments", "widget_html 必须为字符串");
+    checkWidget(widget);
+  }
+  if (html !== undefined && fence) checkWidget(fence.html);
+  return { message: fence ? (message.slice(0, fence.from) + message.slice(fence.to)).trim() : message, html: widget, title };
 }
 
 export function resizeHeight(data: unknown): number | undefined {

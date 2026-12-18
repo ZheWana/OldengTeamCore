@@ -1,4 +1,4 @@
-import { WIDGET_LIMIT, WIDGET_MAX_HEIGHT, WIDGET_SANDBOX, nextStage, resizeHeight, widgetDocument } from "../src/ai-reply";
+import { WIDGET_LIMIT, WIDGET_MAX_HEIGHT, WIDGET_SANDBOX, nextStage, parseReply, resizeHeight, widgetDocument } from "../src/ai-reply";
 import { describe, expect, it, vi } from "vitest";
 import { createServer } from "node:http";
 import { execFile } from "node:child_process";
@@ -185,11 +185,11 @@ describe("MCP 2.0", () => {
     expect(queue.poll()[0].book).toEqual(book);
     ctx.reply = vi.fn(async () => {});
     await expect(callAiBridgeTool(ctx, "propose_note_edit", { event_id: id, replacement: "改写书卡" })).rejects.toThrow(/reply_to_event/);
-    await callAiBridgeTool(ctx, "reply_to_event", { event_id: id, message: "解释" });
+    await callAiBridgeTool(ctx, "reply_to_event", { event_id: id, message: "解释", visual_type: "none" });
     expect(ctx.reply).toHaveBeenCalledWith(queue.get(id), expect.objectContaining({ message: "解释" }));
     settings.aiBridgeAllowPrivateNotes = false;
     expect(queue.poll(false)).toEqual([]);
-    await expect(callAiBridgeTool(ctx, "reply_to_event", { event_id: id, message: "迟到" })).rejects.toMatchObject({ code: "not_found" });
+    await expect(callAiBridgeTool(ctx, "reply_to_event", { event_id: id, message: "迟到", visual_type: "none" })).rejects.toMatchObject({ code: "not_found" });
     expect(ctx.reply).toHaveBeenCalledOnce();
   });
 
@@ -199,7 +199,7 @@ describe("MCP 2.0", () => {
     const { id } = ctx.events.push(path, "画函数", selection);
     const original = files.get(path)!.content;
     const reply = ctx.reply = vi.fn(async () => {});
-    const args = { event_id: id, message: "说明\n```interactive-html\n<svg/>\n```" };
+    const args = { event_id: id, visual_type: "diagram", message: "说明\n```interactive-html\n<svg/>\n```" };
     expect(await callAiBridgeTool(ctx, "reply_to_event", args)).toEqual({ event_id: id, displayed: true });
     expect(reply).toHaveBeenCalledWith(ctx.events.get(id), expect.objectContaining({ message: "说明", html: "<svg/>\n" }));
     expect(files.get(path)!.content).toBe(original);
@@ -213,12 +213,67 @@ describe("MCP 2.0", () => {
     ctx.events = new PromptQueue(() => false);
     const { id } = ctx.events.push(path, "说明", selection);
     const reply = ctx.reply = vi.fn(async () => {});
-    const send = (args: Record<string, unknown>) => callAiBridgeTool(ctx, "reply_to_event", { event_id: id, message: "说明", ...args });
+    const send = (args: Record<string, unknown>) => callAiBridgeTool(ctx, "reply_to_event", { event_id: id, message: "说明", visual_type: "none", ...args });
     for (const bad of [{ event_id: 0 }, { event_id: 1.2 }, { message: " " }, { widget_title: 1 }, { widget_html: false }, { widget_html: "中".repeat(70000) }, { message: "```interactive-html\n" + "x".repeat(WIDGET_LIMIT) + "\n```" }]) {
       await expect(send(bad)).rejects.toMatchObject({ code: "invalid_arguments" });
     }
     await send({ widget_html: "x".repeat(WIDGET_LIMIT) });
     expect(reply).toHaveBeenCalledTimes(1);
+  });
+
+  it("requires an explicit visual decision and a widget for every visual answer before display", async () => {
+    const { ctx } = createMockAiContext();
+    ctx.events = new PromptQueue(() => false);
+    const { id } = ctx.events.push(path, "画出流程", selection);
+    const reply = ctx.reply = vi.fn(async () => {});
+    const send = (args: Record<string, unknown>) => callAiBridgeTool(ctx, "reply_to_event", { event_id: id, message: "说明", ...args });
+    for (const args of [{}, { visual_type: "chart" }, { visual_type: ["diagram"] }, { visual_type: null }]) {
+      await expect(send(args)).rejects.toMatchObject({ code: "invalid_arguments", message: expect.stringContaining("visual_type") });
+    }
+    for (const visual_type of ["diagram", "interactive_chart", "comparison"]) {
+      for (const args of [{}, { widget_html: "  " }, { message: "```interactive-html\n<svg>" }, { message: "```interactive-html\n  \n```" }]) {
+        await expect(send({ visual_type, ...args })).rejects.toMatchObject({
+          code: "invalid_arguments", message: "visual_type 不为 none 时必须提供自包含的 widget_html"
+        });
+      }
+    }
+    expect(reply).not.toHaveBeenCalled();
+    await send({ visual_type: "comparison", widget_html: "<table><tr><td>A</td><td>B</td></tr></table>" });
+    expect(reply).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    '<script defer src="https://cdn.example/chart.js"></script>',
+    "<SCRIPT title='a > b'\nSRC = '//cdn.example/chart.js'></SCRIPT>",
+    '<link href="//cdn.example/style.css" rel="stylesheet">',
+    '<link rel="stylesheet" href="https://example.com/style.css">',
+    '<img src=http://example.com/demo.png>',
+    '<img srcset="data:image/png;base64,AA== 1x, https://example.com/large.png 2x">',
+    '<svg><image xlink:href="https&#58;//example.com/photo.jpg"/></svg>',
+    '<style>@import "https://example.com/font.css";</style>',
+    "<style>@import url( '//cdn.example/style.css' );</style>",
+    '<div style="background:url(https://example.com/demo.png)"></div>'
+  ])("rejects external widget resources in attributes or fenced Markdown: %s", widget_html => {
+    const base = { event_id: 1, message: "说明", visual_type: "none" };
+    const block = "```interactive-html\n" + widget_html + "\n```";
+    const error = expect.objectContaining({
+      code: "invalid_arguments", message: "widget_html 禁止加载外部脚本/样式/图片（沙箱会拦截导致白板），请改用纯内联 HTML/SVG/Canvas 或 data: 图片"
+    });
+    expect(() => parseReply({ ...base, widget_html })).toThrow(error);
+    expect(() => parseReply({ ...base, message: block, visual_type: "diagram" })).toThrow(error);
+    expect(() => parseReply({ ...base, message: block, widget_html: "<svg/>" })).toThrow(error);
+    expect(() => parseReply({ ...base, message: "```interactive-html\n<svg/>\n```\n\n" + block })).toThrow(error);
+  });
+
+  it("allows links, literal URLs, data images and inline SVG/Canvas even with none", () => {
+    const widget_html = `<a href="https://example.com">https://example.com</a>
+      <p>示例 @import "https://example.com/x.css"</p><!-- <script src="//cdn.example/x.js"></script> -->
+      <svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(#grid)"/></svg>
+      <img src="data:image/png;base64,AA=="><canvas></canvas>
+      <script>const label = "https://example.com"; document.querySelector('canvas').getContext('2d').fillRect(0,0,4,4)</script>`;
+    for (const visual_type of ["none", "interactive_chart"]) {
+      expect(parseReply({ event_id: 1, message: "说明", visual_type, widget_html })).toMatchObject({ message: "说明", html: widget_html });
+    }
   });
 
   it("bounds sandbox resizing, denies external resources and permits scripts without same origin", () => {
@@ -471,6 +526,11 @@ describe("AI workspace config & local MCP bridge", () => {
     const replyTool = AI_BRIDGE_TOOLS.find(t => t.name === "reply_to_event");
     const editTool = AI_BRIDGE_TOOLS.find(t => t.name === "propose_note_edit");
     expect(replyTool?.description).toContain("--accent");
+    expect(replyTool?.inputSchema).toMatchObject({
+      required: ["event_id", "message", "visual_type"],
+      properties: { visual_type: { type: "string", enum: ["none", "diagram", "interactive_chart", "comparison"] } }
+    });
+    expect(instructions).toMatch(/visual_type.*diagram.*interactive_chart.*comparison.*none.*widget_html/);
     expect(editTool?.description).toContain("expected_sha256");
   });
 

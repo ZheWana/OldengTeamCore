@@ -1,6 +1,6 @@
 {
   "name": "team-core",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Cross-platform Oldeng Team Core collaboration plugin for Obsidian",
   "main": "main.js",
   "type": "module",
@@ -66,6 +66,7 @@
     "diff3": "0.0.3",
     "fflate": "^0.8.3",
     "hash-wasm": "^4.12.0",
+    "htmlparser2": "^10.1.0",
     "isomorphic-git": "^1.27.2"
   }
 }

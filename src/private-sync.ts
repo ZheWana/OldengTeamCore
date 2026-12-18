@@ -4,6 +4,7 @@ import { base64UrlEncode, sha256Hex } from "./crypto";
 import { mimeFromPath } from "./mime";
 import { S3Transport, type ChunkUploadSource } from "./s3";
 import type { Logger, PrivateSyncEntry, PrivateSyncState, TeamCoreSettings } from "./types";
+import { mergeProgress, type PersonalState, type ReadingState } from "./reading-state";
 import { normalizeVaultPath, readVaultInChunks, VAULT_TRANSFER_CHUNK_SIZE, type BinaryVault } from "./vault";
 import { PRIVATE_FOLDER } from "./constants";
 
@@ -42,6 +43,7 @@ export interface PrivateRemoteChunkTarget {
 
 
 interface PrivateRemoteManifest {
+  personalState?: PersonalState;
   version: 1;
   entries: Record<string, PrivateSyncEntry>;
 }
@@ -179,7 +181,7 @@ function parseManifest(data: ArrayBuffer | undefined): PrivateRemoteManifest | u
         ...(entry.objectKey ? { objectKey: entry.objectKey } : {})
       };
     }
-    return { version: 1, entries };
+    return { version: 1, entries, personalState: parsed.personalState };
   } catch (error) {
     const detail = error instanceof Error ? `：${error.message}` : "";
     throw new Error(`私人笔记远端清单格式无效，已停止同步以保护本地数据${detail}`);
@@ -195,9 +197,9 @@ function ensureRemoteContinuity(remoteEntries: Record<string, PrivateSyncEntry>,
   }
 }
 
-function manifestData(entries: Record<string, PrivateSyncEntry>): ArrayBuffer {
+function manifestData(entries: Record<string, PrivateSyncEntry>, personalState?: PersonalState): ArrayBuffer {
   const sorted = Object.fromEntries(Object.entries(entries).sort(([left], [right]) => left.localeCompare(right)));
-  const data = new TextEncoder().encode(`${JSON.stringify({ version: 1, entries: sorted }, null, 2)}\n`);
+  const data = new TextEncoder().encode(`${JSON.stringify({ version: 1, entries: sorted, personalState }, null, 2)}\n`);
   return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
 }
 
@@ -370,7 +372,8 @@ export class PrivateNotesSynchronizer {
     private readonly settings: TeamCoreSettings,
     private readonly logger: Logger,
     private readonly remote: PrivateSyncRemote = createPrivateRemote(settings, logger),
-    private readonly transactionPath = "private-sync-transaction.json"
+    private readonly transactionPath = "private-sync-transaction.json",
+    private readonly reading?: ReadingState
   ) {}
 
   async sync(vault: BinaryVault, state: PrivateSyncState, onProgress?: PrivateSyncProgress, fullScan = false): Promise<PrivateSyncResult> {
@@ -420,7 +423,11 @@ export class PrivateNotesSynchronizer {
     ensureRemoteContinuity(remoteEntries, previous);
     const plan = planPrivateSync(remoteEntries, local, previous, this.logger, useFullScan);
     let current = 0;
-    const publish = !sameManifestEntries(plan.nextEntries, remoteEntries);
+    const reading = this.settings.privateSyncEnabled ? this.reading : undefined;
+    const personal = parsedManifest?.personalState;
+    const merged = reading ? mergeProgress(personal ?? {}, reading.snapshot()) : undefined;
+    const changed = merged && JSON.stringify(merged) !== JSON.stringify(mergeProgress(personal ?? {}));
+    const publish = changed || !sameManifestEntries(plan.nextEntries, remoteEntries);
     const downloads = plan.localApplications.filter(op => op.kind === "download").length;
     const total = Math.max(plan.remoteUploads.length + plan.localApplications.length + downloads + Number(publish), 1);
     const advance = (path: string): void => { current += 1; onProgress?.(current, total, path); };
@@ -454,7 +461,7 @@ export class PrivateNotesSynchronizer {
     // Phase 2: publish the complete index atomically. No local file has been
     // changed yet, so a conflict retry always sees the user's original state.
     if (publish) {
-      const indexWrite = await this.remote.writeIndex(manifestData(plan.nextEntries), remoteIndex.version);
+      const indexWrite = await this.remote.writeIndex(manifestData(plan.nextEntries, changed ? merged : personal), remoteIndex.version);
       if (indexWrite === "conflict") return undefined;
       advance("私人笔记同步清单");
     }
@@ -462,6 +469,8 @@ export class PrivateNotesSynchronizer {
     // established. Tombstones intentionally retain immutable objects; GC is a
     // separate delayed, reference-aware maintenance concern.
     const applied = await this.applyLocalTransaction(vault, plan.localApplications, advance, "同步");
+    // Re-read live progress after CAS: the user may have turned a page during upload.
+    if (reading && merged) await reading.mergeRemote(merged);
     return {
       state: { version: 1, entries: plan.nextEntries, baselineEstablished: true, pendingPaths: [] },
       uploaded,
@@ -687,7 +696,8 @@ export class PrivateNotesSynchronizer {
     await this.recoverLocalTransaction(vault);
     await this.remote.initialize();
     const [remoteIndex, local] = await Promise.all([this.remote.readIndex(), scanPrivateFiles(vault)]);
-    const remoteEntries = { ...(parseManifest(remoteIndex.data)?.entries ?? {}) };
+    const manifest = parseManifest(remoteIndex.data);
+    const remoteEntries = { ...(manifest?.entries ?? {}) };
     const previous = state.version === 1 ? state.entries : {};
     ensureRemoteContinuity(remoteEntries, previous);
     const operations: PrivateLocalApplication[] = [];
@@ -748,6 +758,7 @@ export class PrivateNotesSynchronizer {
     // remote object is unavailable or corrupt.
     await this.downloadAndStage(vault, operations, advance);
     const applied = await this.applyLocalTransaction(vault, operations, advance, "导入");
+    if (this.settings.privateSyncEnabled && manifest?.personalState) await this.reading?.mergeRemote(manifest.personalState);
     if (!operations.length) onProgress?.(1, 1, "私人笔记已是最新");
     return {
       state: { version: 1, entries: remoteEntries, baselineEstablished: true, pendingPaths: [...new Set([...(state.pendingPaths ?? []), ...preservedPaths])].sort() },

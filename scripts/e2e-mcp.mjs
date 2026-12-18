@@ -164,6 +164,7 @@ try {
     assert.ok(mcp.tools.every(t => typeof t.annotations?.readOnlyHint === 'boolean'));
     for (const [name, required] of [
       ['move_note', ['source_path', 'target_path']],
+      ['reply_to_event', ['event_id', 'message', 'visual_type']],
       ['publish_private_note', ['source_path', 'target_path']],
       ['write_private_note', ['path', 'content']],
       ['write_note', ['path', 'content']],
@@ -430,7 +431,13 @@ try {
       });
       return true;
     })()`);
-    await tool('reply_to_event',{event_id:event.id,message:'**频率如何改变波形？** 拖动滑块，观察同一区间内的波峰数量。',widget_title:'频率演示',widget_html:html});
+    const answer = {event_id:event.id,message:'**频率如何改变波形？** 拖动滑块，观察同一区间内的波峰数量。'};
+    await tool('reply_to_event',answer,/visual_type/);
+    const chart = {...answer,visual_type:'interactive_chart'};
+    await tool('reply_to_event',chart,/必须提供自包含的 widget_html/);
+    await tool('reply_to_event',{...chart,widget_html:'<script src="//cdn.example.invalid/chart.js"></script>'},/禁止加载外部/);
+    assert.ok(await evaluate(`!!document.querySelector('.tc-ai-card[data-stage=waiting]') && !window.tcFrame`));
+    await tool('reply_to_event',{...chart,widget_title:'频率演示',widget_html:html});
     await until(()=>evaluate(`!!window.tcCurve && !!document.querySelector('.tc-ai-answer strong')`),'interactive response');
     await settled();
     report.data.curve=await dragCurve();
@@ -444,7 +451,7 @@ try {
     await send('Input.insertText',{text:'用三个要点概括频率和周期的关系'});
     await enter();
     const [second]=(await tool('poll_obsidian_events',{})).events;
-    await tool('reply_to_event',{event_id:second.id,message:'**频率与周期**\n\n1. 频率是单位时间内的振荡次数。\n2. 周期是完成一次振荡所用的时间。\n3. 频率加倍，周期减半。'});
+    await tool('reply_to_event',{event_id:second.id,visual_type:'none',message:'**频率与周期**\n\n1. 频率是单位时间内的振荡次数。\n2. 周期是完成一次振荡所用的时间。\n3. 频率加倍，周期减半。'});
     await until(()=>evaluate(`document.querySelectorAll('.tc-ai-answer li').length===3 && document.querySelector('.tc-ai-turns .is-active')?.textContent==='2'`),'second answer selected');
     await switchTurn(1);
     await until(()=>evaluate(`!!window.tcCurve && document.querySelector('.tc-ai-id').textContent==='#${event.id}'`),'restore first turn and live widget');
@@ -520,7 +527,7 @@ try {
     await send('Input.insertText',{text:'画一条可以调节频率的正弦曲线'});
     await enter();
     const [event]=(await tool('poll_obsidian_events',{})).events;
-    await tool('reply_to_event',{event_id:event.id,message:'**交互实验** · 拖动下方滑块，观察频率与周期的关系。',widget_html:widgetHtml});
+    await tool('reply_to_event',{event_id:event.id,visual_type:'interactive_chart',message:'**交互实验** · 拖动下方滑块，观察频率与周期的关系。',widget_html:widgetHtml});
     await settled();
     await evaluate(`[...document.querySelectorAll('.tc-ai-actions button')].find(b=>b.textContent==='插入到下方').click();true`);
     await dismissed();
@@ -555,7 +562,7 @@ try {
     assert.match(events[0].prompt,/\[\[References\]\]\s+#fixturePromptTag/);
     assert.equal(readText('Start.md'),'# Fixture\n');
     await evaluate(`[...document.querySelectorAll('.workspace-leaf.mod-active .tc-ai-head button')].find(b=>b.textContent==='取消').click();true`);
-    await tool('reply_to_event',{event_id:events[0].id,message:'late'},/not_found|已取消/);
+    await tool('reply_to_event',{event_id:events[0].id,visual_type:'none',message:'late'},/not_found|已取消/);
   }, ['Start.md']);
   await run('inline-ai-closed-note-and-concurrent-editor-conflict',async()=>{
     const path='References.md';
@@ -567,6 +574,52 @@ try {
     if(failure)throw failure;
     await until(()=>readText(path)==='保留用户修改\n'+saved,'user edit persisted');
   }, ['References.md']);
+  await run('local-cli-stream-history-widget-cancel-and-error',async()=>{
+    const script='.obsidian/plugins/team-core/fixture-cli.cjs';
+    desktop.put(script,`let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',s=>input+=s);
+      process.stdin.on('end',()=>{
+        const data=JSON.parse(input.trim().split('\\n').at(-1));
+        const emit=(type,text)=>console.log(JSON.stringify({type,text}));
+        if(data.path!=='References.md')process.exit(4);
+        if(data.question==='停止测试'){emit('text','等待停止 '+process.pid);setInterval(()=>{},1000);return;}
+        if(data.history.length){emit('text',data.history[0].answer.includes('频率')?'第二轮：间距减半。':'缺少上下文');return;}
+        emit('thinking','对照选区与波形示例');
+        console.log(JSON.stringify({type:'tool_use',name:'read_note'}));
+        emit('delta','**频率** 与周期');
+        setTimeout(()=>emit('delta','互为倒数。'),450);
+        setTimeout(()=>{emit('text','\\n\\n'+String.fromCharCode(96).repeat(3)+'interactive-html\\n<div>波形示意</div>\\n'+String.fromCharCode(96).repeat(3));emit('done','');},2800);
+      });`);
+    const card=`document.querySelector('.workspace-leaf.mod-active .tc-ai-card')`;
+    const click=label=>evaluate(`[...${card}.querySelectorAll('button')].find(b=>b.textContent===${JSON.stringify(label)}).click();true`);
+    const wait=(expr,label)=>until(()=>evaluate(expr),label,10000);
+    const ask=async text=>{await focused();await send('Input.insertText',{text});await enter();};
+    const open=()=>evaluate(`app.commands.executeCommandById('team-core:send-to-ai')`);
+    const options={aiClientMode:'cli',aiCliProvider:'custom',aiCliCommand:process.execPath,aiCliExtraArgs:script};
+    await evaluate(`Object.assign(${settings},${JSON.stringify(options)});true`);
+    try {
+      await open();await ask('解释波形');
+      await wait(`${card}?.querySelector('.tc-ai-answer strong')?.textContent==='频率'`,'first streamed Markdown');
+      assert.equal(await evaluate(`${card}.querySelector('.tc-ai-trace').open`),false);
+      await evaluate(`${card}.querySelector('.tc-ai-trace summary').click();true`);
+      await wait(`${card}?.querySelector('.tc-ai-trace[open] .tc-ai-trace-log')?.textContent.includes('read_note') && ${card}.innerText.includes('互为倒数')`,'stream delta and tool');
+      assert.ok(await evaluate(`${card}.innerText.includes('对照选区') && ${card}.innerText.includes('停止') && !${card}.hasAttribute('aria-label')`));
+      await desktop.screenshot('desktop-v040-cli-stream');
+      await wait(`${card}?.dataset.stage==='replied' && !!${card}.querySelector('iframe.tc-ai-frame')`,'interactive reply');
+      await click('继续追问');await ask('加倍后呢？');
+      await wait(`${card}?.querySelector('.tc-ai-turns .is-active')?.textContent==='2' && ${card}.innerText.includes('间距减半')`,'second CLI response');
+      await click('1');await wait(`!!${card}?.querySelector('iframe.tc-ai-frame')`,'restore widget');
+      await click('继续追问');await ask('停止测试');
+      await wait(`${card}?.querySelector('.tc-ai-answer')?.textContent.includes('等待停止')`,'running CLI');
+      const pid=Number((await evaluate(`${card}.querySelector('.tc-ai-answer').textContent`)).trim().split(' ').at(-1));
+      assert.ok(pid>0);await click('停止');await focused();
+      await until(()=>{try{process.kill(pid,0);return false;}catch{return true;}},'CLI exited');
+      assert.ok(await evaluate(`${card}.innerText.includes('停止测试')`));
+      await evaluate(`${settings}.aiCliCommand='team-core-fixture-missing-cli';true`);
+      await click('发送');await wait(`${card}?.querySelector('.tc-ai-cli-error')?.textContent.includes('MCP')`,'missing CLI guidance');
+      await click('关闭');await dismissed();
+      report.data.cli={streamed:true,trace:true,turns:2,widget:true,stopped:true,missingCommand:true};
+    } finally { await evaluate(`${settings}.aiClientMode='mcp';true`); }
+  });
 } catch (error) {
   report.error(error);
 } finally {

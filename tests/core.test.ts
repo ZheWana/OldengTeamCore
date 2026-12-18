@@ -13,6 +13,7 @@ import { createEmptyManifest, mergeAssetManifests, serializeManifest, validateMa
 import { S3_CHUNKED_DOWNLOAD_THRESHOLD, S3_DOWNLOAD_CHUNK_SIZE, S3Transport } from "../src/s3";
 import { createAttachmentStore } from "../src/attachment-store";
 import { createPrivateRemote, PrivateNotesSynchronizer, type PrivateSyncRemote } from "../src/private-sync";
+import { ReadingState } from "../src/reading-state";
 import { classifyPrivateLocalChange, classifyPublicFolderDeletionPaths, classifyPublicLocalChange, groupRemoteDeletionPaths, isPublicPluginConfigurationPath, mergePendingPublicMove, planPrivateDraftPublication, planPublicNotePrivatization, pushWithNonFastForwardRetry, shouldCommitManagedChanges, shouldMaterializeRemoteAttachment, shouldNormalizeMovedAttachment, shouldProtectMismatchedLocalAttachment, shouldPublishPrivateDraftRename, shouldTrackPrivateSyncEvent, shouldTrackVaultEvent, SyncCoordinator, takePendingPaths, type RemoteDeletionGroups } from "../src/sync";
 import { assetPathForHash, collectMarkdownReferences, collectPrivateAttachmentReferences, ensureAssetsExcluded, hashFromAssetPath, isAssetPath, isConfigPath, isHiddenAssetsFolderPath, isImageAttachmentPath, isManagedPath, isPrivateAssetPath, isPrivatePath, isRootAssetsPath, isTrashPath, legacyHashFromAssetPath, listRemoteOverwriteFiles, normalizeVaultPath, pastedImageExtension, pastedImageTargetPath, planFastRemoteReset, pruneEmptyManagedFolders, repairMovedAttachmentLinks, rewriteAssetReferences } from "../src/vault";
 import { applySharedPluginState, mergeSharedPluginIds, mergeSharedPluginState, parseSharedPluginState, readSharedPluginIdsFromGitignore, readSharedPluginState, serializeSharedPluginState, updateSharedPluginsInGitignore, writeSharedPluginState } from "../src/shared-plugins";
@@ -117,6 +118,66 @@ class CountingIndexRemote extends MemoryPrivateRemote {
     return super.writeIndex(data, version);
   }
 }
+
+it("merges two devices into the existing private index, retires old paths and skips identical writes", async () => {
+  const root = await mkdtemp(join(tmpdir(), "team-core-reading-"));
+  try {
+    const remote = new CountingIndexRemote(), vault = new NodeVault(root);
+    const key = "oldeng-team-core-private/v1/index.json";
+    await remote.write(key,encode(JSON.stringify({version:1,entries:{}})));
+    const a = new ReadingState({readingProgress:{"甲.epub":{spineIndex:1,ratio:.2,updatedAt:10}}},new SerializedPluginData({},async()=>{}));
+    const writes:Record<string,unknown>[]=[];
+    const b = new ReadingState({readingProgress:{"甲.epub":{spineIndex:2,ratio:.3,updatedAt:20},"私人笔记/乙.pdf":{page:2,pageCount:8,ratio:.4,updatedAt:15}}},new SerializedPluginData({},async data=>{writes.push(data);}));
+    const sync = (state:ReadingState,enabled=true)=>new PrivateNotesSynchronizer(settings({privateSyncEnabled:enabled}),logger,remote,undefined,state).sync(vault,{version:1,entries:{}});
+    await sync(a,false);
+    expect(remote.indexWrites).toBe(0);
+    await sync(a);
+    await sync(b);
+    const refreshed:string[]=[];
+    a.subscribe(path=>refreshed.push(path));
+    await sync(a);
+    expect(a.get("甲.epub")?.spineIndex).toBe(2);
+    expect(a.get("私人笔记/乙.pdf")?.page).toBe(2);
+    expect(refreshed.sort()).toEqual(["甲.epub","私人笔记/乙.pdf"].sort());
+    expect(remote.indexWrites).toBe(2);
+    await a.relocate("私人笔记/乙.pdf","assets/乙.pdf",false);
+    await sync(a);
+    await sync(b);
+    await sync(b);
+    expect(b.get("私人笔记/乙.pdf")).toBeUndefined();
+    expect(b.get("assets/乙.pdf")?.page).toBe(2);
+    expect(writes).toHaveLength(1);
+    expect(writes[0].readingProgressDeleted).toMatchObject({"私人笔记/乙.pdf":expect.any(Number)});
+    await a.saveExternal("C:\\下载\\临时论文.pdf",4,.4,7);
+    await sync(a);
+    expect(remote.indexWrites).toBe(3);
+    expect([...remote.objects.keys()]).toEqual([key]);
+    const index=JSON.parse(new TextDecoder().decode(remote.objects.get(key)));
+    expect(index.personalState).toEqual(b.snapshot());
+    expect(index.personalState).not.toHaveProperty("readingPreferences");
+    expect(JSON.stringify(index)).not.toContain("临时论文");
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+
+it("keeps a new page turn while committing the private index and publishes it on the next sync", async () => {
+  const root=await mkdtemp(join(tmpdir(),"team-core-reading-inflight-"));
+  try {
+    const remote=new CountingIndexRemote(), vault=new NodeVault(root);
+    const reading=new ReadingState({readingProgress:{"a.pdf":{page:1,pageCount:9,ratio:0,updatedAt:1}}},new SerializedPluginData({},async()=>{}));
+    const sync=new PrivateNotesSynchronizer(settings({privateSyncEnabled:true}),logger,remote,undefined,reading);
+    const commit=remote.writeIndex.bind(remote);
+    vi.spyOn(remote,"writeIndex").mockImplementationOnce(async(data,version)=>{
+      await reading.savePdf("a.pdf",7,.5,9);
+      return commit(data,version);
+    });
+    const first=await sync.sync(vault,{version:1,entries:{}});
+    expect(reading.get("a.pdf")?.page).toBe(7);
+    await sync.sync(vault,first.state);
+    const index=JSON.parse(new TextDecoder().decode((await remote.readIndex()).data));
+    expect(index.personalState.readingProgress["a.pdf"].page).toBe(7);
+    expect(remote.indexWrites).toBe(2);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
 
 class ChunkingPrivateRemote extends MemoryPrivateRemote {
   readonly chunkSizes: number[] = [];

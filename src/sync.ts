@@ -1,53 +1,24 @@
-import { FileSystemAdapter, Platform, TFile, TFolder, type App, type Editor } from "obsidian";
+import { FileSystemAdapter, TFile, TFolder, type App, type Editor } from "obsidian";
 import { AGENTS_RULES_PATH, MANIFEST_PATH, DEFAULT_BRANCH, PRIVATE_FOLDER } from "./constants";
 import { ensureAgentsGuide, readTeamAgentsRules, writeTeamAgentsRules } from "./agents-guide";
 import { createDesktopHookChmod, ensureGitCliGuardHooks } from "./git-guard";
 import { formatSyncGuardError, validatePublicChangesBeforeCommit } from "./sync-guard";
 import { sha256Hex } from "./crypto";
 import { SyncTimeline, type SyncOperation, type SyncStep } from "./sync-progress";
-import { metadataOnlyEbook } from "./book-index";
-import { GitRepository, type ConflictEditorSession, type ConflictResolution, type PublicWorktreeChange } from "./git";
+import { GitRepository, type ConflictEditorSession, type ConflictResolution } from "./git";
 import { assertRemoteAdminPermission } from "./inbox-pull";
 import { PluginLogger } from "./logger";
-import { assetObjectId, createEmptyManifest, readManifest, removeManifestEntry, updateManifestEntry, validateManifest, writeManifest } from "./manifest";
+import { createEmptyManifest, readManifest, updateManifestEntry, validateManifest, writeManifest } from "./manifest";
 import { createAttachmentStore } from "./attachment-store";
-import { S3_CHUNKED_DOWNLOAD_THRESHOLD, S3HttpError, S3NotFoundError } from "./s3";
 import { PrivateNotesSynchronizer, type PrivateSyncResult } from "./private-sync";
-import { mimeFromPath } from "./mime";
 import type { AssetManifest, AssetManifestEntry, LocalChangeItem, LocalChangeSnapshot, LocalChangeStatus, Logger, PendingPublicMove, PrivateSyncState, PublicSyncTransaction, SyncProgress, SyncSnapshot, SyncState, TeamCoreSettings } from "./types";
-import { assetPathForHash, collectManifestAttachmentReferences, collectMarkdownReferences, createVaultAdapter, ensureAssetsExcluded, hashFromAssetPath, isAssetPath, isManagedPath, isPrivateAssetPath, isPrivatePath, isTrashPath, legacyHashFromAssetPath, listRemoteOverwriteFiles, normalizeVaultPath, pastedImageExtension, pastedImageTargetPath, planFastRemoteReset, pruneEmptyManagedFolders, readVaultInChunks, repairMovedAttachmentLinks, rewriteAssetReferences, VAULT_TRANSFER_CHUNK_SIZE, type BinaryVault } from "./vault";
+import { collectManifestAttachmentReferences, collectMarkdownReferences, createVaultAdapter, ensureAssetsExcluded, hashFromAssetPath, isAssetPath, isManagedPath, isPrivateAssetPath, isPrivatePath, isTrashPath, listRemoteOverwriteFiles, normalizeVaultPath, pastedImageExtension, pastedImageTargetPath, planFastRemoteReset, pruneEmptyManagedFolders, readVaultInChunks, repairMovedAttachmentLinks, rewriteAssetReferences, VAULT_TRANSFER_CHUNK_SIZE, type BinaryVault } from "./vault";
 import { applySharedPluginState as applySharedPluginStateToVault, isCommunityPluginStatePath, readCommunityPluginIds, readSharedPluginIds, readSharedPluginState, SHARED_PLUGIN_STATE_PATH, writeSharedPluginIds, writeSharedPluginState } from "./shared-plugins";
-import {
-  ATTACHMENT_UPLOAD_CONCURRENCY,
-  classifyPrivateLocalChange,
-  classifyPublicFolderDeletionPaths,
-  classifyPublicLocalChange,
-  groupRemoteDeletionPaths,
-  isPublicPluginConfigurationPath,
-  mergePendingPublicMove,
-  pushWithNonFastForwardRetry,
-  runWithConcurrency,
-  shouldCommitManagedChanges,
-  shouldMaterializeRemoteAttachment,
-  shouldNormalizeMovedAttachment,
-  shouldProtectMismatchedLocalAttachment,
-  shouldPublishPrivateDraftRename,
-  shouldTrackPrivateSyncEvent,
-  shouldTrackVaultEvent,
-  takePendingPaths,
-  type PublicFolderDeletionPaths,
-  type RemoteDeletionDecision,
-  type RemoteDeletionGroups,
-  type RemoteReconciliationResult
-} from "./sync-policy";
-import {
-  planPrivateDraftPublication,
-  planPublicNotePrivatization,
-  sha256VaultFile,
-  type MarkdownSnapshot,
-  type PrivateDraftAttachmentPlan,
-  type PrivateDraftPublicationPlan
-} from "./attachment-planner";
+import { classifyPrivateLocalChange, classifyPublicFolderDeletionPaths, classifyPublicLocalChange, groupRemoteDeletionPaths, isPublicPluginConfigurationPath, mergePendingPublicMove, pushWithNonFastForwardRetry, runWithConcurrency, shouldCommitManagedChanges, shouldMaterializeRemoteAttachment, shouldNormalizeMovedAttachment, shouldProtectMismatchedLocalAttachment, shouldPublishPrivateDraftRename, shouldTrackPrivateSyncEvent, shouldTrackVaultEvent, takePendingPaths, type PublicFolderDeletionPaths, type RemoteDeletionDecision, type RemoteDeletionGroups, type RemoteReconciliationResult } from "./sync-policy";
+import { planPrivateDraftPublication, planPublicNotePrivatization, sha256VaultFile, type MarkdownSnapshot, type PrivateDraftAttachmentPlan, type PrivateDraftPublicationPlan } from "./attachment-planner";
+import type { SyncCallbacks } from "./sync-callbacks";
+import { SyncAttachments, type AttachmentMaterializationOptions } from "./sync-attachments";
+import { SyncConflict } from "./sync-conflict";
 
 export {
   classifyPrivateLocalChange,
@@ -79,33 +50,7 @@ export {
 
 const SHARED_PLUGIN_POLL_INTERVAL_MS = 15_000;
 const SHARED_PLUGIN_FORCE_CONTENT_CHECK_EVERY = 20;
-/** Initial full imports should survive a short-lived object-store refusal. */
-const FULL_IMPORT_ATTACHMENT_RETRY_DELAYS_MS = [1_000, 3_000] as const;
-/** Three distinct access denials are overwhelmingly a configuration issue, not one bad object. */
-const FULL_IMPORT_MAX_DISTINCT_403 = 3;
-/**
- * Obsidian may emit a modified event shortly after a vault.rename/write has
- * resolved. Keep one short-lived proof of a just-materialized remote object,
- * so that delayed event is not mistaken for a user edit and re-synchronized.
- */
-const SETTLED_REMOTE_ATTACHMENT_EVENT_TTL_MS = 10_000;
-
-function isVaultFile(value: unknown): value is TFile {
-  return typeof TFile === "function" && value instanceof TFile;
-}
-
-export interface SyncCallbacks {
-  onSnapshot(snapshot: SyncSnapshot): void;
-  onNotice(message: string): void;
-  onRestartRequired(): void;
-  onPrivateSyncState(state: PrivateSyncState): void | Promise<void>;
-  onPendingDeletionPaths?(paths: string[]): void | Promise<void>;
-  onPendingDeletionFolders?(folders: string[]): void | Promise<void>;
-  onPendingPublicMoves?(moves: PendingPublicMove[]): void | Promise<void>;
-  onPublicSyncTransaction?(transaction: PublicSyncTransaction | undefined): void | Promise<void>;
-  confirmRemoteDeletions?(groups: RemoteDeletionGroups): Promise<RemoteDeletionDecision>;
-  confirmPublicConfigurationChanges?(changes: readonly PublicWorktreeChange[]): Promise<boolean>;
-}
+export type { SyncCallbacks };
 
 export interface ConnectionInfo {
   localRepository: boolean;
@@ -117,41 +62,6 @@ export interface ConnectionInfo {
 export interface RemoteClearResult {
   deletedS3Objects: number;
   deletedGitBranch: boolean;
-}
-
-interface AttachmentPlan {
-  sourcePath: string;
-  targetPath: string;
-  hash: string;
-  size: number;
-  mime: string;
-  data?: ArrayBuffer;
-  requiresUpload: boolean;
-}
-
-interface AttachmentMaterializationOptions {
-  /** Continue a full import after a retryable object-store failure. */
-  deferRetryableFailures?: boolean;
-  /** Internal test seam; production uses bounded exponential backoff. */
-  retryDelaysMs?: readonly number[];
-  /** Optional subset of manifest asset paths to materialize on demand. */
-  targetPaths?: ReadonlySet<string>;
-  /** Moving a note must not treat a hash in the filename as proof of its contents. */
-  verifyLocalBytes?: boolean;
-}
-
-interface DeferredAttachmentDownload {
-  path: string;
-  entry: AssetManifestEntry;
-  error: unknown;
-}
-
-interface SettledRemoteAttachmentWrite {
-  sha256: string;
-  size: number;
-  expiresAt: number;
-  /** A rename event is normally consumed immediately; allow one later change event. */
-  remainingEvents: number;
 }
 
 export class SyncCoordinator {
@@ -173,8 +83,6 @@ export class SyncCoordinator {
   private privateStatePersistence: Promise<void> = Promise.resolve();
   private internalMarkdownWrites = new Set<string>();
   private internalAssetWrites = new Set<string>();
-  /** Successful remote attachment writes awaiting one delayed Vault event. */
-  private settledRemoteAttachmentWrites = new Map<string, SettledRemoteAttachmentWrite>();
   /** Exact public paths written by a Team Core Git transaction, not user edits. */
   private internalManagedWrites = new Set<string>();
   private internalDraftNoteMoves = new Set<string>();
@@ -206,9 +114,119 @@ export class SyncCoordinator {
   private sharedPluginPollGeneration = 0;
   private syncRunSequence = 0;
   private activeSyncRunId: number | undefined;
-  /** Paths whose remote bytes could not be materialized in the current session. */
-  private remoteAttachmentIssues = new Map<string, string>();
   readonly logger: Logger;
+
+  private readonly attachments = SyncCoordinator.createSyncAttachments(this);
+
+  private static createSyncAttachments(owner: SyncCoordinator): SyncAttachments {
+    return new SyncAttachments({
+      get logger() { return owner.logger; },
+      createVault: () => owner.createVault(),
+      get settings() { return owner.settings; },
+      get app() { return owner.app; },
+      startProgress: (phase, total, step) => owner.startProgress(phase, total, step),
+      advanceProgress: (item) => owner.advanceProgress(item),
+      get internalAssetWrites() { return owner.internalAssetWrites; },
+      rewriteLinksForRenames: (renames) => owner.rewriteLinksForRenames(renames),
+      createRepository: (vault, settings, sharedPluginIds) => owner.createRepository(vault, settings, sharedPluginIds),
+      get hasPublicStagedChanges() { return owner.hasPublicStagedChanges; },
+      set hasPublicStagedChanges(value) { owner.hasPublicStagedChanges = value; },
+      runExclusive: (operation) => owner.runExclusive(operation),
+      get progress() { return owner.progress; },
+      set progress(value) { owner.progress = value; },
+      get callbacks() { return owner.callbacks; },
+      snapshot: () => owner.snapshot(),
+      updateProgress: (phase, current, total, item) => owner.updateProgress(phase, current, total, item),
+      isOffline: (error) => owner.isOffline(error),
+      get lastError() { return owner.lastError; },
+      set lastError(value) { owner.lastError = value; },
+      setState: (state) => owner.setState(state)
+    });
+  }
+
+  private readonly conflict = SyncCoordinator.createSyncConflict(this);
+
+  private static createSyncConflict(owner: SyncCoordinator): SyncConflict {
+    return new SyncConflict({
+      runExclusive: (operation) => owner.runExclusive(operation),
+      createVault: () => owner.createVault(),
+      get sharedPluginIds() { return owner.sharedPluginIds; },
+      set sharedPluginIds(value) { owner.sharedPluginIds = value; },
+      get app() { return owner.app; },
+      createRepository: (vault, settings, sharedPluginIds) => owner.createRepository(vault, settings, sharedPluginIds),
+      get settings() { return owner.settings; },
+      withInternalManagedWrites: (paths, operation) => owner.withInternalManagedWrites(paths, operation),
+      persistPublicSyncTransaction: (transaction) => owner.persistPublicSyncTransaction(transaction),
+      applySharedPluginState: (vault) => owner.applySharedPluginState(vault),
+      recordSharedPluginChange: (before, after, enabledStateChanged) => owner.recordSharedPluginChange(before, after, enabledStateChanged),
+      get pendingFiles() { return owner.pendingFiles; },
+      get lastError() { return owner.lastError; },
+      set lastError(value) { owner.lastError = value; },
+      get progress() { return owner.progress; },
+      set progress(value) { owner.progress = value; },
+      setState: (state) => owner.setState(state),
+      runCycle: (force, onConfirmationRequired) => owner.runCycle(force, onConfirmationRequired),
+      snapshot: () => owner.snapshot(),
+      get logger() { return owner.logger; },
+      get hasPublicStagedChanges() { return owner.hasPublicStagedChanges; },
+      set hasPublicStagedChanges(value) { owner.hasPublicStagedChanges = value; },
+      get callbacks() { return owner.callbacks; },
+      reconcileMergedRemote: (git, vault, manifestBeforeRemote, previousSharedPluginIds) => owner.reconcileMergedRemote(git, vault, manifestBeforeRemote, previousSharedPluginIds),
+      get pendingAssets() { return owner.pendingAssets; },
+      get fullAttachmentScanPending() { return owner.fullAttachmentScanPending; },
+      set fullAttachmentScanPending(value) { owner.fullAttachmentScanPending = value; },
+      get recoveryCommitPending() { return owner.recoveryCommitPending; },
+      set recoveryCommitPending(value) { owner.recoveryCommitPending = value; },
+      startProgress: (phase, total, step) => owner.startProgress(phase, total, step),
+      advanceProgress: (item) => owner.advanceProgress(item),
+      get publicRecoveryCheckComplete() { return owner.publicRecoveryCheckComplete; },
+      set publicRecoveryCheckComplete(value) { owner.publicRecoveryCheckComplete = value; },
+      get recoveryAttachmentCheckComplete() { return owner.recoveryAttachmentCheckComplete; },
+      set recoveryAttachmentCheckComplete(value) { owner.recoveryAttachmentCheckComplete = value; }
+    });
+  }
+
+  /** Fetch only the requested cover or book; browsing never prefetches ebooks. */
+  async ensurePublicAsset(path: string): Promise<void> {
+    return this.attachments.ensurePublicAsset(path);
+  }
+
+  async ensureAttachmentsForFile(file: TFile): Promise<void> {
+    return this.attachments.ensureAttachmentsForFile(file);
+  }
+
+  async downloadAllAttachments(): Promise<void> {
+    return this.attachments.downloadAllAttachments();
+  }
+
+  private rememberSettledRemoteAttachmentWrite(path: string, entry: AssetManifestEntry): void {
+    this.attachments.rememberSettledRemoteAttachmentWrite(path, entry);
+  }
+
+  private isRetryableAttachmentDownloadError(error: unknown): boolean {
+    return this.attachments.isRetryableAttachmentDownloadError(error);
+  }
+
+  private requiresAttachmentReconciliation(vault: BinaryVault): Promise<boolean> {
+    return this.conflict.requiresAttachmentReconciliation(vault);
+  }
+
+  private async materializeRemoteAttachments(before: AssetManifest, after: AssetManifest, options: AttachmentMaterializationOptions = {}): Promise<void> {
+    return this.attachments.materializeRemoteAttachments(before, after, options);
+  }
+
+  async getConflictEditorSession(): Promise<ConflictEditorSession> {
+    return this.conflict.getConflictEditorSession();
+  }
+
+  async resolveConflicts(resolutions: readonly ConflictResolution[]): Promise<SyncSnapshot> {
+    return this.conflict.resolveConflicts(resolutions);
+  }
+
+  /** Resume an interrupted pull-first transaction before normal state detection. */
+  async recoverPublicSyncTransaction(): Promise<void> {
+    return this.conflict.recoverPublicSyncTransaction();
+  }
 
   constructor(private readonly app: App, private readonly settings: () => TeamCoreSettings, private readonly callbacks: SyncCallbacks, logger?: Logger) {
     this.logger = logger ?? new PluginLogger();
@@ -315,7 +333,7 @@ export class SyncCoordinator {
     const path = normalizeVaultPath(file.path);
     if (this.internalManagedWrites.delete(path)) return;
     if (this.internalAssetWrites.delete(path)) return;
-    if (this.consumeSettledRemoteAttachmentWrite(path, file.stat.size)) return;
+    if (this.attachments.consumeSettledRemoteAttachmentWrite(path, file.stat.size)) return;
     if (isPrivatePath(path)) {
       if (!shouldTrackPrivateSyncEvent(this.settings())) return;
       this.queuePrivatePaths([this.privateRelativePath(path)]);
@@ -341,50 +359,6 @@ export class SyncCoordinator {
     // is staged immediately and never inferred from this queue.
     if (path.endsWith(".md")) this.pendingFiles.add(path);
     this.stagePublicEvent(path);
-  }
-
-  private rememberSettledRemoteAttachmentWrite(path: string, entry: AssetManifestEntry): void {
-    const normalized = normalizeVaultPath(path);
-    if (!normalized) return;
-    const now = Date.now();
-    this.pruneSettledRemoteAttachmentWrites(now);
-    this.settledRemoteAttachmentWrites.set(normalized, {
-      sha256: entry.sha256,
-      size: entry.size,
-      expiresAt: now + SETTLED_REMOTE_ATTACHMENT_EVENT_TTL_MS,
-      remainingEvents: 1
-    });
-  }
-
-  /**
-   * A delayed event is safe to ignore only for the canonical, content-addressed
-   * destination and expected byte size. Any mismatch immediately gives control
-   * back to the normal local-change path.
-   */
-  private consumeSettledRemoteAttachmentWrite(path: string, size: number): boolean {
-    const normalized = normalizeVaultPath(path);
-    const now = Date.now();
-    this.pruneSettledRemoteAttachmentWrites(now);
-    const write = this.settledRemoteAttachmentWrites.get(normalized);
-    if (!write) return false;
-    if (size !== write.size || hashFromAssetPath(normalized) !== write.sha256) {
-      this.settledRemoteAttachmentWrites.delete(normalized);
-      return false;
-    }
-    write.remainingEvents -= 1;
-    if (write.remainingEvents <= 0) this.settledRemoteAttachmentWrites.delete(normalized);
-    this.logger.debug("Ignored delayed Vault event for materialized remote attachment", {
-      path: normalized,
-      size,
-      remainingEvents: Math.max(0, write.remainingEvents)
-    });
-    return true;
-  }
-
-  private pruneSettledRemoteAttachmentWrites(now = Date.now()): void {
-    for (const [path, write] of this.settledRemoteAttachmentWrites) {
-      if (write.expiresAt <= now) this.settledRemoteAttachmentWrites.delete(path);
-    }
   }
 
   markManagedPathChanged(path: string): void {
@@ -956,10 +930,10 @@ export class SyncCoordinator {
         this.setState("conflict");
         return;
       }
-      await this.recoverLocalWorktree(git, vault);
+      await this.conflict.recoverLocalWorktree(git, vault);
       await this.reconcilePendingPublicMoves(git);
-      this.pruneRemoteAttachmentIssues(await readManifest(vault));
-      if (!this.finishRemoteAttachmentState()) return;
+      this.attachments.pruneRemoteAttachmentIssues(await readManifest(vault));
+      if (!this.attachments.finishRemoteAttachmentState()) return;
       // Git cannot prove that the separate attachment and private queues are clean.
       const hasGitChanges = await git.hasStagedPublicChanges();
       this.hasPublicStagedChanges = hasGitChanges;
@@ -984,43 +958,6 @@ export class SyncCoordinator {
       this.lastError = error instanceof Error ? error.message : String(error);
       this.setState(this.isOffline(error) ? "offline" : "error");
     }
-  }
-
-  async getConflictEditorSession(): Promise<ConflictEditorSession> {
-    return this.runExclusive(async () => {
-      const vault = this.createVault();
-      this.sharedPluginIds = await readSharedPluginIds(vault, this.app.vault.configDir);
-      const git = this.createRepository(vault);
-      return git.getConflictEditorSession();
-    });
-  }
-
-  async resolveConflicts(resolutions: readonly ConflictResolution[]): Promise<SyncSnapshot> {
-    await this.runExclusive(async () => {
-      const vault = this.createVault();
-      const previousSharedPluginIds = [...this.sharedPluginIds];
-      this.sharedPluginIds = await readSharedPluginIds(vault, this.app.vault.configDir);
-      const git = this.createRepository(vault);
-      const transaction = this.settings().publicSyncTransaction;
-      if (transaction?.phase === "conflict" && transaction.stashOid) {
-        const paths = await git.teamCoreStashPaths(transaction.stashOid);
-        await this.withInternalManagedWrites(paths, () => git.resolveConflicts(resolutions));
-        await this.persistPublicSyncTransaction({ ...transaction, phase: "restored" });
-        await git.dropTeamCoreStash(transaction.id, transaction.stashOid);
-        await this.persistPublicSyncTransaction(undefined);
-      } else {
-        await git.resolveConflicts(resolutions);
-      }
-      this.sharedPluginIds = await readSharedPluginIds(vault, this.app.vault.configDir);
-      const enabledStateChanged = await this.applySharedPluginState(vault);
-      this.recordSharedPluginChange(previousSharedPluginIds, this.sharedPluginIds, enabledStateChanged);
-      for (const { path } of resolutions) this.pendingFiles.delete(path);
-      this.lastError = "";
-      this.progress = undefined;
-      this.setState("local-changes");
-    });
-    await this.runCycle(true);
-    return this.snapshot();
   }
 
   async clearRemoteData(): Promise<RemoteClearResult> {
@@ -1106,7 +1043,7 @@ export class SyncCoordinator {
         if (stat?.type !== "file") {
           if (entry && !settings.lazyAttachments) addPublic(path, "deleted", true);
         } else if (!entry || entry.size !== stat.size || hashFromAssetPath(path) !== entry.sha256
-          || await this.hashLocalAttachment(vault, path, stat.size) !== entry.sha256) {
+          || await this.attachments.hashLocalAttachment(vault, path, stat.size) !== entry.sha256) {
           addPublic(path, entry ? "modified" : "added", true);
         }
       }
@@ -1136,7 +1073,7 @@ export class SyncCoordinator {
         const stat = await vault.stat(fullPath);
         const existed = previous && !previous.deletedAt && previous.sha256;
         if (stat?.type !== "file" ? !existed : existed && stat.size === previous.size
-          && await this.hashLocalAttachment(vault, fullPath, stat.size) === previous.sha256) continue;
+          && await this.attachments.hashLocalAttachment(vault, fullPath, stat.size) === previous.sha256) continue;
         remaining.push(relativePath);
         privateChanges.set(fullPath, {
           path: fullPath,
@@ -1275,7 +1212,7 @@ export class SyncCoordinator {
       await git.ensureGitignore();
       await git.ensureAgentsGuide();
       await this.syncSharedPluginStateBeforeCommit(vault);
-      await this.prepareAttachments(new Set(), new Set(), true);
+      await this.attachments.prepareAttachments(new Set(), new Set(), true);
       if (!(await vault.exists(MANIFEST_PATH))) await writeManifest(vault, createEmptyManifest());
       this.startProgress("提交知识库", 1, "commit");
       await git.commit("Initialize vault");
@@ -1286,7 +1223,7 @@ export class SyncCoordinator {
       if (settings.privateSyncEnabled && settings.privateSyncWithTeam) {
         await this.executePrivateNotesSync(vault);
       }
-      if (this.finishRemoteAttachmentState()) this.setState("synced");
+      if (this.attachments.finishRemoteAttachmentState()) this.setState("synced");
     } catch (error) {
       this.lastError = error instanceof Error ? error.message : String(error);
       this.setState(this.isOffline(error) ? "offline" : "error");
@@ -1367,7 +1304,7 @@ export class SyncCoordinator {
       this.lastSyncAt = Date.now();
       this.pendingFiles.clear();
       this.pendingAssets.clear();
-      if (this.finishRemoteAttachmentState()) this.setState(this.privateSyncDirty ? "local-changes" : "synced");
+      if (this.attachments.finishRemoteAttachmentState()) this.setState(this.privateSyncDirty ? "local-changes" : "synced");
       if (sharedPluginChanged) this.notifyRestartRequired();
       return sharedPluginChanged;
     } catch (error) {
@@ -1512,7 +1449,7 @@ export class SyncCoordinator {
       }
       // A clean local index can still merge now; only overlapping local work
       // stays on the established commit-first path below.
-      if (!await git.hasStagedPublicChanges()) return this.mergeFetchedRemote(git, vault, manifestBeforeRemote);
+      if (!await git.hasStagedPublicChanges()) return this.conflict.mergeFetchedRemote(git, vault, manifestBeforeRemote);
       return { conflicts: [], deferred: false };
     }
     const baseOid = await git.headOid();
@@ -1525,7 +1462,7 @@ export class SyncCoordinator {
       transaction = { ...transaction, phase: "stashed", stashOid };
       await this.persistPublicSyncTransaction(transaction);
       this.hasPublicStagedChanges = false;
-      const reconciliation = await this.mergeFetchedRemote(git, vault, manifestBeforeRemote, true);
+      const reconciliation = await this.conflict.mergeFetchedRemote(git, vault, manifestBeforeRemote, true);
       if (reconciliation.conflicts.length || reconciliation.deferred) return reconciliation;
       const remoteOid = await git.headOid();
       if (!remoteOid) throw new Error("拉取远端后无法读取本地 HEAD");
@@ -1558,86 +1495,6 @@ export class SyncCoordinator {
       this.logger.error("Pull-first transaction interrupted", { syncRunId, transactionId: transaction.id, phase: transaction.phase, error: String(error) });
       throw error;
     }
-  }
-
-  /** Resume an interrupted pull-first transaction before normal state detection. */
-  async recoverPublicSyncTransaction(): Promise<void> {
-    await this.runExclusive(async () => {
-      const transaction = this.settings().publicSyncTransaction;
-      if (!transaction) return;
-      const vault = this.createVault();
-      const git = this.createRepository(vault);
-      if (!(await git.exists())) {
-        this.logger.warn("Pending pull-first transaction retained because the local Git repository is unavailable", { transactionId: transaction.id, phase: transaction.phase });
-        return;
-      }
-      const stashOid = await git.findTeamCoreStash(transaction.id, transaction.stashOid);
-      if (!stashOid) {
-        if (transaction.phase === "preparing") {
-          await this.persistPublicSyncTransaction(undefined);
-          return;
-        }
-        if (transaction.phase === "restored") {
-          await this.persistPublicSyncTransaction(undefined);
-          return;
-        }
-        throw new Error("检测到未完成同步事务，但对应的 Team Core 暂存不存在；已停止同步以保护本地修改");
-      }
-      if (transaction.phase === "conflict") {
-        const conflicts = await git.conflictedFiles();
-        if (!conflicts.length) throw new Error("同步事务记录为冲突状态，但冲突恢复记录不存在");
-        this.logger.warn("Interrupted pull-first transaction is waiting for conflict resolution", { transactionId: transaction.id, files: conflicts });
-        return;
-      }
-
-      let mergedOid = transaction.mergedOid;
-      const currentHead = await git.headOid();
-      if (!currentHead) throw new Error("无法读取未完成同步事务的当前 HEAD");
-      if (transaction.phase === "preparing" || transaction.phase === "stashed") {
-        if (currentHead === transaction.baseOid) {
-          // The remote merge never advanced HEAD. Restore the exact checkpoint
-          // and let the next normal cycle fetch again.
-          const restorePaths = await git.teamCoreStashPaths(stashOid);
-          await this.persistPublicSyncTransaction({ ...transaction, stashOid, phase: "restoring" });
-          await this.withInternalManagedWrites(restorePaths, () => git.applyTeamCoreStash(transaction.id, stashOid));
-          await this.persistPublicSyncTransaction({ ...transaction, stashOid, phase: "restored" });
-          await git.dropTeamCoreStash(transaction.id, stashOid);
-          await this.persistPublicSyncTransaction(undefined);
-          this.hasPublicStagedChanges = await git.hasStagedPublicChanges();
-          this.callbacks.onNotice("已恢复上次在拉取前暂存的本地修改；请再次同步以继续拉取远端。");
-          return;
-        }
-        // HEAD advanced before the phase write completed. Re-run the
-        // idempotent post-merge materialization and continue the replay.
-        await this.reconcileMergedRemote(git, vault, createEmptyManifest());
-      }
-      if (!mergedOid) {
-        const replay = await git.planTeamCoreStashReplay(transaction.id, stashOid);
-        if (replay.conflicts.length) {
-          await this.persistPublicSyncTransaction({ ...transaction, stashOid, remoteOid: replay.remoteOid, phase: "conflict" });
-          this.logger.warn("Recovered pull-first transaction now requires conflict resolution", { transactionId: transaction.id, files: replay.conflicts });
-          return;
-        }
-        if (!replay.mergedOid) throw new Error("恢复同步事务时没有生成三方结果快照");
-        mergedOid = replay.mergedOid;
-        await this.persistPublicSyncTransaction({ ...transaction, stashOid, remoteOid: replay.remoteOid, mergedOid, phase: "restoring" });
-      }
-      const restorePaths = await git.teamCoreStashPaths(stashOid);
-      await this.withInternalManagedWrites(restorePaths, () => git.applyTeamCoreMergedSnapshot(mergedOid));
-      if (!await git.isTeamCoreMergedSnapshotApplied(mergedOid)) {
-        throw new Error("未完成同步事务只恢复了部分三方合并结果；已保留快照，拒绝自动重复覆盖");
-      }
-      const sharedPluginIdsBeforeReplay = [...this.sharedPluginIds];
-      this.sharedPluginIds = await readSharedPluginIds(vault, this.app.vault.configDir);
-      const enabledStateChanged = await this.applySharedPluginState(vault);
-      this.recordSharedPluginChange(sharedPluginIdsBeforeReplay, this.sharedPluginIds, enabledStateChanged);
-      await this.persistPublicSyncTransaction({ ...transaction, stashOid, mergedOid, phase: "restored" });
-      await git.dropTeamCoreStash(transaction.id, stashOid);
-      await this.persistPublicSyncTransaction(undefined);
-      this.hasPublicStagedChanges = await git.hasStagedPublicChanges();
-      this.logger.warn("Recovered interrupted pull-first transaction", { transactionId: transaction.id, phase: transaction.phase });
-      this.callbacks.onNotice("已继续完成上次中断的远端合并，并恢复本地待同步修改。");
-    });
   }
 
   private async executeCycle(onConfirmationRequired?: () => void): Promise<void> {
@@ -1678,7 +1535,7 @@ export class SyncCoordinator {
       }
       const existingConflicts = await git.conflictedFiles();
       if (existingConflicts.length) {
-        this.enterConflict(existingConflicts, false);
+        this.conflict.enterConflict(existingConflicts, false);
         return;
       }
       await git.ensureRemote();
@@ -1699,7 +1556,7 @@ export class SyncCoordinator {
       this.advanceProgress();
       const earlyRemote = await this.pullRemoteBeforeLocalConfirmation(git, vault, syncRunId);
       if (earlyRemote.conflicts.length) {
-        this.enterConflict(earlyRemote.conflicts);
+        this.conflict.enterConflict(earlyRemote.conflicts);
         return;
       }
       // Only derive shared enablement after the fetched team state has been
@@ -1815,7 +1672,7 @@ export class SyncCoordinator {
           return;
         }
       }
-      const changed = await this.prepareAttachments(pendingNotes, pendingAssets, forceFullAttachmentScan);
+      const changed = await this.attachments.prepareAttachments(pendingNotes, pendingAssets, forceFullAttachmentScan);
       if (changed) await git.stageManagedEventPath(MANIFEST_PATH);
       this.logger.debug("Synchronization inputs prepared", { syncRunId, capturedPendingNotes: pendingNotes.size, capturedPendingAssets: pendingAssets.size, attachmentsChanged: changed, forceFullAttachmentScan, recoveryCommitPending });
       const handledPaths = new Set([...deletionCandidates, ...pendingMoves.map((move) => normalizeVaultPath(move.from))]);
@@ -1844,14 +1701,14 @@ export class SyncCoordinator {
       this.startProgress("拉取远端更改", 1, "fetch");
       await git.fetch();
       this.advanceProgress();
-      const initialReconciliation = await this.mergeFetchedRemote(git, vault, manifestBeforeRemote);
+      const initialReconciliation = await this.conflict.mergeFetchedRemote(git, vault, manifestBeforeRemote);
       if (initialReconciliation.deferred) {
         this.logger.debug("Synchronization deferred: local work appeared before merge", { syncRunId, pendingFiles: this.pendingFiles.size, pendingAssets: this.pendingAssets.size, fullAttachmentScanPending: this.fullAttachmentScanPending, recoveryCommitPending: this.recoveryCommitPending });
         this.deferForLocalChanges();
         return;
       }
       if (initialReconciliation.conflicts.length) {
-        this.enterConflict(initialReconciliation.conflicts);
+        this.conflict.enterConflict(initialReconciliation.conflicts);
         return;
       }
       const pushResult = await pushWithNonFastForwardRetry(
@@ -1865,7 +1722,7 @@ export class SyncCoordinator {
           this.startProgress(`远端已更新，重新拉取 ${attempt}/${maximum}`, 1, "fetch");
           await git.fetch();
           this.advanceProgress();
-          return this.mergeFetchedRemote(git, vault, manifestBeforeRetry);
+          return this.conflict.mergeFetchedRemote(git, vault, manifestBeforeRetry);
         }
       );
       if (pushResult.deferred) {
@@ -1874,10 +1731,10 @@ export class SyncCoordinator {
         return;
       }
       if (pushResult.conflicts.length) {
-        this.enterConflict(pushResult.conflicts);
+        this.conflict.enterConflict(pushResult.conflicts);
         return;
       }
-      await this.collectExpiredAttachmentRetention(vault);
+      await this.attachments.collectExpiredAttachmentRetention(vault);
       this.startProgress("更新本地同步状态", 1, "finalize");
       const active = this.app.workspace.getActiveFile();
       this.currentAuthor = undefined;
@@ -1899,7 +1756,7 @@ export class SyncCoordinator {
         || this.fullAttachmentScanPending
         || (this.privateSyncDirty && settings.privateSyncEnabled);
       this.logger.debug("Synchronization cycle completed", { syncRunId, queuedChanges, pendingFiles: this.pendingFiles.size, pendingAssets: this.pendingAssets.size, fullAttachmentScanPending: this.fullAttachmentScanPending, privateSyncDirty: this.privateSyncDirty, finalState: queuedChanges ? "local-changes" : "synced" });
-      if (this.finishRemoteAttachmentState()) {
+      if (this.attachments.finishRemoteAttachmentState()) {
         this.setState(queuedChanges ? "local-changes" : "synced");
         if (!queuedChanges) this.notifyRestartRequired();
       }
@@ -1922,36 +1779,6 @@ export class SyncCoordinator {
     }
   }
 
-  private async mergeFetchedRemote(git: GitRepository, vault: BinaryVault, manifestBeforeRemote: AssetManifest, allowStashedLocalSignals = false): Promise<RemoteReconciliationResult> {
-    // A note may be edited while fetch is in flight. Defer the merge so the
-    // next cycle commits that event-derived edit before checkout can
-    // materialize remote data. Full worktree recovery is an explicit startup
-    // boundary, not part of every incremental merge.
-    if (!allowStashedLocalSignals && (this.hasPublicStagedChanges || this.pendingFiles.size || this.pendingAssets.size || this.fullAttachmentScanPending || this.recoveryCommitPending)) {
-      return { conflicts: [], deferred: true };
-    }
-    this.startProgress("合并远端更改", 1, "merge");
-    const previousSharedPluginIds = [...this.sharedPluginIds];
-    const changedPathsStartedAt = Date.now();
-    const remoteWritePaths = await git.remoteChangedPaths();
-    this.logger.debug("Remote changed paths calculated", {
-      durationMs: Date.now() - changedPathsStartedAt,
-      count: remoteWritePaths.length
-    });
-    const mergeStartedAt = Date.now();
-    const merge = await this.withInternalManagedWrites(remoteWritePaths, () => git.mergeRemote());
-    this.logger.debug("Git remote merge completed", {
-      durationMs: Date.now() - mergeStartedAt,
-      merged: merge.merged,
-      conflicts: merge.conflicts.length,
-      materializedPathCount: remoteWritePaths.length
-    });
-    this.advanceProgress();
-    if (merge.conflicts.length) return { conflicts: merge.conflicts, deferred: false };
-    await this.reconcileMergedRemote(git, vault, manifestBeforeRemote, previousSharedPluginIds);
-    return { conflicts: [], deferred: false };
-  }
-
   /** Complete the local side effects of a successful Git remote merge. */
   private async reconcileMergedRemote(git: GitRepository, vault: BinaryVault, manifestBeforeRemote: AssetManifest, previousSharedPluginIds = [...this.sharedPluginIds]): Promise<void> {
     const reconciliationStartedAt = Date.now();
@@ -1964,7 +1791,7 @@ export class SyncCoordinator {
     // New clients normally write the tombstone in the same deletion commit.
     // This fallback also protects attachments deleted by an older client or by
     // a direct Git change once a current client receives that commit.
-    const retainedManifest = this.recordRetiredAttachments(manifestBeforeRemote, manifestAfterRemote, true);
+    const retainedManifest = this.attachments.recordRetiredAttachments(manifestBeforeRemote, manifestAfterRemote, true);
     if (JSON.stringify(retainedManifest) !== JSON.stringify(manifestAfterRemote)) {
       await writeManifest(vault, retainedManifest);
       await git.stageManagedEventPath(MANIFEST_PATH);
@@ -1974,7 +1801,7 @@ export class SyncCoordinator {
     const attachmentsStartedAt = Date.now();
     if (this.settings().lazyAttachments) {
       const active = this.app.workspace.getActiveFile();
-      if (active?.extension === "md") await this.ensureActiveNoteAttachments(active);
+      if (active?.extension === "md") await this.attachments.ensureActiveNoteAttachments(active);
     } else {
       await this.materializeRemoteAttachments(manifestBeforeRemote, manifestAfterRemote);
     }
@@ -2001,7 +1828,7 @@ export class SyncCoordinator {
     const runState = { ...settings.privateSyncState, pendingPaths: [...pendingForRun].sort() };
     let result: PrivateSyncResult;
     try {
-      result = await new PrivateNotesSynchronizer(settings, this.logger, undefined, this.privateTransactionPath()).sync(vault, runState, (current, total, path) => {
+      result = await new PrivateNotesSynchronizer(settings, this.logger, undefined, this.privateTransactionPath(), this.callbacks.reading).sync(vault, runState, (current, total, path) => {
         this.updateProgress("同步私人笔记", current, total, path);
       }, fullScanForRun);
     } catch (error) {
@@ -2030,7 +1857,7 @@ export class SyncCoordinator {
     const pendingBeforePull = takePendingPaths(this.privatePendingPaths);
     let result: PrivateSyncResult;
     try {
-      result = await new PrivateNotesSynchronizer(settings, this.logger, undefined, this.privateTransactionPath()).pull(
+      result = await new PrivateNotesSynchronizer(settings, this.logger, undefined, this.privateTransactionPath(), this.callbacks.reading).pull(
         vault,
         settings.privateSyncState,
         (current, total, path) => this.updateProgress("从远端导入私人笔记", current, total, path),
@@ -2159,66 +1986,6 @@ export class SyncCoordinator {
     this.setState("local-changes");
   }
 
-  /**
-   * Establishes a single authoritative recovery boundary after startup or an
-   * unexpected dirty-worktree guard. Vault events are fast but ephemeral; Git
-   * status is the source of truth when those events may have been missed.
-   */
-  private async recoverLocalWorktree(git: GitRepository, vault: BinaryVault): Promise<boolean> {
-    let recoveredPublicChanges = false;
-    if (!this.publicRecoveryCheckComplete) {
-      this.publicRecoveryCheckComplete = true;
-      const recovery = await git.recoverManagedWorktree();
-      if (recovery.hasChanges) {
-        await git.stageManagedChanges();
-        for (const path of recovery.changedManagedPaths) if (path.endsWith(".md")) this.pendingFiles.add(path);
-        this.hasPublicStagedChanges = await git.hasStagedPublicChanges();
-      }
-      recoveredPublicChanges = recovery.hasChanges;
-    }
-    this.recoveryCommitPending = false;
-
-    if (!this.recoveryAttachmentCheckComplete) {
-      this.recoveryAttachmentCheckComplete = true;
-      if (await this.requiresAttachmentReconciliation(vault)) this.fullAttachmentScanPending = true;
-    }
-    return recoveredPublicChanges || this.fullAttachmentScanPending;
-  }
-
-  /**
-   * Authoritative recovery validation. It intentionally hashes every public
-   * attachment once: a same-sized external overwrite can otherwise retain a
-   * valid-looking content-addressed filename and evade event recovery.
-   */
-  private async requiresAttachmentReconciliation(vault: BinaryVault): Promise<boolean> {
-    const manifest = await readManifest(vault);
-    const lazy = this.settings().lazyAttachments;
-    for (const [path, entry] of Object.entries(manifest.files)) {
-      const file = this.app.vault.getAbstractFileByPath(path);
-      if (!(file instanceof TFile)) {
-        if (lazy) continue;
-        return true;
-      }
-      if (hashFromAssetPath(path) !== entry.sha256 || file.stat.size !== entry.size) return true;
-    }
-    for (const file of this.app.vault.getFiles()) {
-      const path = normalizeVaultPath(file.path);
-      if (!isAssetPath(path)) continue;
-      const expectedHash = hashFromAssetPath(path);
-      const entry = manifest.files[path];
-      if (!expectedHash || !entry || entry.sha256 !== expectedHash || entry.size !== file.stat.size) return true;
-      if (await sha256VaultFile(vault, path, file.stat.size) !== entry.sha256) return true;
-    }
-    return false;
-  }
-
-  private enterConflict(conflicts: string[], notify = true): void {
-    this.progress = undefined;
-    this.lastError = `待解决的 Git 冲突：${conflicts.join(", ")}`;
-    if (notify) this.callbacks.onNotice(`检测到 Git 冲突：${conflicts.join(", ")}。已停止推送，请先解决冲突。`);
-    this.setState("conflict");
-  }
-
   /** Restore only explicitly selected deleted public paths from the local Git HEAD. */
   private async restoreDeletedPublicPaths(git: GitRepository, vault: BinaryVault, paths: readonly string[]): Promise<{ restoredPaths: string[]; unavailablePaths: string[] }> {
     const requested = [...new Set(paths.map(normalizeVaultPath).filter(Boolean))].sort();
@@ -2264,201 +2031,6 @@ export class SyncCoordinator {
       restoredPaths: [...restored].sort(),
       unavailablePaths: [...unavailable].sort()
     };
-  }
-
-  private async prepareAttachments(pendingNotes: ReadonlySet<string>, pendingAssets: ReadonlySet<string>, forceFullScan = false): Promise<boolean> {
-    const vault = this.createVault();
-    const manifest = await readManifest(vault);
-    let next = manifest;
-    if (!this.settings().lazyAttachments) {
-      for (const path of pendingAssets) {
-        const normalized = normalizeVaultPath(path);
-        if (isAssetPath(normalized) && !(this.app.vault.getAbstractFileByPath(normalized) instanceof TFile) && next.files[normalized]) {
-          next = removeManifestEntry(next, normalized);
-        }
-      }
-      if (forceFullScan) {
-        for (const path of Object.keys(next.files)) {
-          if (!(this.app.vault.getAbstractFileByPath(path) instanceof TFile)) next = removeManifestEntry(next, path);
-        }
-      }
-    }
-    const discovered = await this.collectAttachmentCandidates(pendingNotes, pendingAssets, forceFullScan);
-    // Full scans are explicit normalization/recovery boundaries. Re-hash all
-    // assets there, including valid-looking hash-named files, so a same-sized
-    // external overwrite cannot escape content verification.
-    const candidates = discovered;
-    this.logger.debug("Attachment candidates selected", { count: candidates.size, fullScan: forceFullScan, pendingAssets: pendingAssets.size, pendingNotes: pendingNotes.size });
-    if (!candidates.size) {
-      const manifestMissing = !(await vault.exists(MANIFEST_PATH));
-      next = this.recordRetiredAttachments(manifest, next);
-      if (next !== manifest || manifestMissing) await writeManifest(vault, next);
-      return next !== manifest || manifestMissing;
-    }
-
-    const plans: AttachmentPlan[] = [];
-    const knownObjects = new Set(Object.values(next.files).map((entry) => `${entry.sha256}:${entry.size}`));
-    this.startProgress(forceFullScan ? "筛选待规范附件" : "检查改动附件", candidates.size, "assets");
-    for (const sourcePath of candidates) {
-      const file = this.app.vault.getAbstractFileByPath(sourcePath);
-      if (!(file instanceof TFile) || (!isAssetPath(file.path) && !pendingAssets.has(normalizeVaultPath(file.path)))) {
-        this.advanceProgress(sourcePath);
-        continue;
-      }
-      const normalizedSource = normalizeVaultPath(file.path);
-      const current = next.files[normalizedSource];
-      const namedHash = hashFromAssetPath(normalizedSource) ?? legacyHashFromAssetPath(normalizedSource);
-      const isExplicitlyDirty = pendingAssets.has(normalizedSource);
-      const trustedNamedHash = !isExplicitlyDirty
-        && namedHash
-        && current?.sha256 === namedHash
-        && current.size === file.stat.size;
-      let hash: string | undefined = trustedNamedHash ? namedHash : undefined;
-      let size = current?.size;
-      let data: ArrayBuffer | undefined;
-      if (!hash || size === undefined) {
-        const readStartedAt = Date.now();
-        size = file.stat.size;
-        this.logger.debug("Attachment hash started", { path: normalizedSource, expectedSize: size, chunked: size > VAULT_TRANSFER_CHUNK_SIZE });
-        if (size > VAULT_TRANSFER_CHUNK_SIZE) {
-          hash = await sha256VaultFile(vault, normalizedSource, size);
-        } else {
-          data = await vault.read(normalizedSource);
-          hash = await sha256Hex(data);
-          size = data.byteLength;
-        }
-        this.logger.debug("Attachment hash completed", { path: normalizedSource, size, durationMs: Date.now() - readStartedAt, hash });
-      }
-      const targetPath = assetPathForHash(hash, file.extension);
-      const objectId = `${hash}:${size}`;
-      const requiresUpload = !knownObjects.has(objectId);
-      if (requiresUpload) knownObjects.add(objectId);
-      plans.push({ sourcePath: normalizedSource, targetPath, hash, size, mime: mimeFromPath(targetPath), data, requiresUpload });
-      this.advanceProgress(normalizedSource);
-    }
-
-    const uploads = plans.filter((plan) => plan.requiresUpload);
-    if (uploads.length) {
-      const attachmentStore = createAttachmentStore(this.settings(), this.logger);
-      if (!attachmentStore.enabled()) throw new Error("公共附件对象存储配置不完整");
-      this.startProgress("上传新附件", uploads.length, "upload");
-      await runWithConcurrency(uploads, ATTACHMENT_UPLOAD_CONCURRENCY, async (plan) => {
-        const uploadStartedAt = Date.now();
-        this.logger.debug("Attachment upload started", { path: plan.sourcePath, hash: plan.hash, size: plan.size, mime: plan.mime });
-        if (plan.size > VAULT_TRANSFER_CHUNK_SIZE) {
-          await attachmentStore.ensureUploadedFromChunks(plan.hash, plan.size, plan.mime, (onChunk) => readVaultInChunks(vault, plan.sourcePath, plan.size, onChunk));
-        } else {
-          const data = plan.data ?? await vault.read(plan.sourcePath);
-          if (data.byteLength !== plan.size || await sha256Hex(data) !== plan.hash) {
-            this.logger.error("Attachment changed before upload", { path: plan.sourcePath, expectedSize: plan.size, actualSize: data.byteLength, hash: plan.hash });
-            throw new Error(`附件在同步时发生变化：${plan.sourcePath}`);
-          }
-          await attachmentStore.ensureUploaded(plan.hash, data, plan.mime);
-        }
-        this.logger.debug("Attachment upload completed", { path: plan.sourcePath, hash: plan.hash, size: plan.size, durationMs: Date.now() - uploadStartedAt });
-        this.advanceProgress(plan.sourcePath);
-      });
-    }
-
-    const renames = new Map<string, string>();
-    for (const plan of plans) {
-      if (plan.sourcePath !== plan.targetPath) {
-        const source = this.app.vault.getAbstractFileByPath(plan.sourcePath);
-        if (!(source instanceof TFile)) continue;
-        const destination = this.app.vault.getAbstractFileByPath(plan.targetPath);
-        this.internalAssetWrites.add(plan.sourcePath);
-        this.internalAssetWrites.add(plan.targetPath);
-        try {
-          if (destination instanceof TFile) {
-            const destinationHash = await sha256Hex(await vault.read(plan.targetPath));
-            if (destinationHash !== plan.hash) throw new Error(`哈希附件路径已被不同内容占用：${plan.targetPath}`);
-            await this.app.fileManager.trashFile(source);
-          } else if (destination) {
-            throw new Error(`哈希附件路径无法使用：${plan.targetPath}`);
-          } else {
-            // Links are updated in one batched pass below, independent of user preferences.
-            await this.app.vault.rename(source, plan.targetPath);
-          }
-        } finally {
-          this.internalAssetWrites.delete(plan.sourcePath);
-          this.internalAssetWrites.delete(plan.targetPath);
-        }
-        renames.set(plan.sourcePath, plan.targetPath);
-        next = removeManifestEntry(next, plan.sourcePath);
-      }
-      const previous = next.files[plan.targetPath];
-      if (!previous || previous.sha256 !== plan.hash || previous.size !== plan.size || previous.mime !== plan.mime) {
-        next = updateManifestEntry(next, plan.targetPath, this.manifestEntry(plan));
-      }
-    }
-    const linksChanged = await this.rewriteLinksForRenames(renames);
-    next = this.recordRetiredAttachments(manifest, next);
-    const manifestChanged = JSON.stringify(next) !== JSON.stringify(manifest);
-    if (manifestChanged) await writeManifest(vault, next);
-    return manifestChanged || linksChanged;
-  }
-
-  /** Update shared object tombstones after the last live reference is removed. */
-  private recordRetiredAttachments(before: AssetManifest, after: AssetManifest, preserveRemoteRetirements = false): AssetManifest {
-    const referencedBefore = new Set(Object.values(before.files).map(assetObjectId));
-    const referencedAfter = new Set(Object.values(after.files).map(assetObjectId));
-    const now = new Date().toISOString();
-    const retired = { ...after.retired };
-    // A live reference revives the object and cancels any prior retirement.
-    for (const id of referencedAfter) delete retired[id];
-    // If an object had been revived and is deleted again, it receives a new
-    // full recovery window rather than inheriting an old tombstone timestamp.
-    for (const id of referencedBefore) {
-      if (!referencedAfter.has(id) && !(preserveRemoteRetirements && after.retired[id])) delete retired[id];
-    }
-    for (const entry of Object.values(before.files)) {
-      const id = assetObjectId(entry);
-      if (!referencedAfter.has(id) && !(preserveRemoteRetirements && retired[id])) {
-        retired[id] = { sha256: entry.sha256, size: entry.size, markedAt: now };
-      }
-    }
-    const sorted = Object.fromEntries(Object.entries(retired).sort(([left], [right]) => left.localeCompare(right)));
-    if (JSON.stringify(sorted) === JSON.stringify(after.retired)) return after;
-    return { version: after.version, files: after.files, retired: sorted };
-  }
-
-  private async collectExpiredAttachmentRetention(vault: BinaryVault): Promise<void> {
-    const manifest = await readManifest(vault);
-    const records = Object.values(manifest.retired);
-    if (!records.length) return;
-    const referenced = new Set(Object.values(manifest.files).map(assetObjectId));
-    const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
-    const expired = records.filter((entry) => Date.parse(entry.markedAt) <= cutoff && !referenced.has(assetObjectId(entry)));
-    if (!expired.length) return;
-    const store = createAttachmentStore(this.settings(), this.logger);
-    for (const entry of expired) await store.removeObject(entry.sha256);
-    const retired = { ...manifest.retired };
-    for (const entry of expired) delete retired[assetObjectId(entry)];
-    await writeManifest(vault, { version: manifest.version, files: manifest.files, retired });
-    const git = this.createRepository(vault);
-    await git.stageManagedEventPath(MANIFEST_PATH);
-    this.hasPublicStagedChanges = true;
-    // Persist the completed collection so every device stops considering this
-    // object eligible for another cleanup request.
-    this.logger.debug("Expired public attachment retention records collected", { count: expired.length });
-  }
-
-  private async collectAttachmentCandidates(pendingNotes: ReadonlySet<string>, pendingAssets: ReadonlySet<string>, fullScan: boolean): Promise<Set<string>> {
-    const candidates = new Set([...pendingAssets].map(normalizeVaultPath));
-    if (fullScan) {
-      for (const file of this.app.vault.getFiles()) if (isAssetPath(file.path)) candidates.add(normalizeVaultPath(file.path));
-    }
-    const notes = [...pendingNotes]
-      .map((path) => this.app.vault.getAbstractFileByPath(path))
-      .filter((file): file is TFile => file instanceof TFile && file.extension === "md");
-    if (!notes.length) return candidates;
-    this.startProgress("检查改动笔记", notes.length, "notes");
-    for (const file of notes) {
-      const content = await this.app.vault.read(file);
-      for (const path of collectMarkdownReferences(content, file.path)) candidates.add(path);
-      this.advanceProgress(file.path);
-    }
-    return candidates;
   }
 
   async savePastedImages(images: readonly File[], sourceFile: TFile): Promise<string[]> {
@@ -2684,12 +2256,12 @@ export class SyncCoordinator {
         const entry = manifest.files[path];
         if (!entry) continue;
         const stat = await vault.stat(path);
-        if (stat?.type !== "file" || stat.size !== entry.size || await this.hashLocalAttachment(vault, path, stat.size) !== entry.sha256) targets.add(path);
+        if (stat?.type !== "file" || stat.size !== entry.size || await this.attachments.hashLocalAttachment(vault, path, stat.size) !== entry.sha256) targets.add(path);
       }
       if (targets.size) {
         await this.materializeRemoteAttachments(createEmptyManifest(), manifest, { targetPaths: targets, verifyLocalBytes: true });
         for (const path of targets) {
-          const issue = this.remoteAttachmentIssues.get(path);
+          const issue = this.attachments.remoteAttachmentIssues.get(path);
           if (issue || (await vault.stat(path))?.type !== "file") throw new Error(`附件未下载完成：${issue ?? path}`);
         }
         this.assertStableNoteMove(file, currentPath, moveRevision);
@@ -2850,17 +2422,6 @@ export class SyncCoordinator {
     this.schedulePrivateSync();
   }
 
-  private manifestEntry(plan: AttachmentPlan): AssetManifestEntry {
-    return {
-      sha256: plan.hash,
-      size: plan.size,
-      mime: plan.mime,
-      uploadedAt: new Date().toISOString(),
-      uploadedBy: this.settings().gitUsername.trim() || "unknown",
-      ...(this.settings().installationId ? { uploadedFrom: this.settings().installationId } : {})
-    };
-  }
-
   private async rewriteLinksForRenames(renames: ReadonlyMap<string, string>): Promise<boolean> {
     if (!renames.size) return false;
     const markdownFiles = this.app.vault.getMarkdownFiles();
@@ -2896,296 +2457,6 @@ export class SyncCoordinator {
     if (!missing.size || !this.isStableNoteMove(file, to, revision) || repairMovedAttachmentLinks(content, from, to, missing) === content) return;
     await this.app.vault.process(file, (current) => this.isStableNoteMove(file, to, revision)
       ? repairMovedAttachmentLinks(current, from, to, missing) : current);
-  }
-
-  /** Fetch only the requested cover or book; browsing never prefetches ebooks. */
-  async ensurePublicAsset(path: string): Promise<void> {
-    if (!isAssetPath(path) || normalizeVaultPath(path) !== path) return;
-    await this.runExclusive(async () => {
-      const vault = this.createVault();
-      if (await vault.exists(path)) return;
-      const manifest = await readManifest(vault);
-      if (!manifest.files[path]) throw new Error(`未找到附件：${path}`);
-      try {
-        await this.materializeRemoteAttachments(createEmptyManifest(), manifest, { targetPaths: new Set([path]), deferRetryableFailures: true });
-        if (!(await vault.exists(path))) throw new Error(this.remoteAttachmentIssues.get(path) ?? `附件不可用：${path}`);
-      } finally {
-        this.progress = undefined;
-        this.callbacks.onSnapshot(this.snapshot());
-      }
-    });
-  }
-
-  async ensureAttachmentsForFile(file: TFile): Promise<void> {
-    if (file.extension !== "md") return;
-    await this.runExclusive(() => this.ensureActiveNoteAttachments(file)).catch((error: unknown) => {
-      this.logger.warn("On-demand attachment download failed", { path: file.path, error: String(error) });
-    });
-  }
-
-  private async ensureActiveNoteAttachments(file: TFile): Promise<void> {
-    const vault = this.createVault();
-    const manifest = await readManifest(vault);
-    if (!Object.keys(manifest.files).length) return;
-    const sourcePath = file.path;
-    const content = await this.app.vault.cachedRead(file);
-    if (file.path !== sourcePath) return;
-    const resolve = (target: string) => this.app.metadataCache?.getFirstLinkpathDest?.(target, sourcePath)?.path;
-    const references = (text: string) => collectManifestAttachmentReferences(text, sourcePath, (path) => path in manifest.files,
-      (target, path) => !resolve(target) || resolve(target) === path, resolve);
-    const deferred = this.settings().lazyAttachments ? metadataOnlyEbook(content, sourcePath, resolve, references) : undefined;
-    const needed = new Set<string>();
-    for (const path of references(content)) if (path !== deferred && (await vault.stat(path))?.type !== "file") needed.add(path);
-    if (!needed.size) return;
-    try {
-      await this.materializeRemoteAttachments(createEmptyManifest(), manifest, { targetPaths: needed, deferRetryableFailures: true });
-    } finally {
-      this.progress = undefined;
-      this.callbacks.onSnapshot(this.snapshot());
-    }
-  }
-
-  private hashLocalAttachment(vault: BinaryVault, path: string, size: number): Promise<string> {
-    return size > S3_CHUNKED_DOWNLOAD_THRESHOLD ? sha256VaultFile(vault, path, size) : vault.read(path).then(sha256Hex);
-  }
-
-  async downloadAllAttachments(): Promise<void> {
-    await this.runExclusive(async () => {
-      const manifest = await readManifest(this.createVault());
-      try {
-        await this.materializeRemoteAttachments(createEmptyManifest(), manifest, {
-          deferRetryableFailures: true
-        });
-      } finally {
-        this.progress = undefined;
-        this.callbacks.onSnapshot(this.snapshot());
-      }
-    });
-  }
-
-  private async materializeRemoteAttachments(before: AssetManifest, after: AssetManifest, options: AttachmentMaterializationOptions = {}): Promise<void> {
-    this.pruneRemoteAttachmentIssues(after);
-    const targetPaths = options.targetPaths;
-    const entries = Object.entries(after.files).filter(([path, entry]) => {
-      if (targetPaths && !targetPaths.has(path)) return false;
-      const previous = before.files[path];
-      const localFileExists = isVaultFile(this.app.vault.getAbstractFileByPath(path));
-      return this.remoteAttachmentIssues.has(path) || shouldMaterializeRemoteAttachment(previous, entry, localFileExists);
-    });
-    if (!entries.length) {
-      this.logger.debug("Remote attachment materialization skipped", { candidates: 0 });
-      return;
-    }
-    const vault = this.createVault();
-    const attachmentStore = createAttachmentStore(this.settings(), this.logger);
-    if (!attachmentStore.enabled()) throw new Error("公共附件对象存储配置不完整");
-    const username = this.settings().gitUsername.trim() || "unknown";
-    const installationId = this.settings().installationId;
-    const startedAt = Date.now();
-    const candidateBytes = entries.reduce((total, [, entry]) => total + entry.size, 0);
-    const retryDelays = options.retryDelaysMs ?? FULL_IMPORT_ATTACHMENT_RETRY_DELAYS_MS;
-    let downloaded = 0;
-    let downloadedBytes = 0;
-    let alreadyPresent = 0;
-    let protectedLocal = 0;
-    let deferredFailures = 0;
-    let retryRound = 0;
-    let pending = entries;
-    const distinct403Objects = new Set<string>();
-    this.logger.debug("Remote attachment materialization planned", {
-      candidates: entries.length,
-      candidateBytes,
-      deferredRetries: options.deferRetryableFailures === true
-    });
-    this.startProgress("下载远端附件", entries.length, "download");
-
-    const materializeOne = async (path: string, entry: AssetManifestEntry): Promise<void> => {
-      const localStat = await vault.stat(path);
-      const localHashNameMatches = hashFromAssetPath(path) === entry.sha256 && localStat?.type === "file" && localStat.size === entry.size;
-      let matches = !options.verifyLocalBytes && localHashNameMatches;
-      if (!matches && localStat?.type === "file" && localStat.size === entry.size
-        && (options.verifyLocalBytes || entry.size <= S3_CHUNKED_DOWNLOAD_THRESHOLD)) {
-        matches = await this.hashLocalAttachment(vault, path, localStat.size) === entry.sha256;
-      }
-      if (matches) {
-        alreadyPresent += 1;
-        this.remoteAttachmentIssues.delete(path);
-        return;
-      }
-      if (shouldProtectMismatchedLocalAttachment(localStat?.type === "file", entry.uploadedBy, entry.uploadedFrom, installationId, username)) {
-        protectedLocal += 1;
-        this.remoteAttachmentIssues.set(path, `本地附件与远端清单不一致，已保留本地文件：${path}`);
-        this.logger.warn("Local attachment differs from same-user manifest entry", { path, hash: entry.sha256 });
-        return;
-      }
-      const verifyDestination = async () => {
-        if (!options.verifyLocalBytes) return;
-        const current = await vault.stat(path);
-        if (current?.type === "folder" || current?.type !== localStat?.type || current?.size !== localStat?.size || current?.mtime !== localStat?.mtime) {
-          throw new Error(`附件路径在下载期间发生变化：${path}，请重试。`);
-        }
-      };
-      const downloadStartedAt = Date.now();
-      this.logger.debug("Attachment download started", { path, hash: entry.sha256, expectedSize: entry.size });
-      if (entry.size > S3_CHUNKED_DOWNLOAD_THRESHOLD) {
-        const temporaryPath = `${this.app.vault.configDir}/plugins/team-core/.downloads/${entry.sha256}.part`;
-        if (await vault.exists(temporaryPath)) await vault.remove(temporaryPath);
-        this.internalAssetWrites.add(path);
-        try {
-          await attachmentStore.downloadInChunks(entry.sha256, entry.size, (chunk) => vault.append(temporaryPath, chunk));
-          this.logger.debug("Attachment Vault write started", { path, size: entry.size });
-          // Unlike write(), rename() does not create parents. A cold vault may
-          // not have an assets directory yet when its first download is chunked.
-          await vault.mkdir(path.slice(0, path.lastIndexOf("/")));
-          await verifyDestination();
-          if (options.verifyLocalBytes && localStat?.type === "file") {
-            // Obsidian's adapter will not rename over an existing file. Keep
-            // the old bytes until the verified replacement is in place.
-            const backup = `${temporaryPath}.${crypto.randomUUID()}.backup`;
-            await vault.rename(path, backup);
-            this.internalAssetWrites.add(path);
-            try {
-              await vault.rename(temporaryPath, path);
-            } catch (error) {
-              try { await vault.rename(backup, path); } catch {
-                throw new Error(`附件替换失败，原文件保留在：${backup}；${String(error)}`);
-              }
-              throw error;
-            }
-            await vault.remove(backup);
-          } else await vault.rename(temporaryPath, path);
-          this.rememberSettledRemoteAttachmentWrite(path, entry);
-        } finally {
-          this.internalAssetWrites.delete(path);
-          if (await vault.exists(temporaryPath)) await vault.remove(temporaryPath);
-        }
-        this.logger.debug("Attachment Vault write completed", { path, size: entry.size, durationMs: Date.now() - downloadStartedAt });
-        this.logger.debug("Attachment download completed", { path, hash: entry.sha256, size: entry.size, durationMs: Date.now() - downloadStartedAt });
-      } else {
-        const data = await attachmentStore.download(entry.sha256);
-        if (data.byteLength !== entry.size) throw new Error(`附件大小校验失败：${path}`);
-        await verifyDestination();
-        this.logger.debug("Attachment Vault write started", { path, size: data.byteLength });
-        this.internalAssetWrites.add(path);
-        try {
-          await vault.write(path, data);
-          this.rememberSettledRemoteAttachmentWrite(path, entry);
-        } finally {
-          this.internalAssetWrites.delete(path);
-        }
-        this.logger.debug("Attachment Vault write completed", { path, size: data.byteLength, durationMs: Date.now() - downloadStartedAt });
-        this.logger.debug("Attachment download completed", { path, hash: entry.sha256, size: data.byteLength, durationMs: Date.now() - downloadStartedAt });
-      }
-      downloaded += 1;
-      downloadedBytes += entry.size;
-      this.remoteAttachmentIssues.delete(path);
-    };
-
-    while (pending.length) {
-      const deferred: DeferredAttachmentDownload[] = [];
-      const state: { abortError: Error | null } = { abortError: null };
-      const runOne = async ([path, entry]: [string, AssetManifestEntry]): Promise<void> => {
-        if (state.abortError) return;
-        try {
-          await materializeOne(path, entry);
-          this.advanceProgress(path);
-        } catch (error) {
-          if (error instanceof S3NotFoundError) {
-            this.remoteAttachmentIssues.set(path, `远端附件对象暂不可用：${path}（${entry.sha256}）`);
-            this.logger.warn("Remote attachment object is missing", { path, hash: entry.sha256 });
-            this.advanceProgress(path);
-            return;
-          }
-          if (!options.deferRetryableFailures || !this.isRetryableAttachmentDownloadError(error)) {
-            this.logger.error("Attachment download failed", { path, hash: entry.sha256, error: String(error) });
-            state.abortError ??= error instanceof Error ? error : new Error(String(error));
-            return;
-          }
-          deferred.push({ path, entry, error });
-          deferredFailures += 1;
-          if (error instanceof S3HttpError && error.status === 403) {
-            distinct403Objects.add(entry.sha256);
-            if (distinct403Objects.size >= FULL_IMPORT_MAX_DISTINCT_403) {
-              state.abortError ??= new Error(`对象存储连续拒绝读取 ${distinct403Objects.size} 个不同附件（HTTP 403）；已停止导入，请检查附件存储访问配置后重试。`);
-              return;
-            }
-          }
-          this.logger.warn("Attachment download deferred", {
-            path,
-            hash: entry.sha256,
-            attempt: retryRound + 1,
-            error: String(error),
-            status: error instanceof S3HttpError ? error.status : undefined,
-            serviceCode: error instanceof S3HttpError ? error.serviceCode : undefined,
-            requestId: error instanceof S3HttpError ? error.requestId : undefined
-          });
-        }
-        if (Platform?.isMobile) await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
-      };
-
-      const regularPending = pending.filter(([, entry]) => entry.size <= S3_CHUNKED_DOWNLOAD_THRESHOLD);
-      const largePending = pending.filter(([, entry]) => entry.size > S3_CHUNKED_DOWNLOAD_THRESHOLD);
-      await runWithConcurrency(regularPending, ATTACHMENT_UPLOAD_CONCURRENCY, runOne);
-      for (const item of largePending) {
-        if (state.abortError) break;
-        await runOne(item);
-      }
-      if (state.abortError) throw state.abortError;
-      if (!deferred.length) break;
-      if (retryRound >= retryDelays.length) {
-        for (const { path, entry, error } of deferred) {
-          this.remoteAttachmentIssues.set(path, `远端附件下载暂未完成：${path}（${entry.sha256}；已重试 ${retryRound} 次）`);
-          this.logger.error("Attachment download retries exhausted", { path, hash: entry.sha256, attempts: retryRound + 1, error: String(error) });
-          this.advanceProgress(path);
-        }
-        break;
-      }
-      const delayMs = retryDelays[retryRound];
-      retryRound += 1;
-      this.updateProgress("等待重试远端附件", this.progress?.current ?? 0, entries.length, `${deferred.length} 个附件将在 ${Math.ceil(delayMs / 1000)} 秒后重试`);
-      this.logger.debug("Attachment retry round scheduled", { round: retryRound, delayMs, deferred: deferred.length });
-      await new Promise<void>((resolve) => window.setTimeout(resolve, delayMs));
-      this.updateProgress("下载远端附件", this.progress?.current ?? 0, entries.length, `第 ${retryRound + 1} 轮`);
-      pending = deferred.map(({ path, entry }) => [path, entry]);
-    }
-    this.logger.debug("Remote attachment materialization completed", {
-      durationMs: Date.now() - startedAt,
-      candidates: entries.length,
-      candidateBytes,
-      downloaded,
-      downloadedBytes,
-      alreadyPresent,
-      protectedLocal,
-      deferredFailures,
-      retryRounds: retryRound,
-      unresolved: this.remoteAttachmentIssues.size
-    });
-  }
-
-  private isRetryableAttachmentDownloadError(error: unknown): boolean {
-    if (error instanceof S3HttpError) return [403, 408, 429, 500, 502, 503, 504].includes(error.status);
-    if (error instanceof S3NotFoundError) return false;
-    return this.isOffline(error);
-  }
-
-  /** Git may be up to date while attachment bytes are still temporarily unavailable. */
-  private pruneRemoteAttachmentIssues(manifest: AssetManifest): void {
-    for (const path of this.remoteAttachmentIssues.keys()) {
-      if (!manifest.files[path]) this.remoteAttachmentIssues.delete(path);
-    }
-  }
-
-  /** Git may be up to date while attachment bytes are still temporarily unavailable. */
-  private finishRemoteAttachmentState(): boolean {
-    if (!this.remoteAttachmentIssues.size) {
-      this.lastError = "";
-      return true;
-    }
-    const [path, message] = [...this.remoteAttachmentIssues.entries()].sort(([left], [right]) => left.localeCompare(right))[0];
-    this.lastError = `${message}。将在下次同步重试；请确认上传该附件的设备或对象存储仍可访问。`;
-    this.logger.error("Remote attachment materialization incomplete", { path, issues: this.remoteAttachmentIssues.size });
-    this.setState("error");
-    return false;
   }
 
   private beginSync(operation: SyncOperation, phase: string): void {

@@ -83,6 +83,11 @@ export interface TeamCoreSettings {
   lazyAttachments: boolean;
   /** Enable local-only loopback MCP server (127.0.0.1) for external AI agents on desktop. */
   aiBridgeEnabled: boolean;
+  editorParagraphSpacing: "default" | "comfortable" | "relaxed";
+  aiClientMode: "mcp" | "cli";
+  aiCliProvider: "claude" | "opencode" | "codex" | "custom";
+  aiCliCommand: string;
+  aiCliExtraArgs: string;
   /** Allow external AI agents to perform write actions (author updates, private note edits, sync). */
   aiBridgeAllowWrite: boolean;
   /** Allow external AI agents to access and manage notes under the private folder. */
@@ -138,6 +143,11 @@ export const DEFAULT_SETTINGS: TeamCoreSettings = {
   publicSyncTransaction: undefined,
   lazyAttachments: true,
   aiBridgeEnabled: true,
+  editorParagraphSpacing: "comfortable",
+  aiClientMode: "mcp",
+  aiCliProvider: "claude",
+  aiCliCommand: "",
+  aiCliExtraArgs: "",
   aiBridgeAllowWrite: true,
   aiBridgeAllowPrivateNotes: true,
   remoteConfigUrl: "",

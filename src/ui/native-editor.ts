@@ -1,4 +1,4 @@
-import type { App, Component, Editor, TFile } from "obsidian";
+import { MarkdownView, type App, type Component, type Editor, type TFile } from "obsidian";
 
 export interface NativeMarkdownEditorInstance extends Component {
   editor?: Editor;
@@ -63,6 +63,23 @@ export function isNativeSuggestOpen(): boolean {
   return el.offsetParent !== null && el.getBoundingClientRect().height > 0;
 }
 
+function isLiveActiveEditor(candidate: unknown, app: App): boolean {
+  if (!candidate || typeof candidate !== "object") return false;
+  const view = candidate as {
+    containerEl?: HTMLElement;
+    editor?: Editor;
+    editMode?: { _loaded?: boolean } | null;
+    destroyed?: boolean;
+  };
+  if (view.destroyed) return false;
+  if (view.containerEl && !view.containerEl.isConnected) return false;
+  if (view.editMode && view.editMode._loaded === false) return false;
+  if (typeof MarkdownView === "function" && candidate instanceof MarkdownView) {
+    return app.workspace.getLeavesOfType("markdown").some((leaf) => leaf.view === candidate);
+  }
+  return Boolean(view.editor);
+}
+
 export function mountNativeMarkdownEditor(
   app: App,
   hostEl: HTMLElement,
@@ -75,15 +92,20 @@ export function mountNativeMarkdownEditor(
   if (!NativeEditorCtor) return null;
 
   let instance: NativeMarkdownEditorInstance | null = null;
+  let destroyed = false;
   const sourceFile = options.sourceFile;
   const controller: Record<string, unknown> = {
     app,
+    containerEl: hostEl,
     showSearch: () => {},
     toggleMode: () => {},
     onMarkdownScroll: () => {},
     getMode: () => "source",
     scroll: 0,
     editMode: null,
+    get destroyed() { return destroyed; },
+    // Obsidian reads the event owner's editor during the final selection change
+    // on blur, even after unload. Only the public handle is invalidated below.
     get editor() { return instance?.editor; },
     get file() { return sourceFile; },
     get path() { return sourceFile?.path ?? ""; }
@@ -95,17 +117,55 @@ export function mountNativeMarkdownEditor(
   instance.set(options.initialValue);
 
   const workspaceWithActive = app.workspace as unknown as { activeEditor?: unknown };
-  const prevActiveEditor = workspaceWithActive.activeEditor;
-  workspaceWithActive.activeEditor = controller;
+  let savedActiveEditor: unknown = null;
 
-  let destroyed = false;
+  const claimActiveEditor = (): void => {
+    if (destroyed) return;
+    if (workspaceWithActive.activeEditor !== controller) {
+      savedActiveEditor = isLiveActiveEditor(workspaceWithActive.activeEditor, app)
+        ? workspaceWithActive.activeEditor
+        : null;
+      workspaceWithActive.activeEditor = controller;
+    }
+  };
+
+  const releaseActiveEditor = (): void => {
+    if (workspaceWithActive.activeEditor !== controller) return;
+    // Obsidian 1.15 ignores MarkdownView assignments. Clearing the override lets
+    // the getter follow the current leaf, even if it changed while we had focus.
+    const saved = savedActiveEditor;
+    savedActiveEditor = null;
+    workspaceWithActive.activeEditor = saved && !(typeof MarkdownView === "function" && saved instanceof MarkdownView)
+      && isLiveActiveEditor(saved, app) ? saved : null;
+  };
+
+  const onFocusIn = (): void => {
+    claimActiveEditor();
+  };
+
+  const onFocusOut = (event: FocusEvent): void => {
+    const next = event.relatedTarget as (Node & { closest?: (selector: string) => Element | null }) | null;
+    if (next && typeof next.nodeType === "number") {
+      if (hostEl.contains(next)) return;
+      if (typeof next.closest === "function" && next.closest(".suggestion-container")) return;
+    } else if (isNativeSuggestOpen()) {
+      return;
+    }
+    releaseActiveEditor();
+  };
+
+  hostEl.addEventListener("focusin", onFocusIn);
+  hostEl.addEventListener("focusout", onFocusOut);
+
   return {
     instance,
-    get editor() { return instance?.editor; },
+    get editor() { return destroyed ? undefined : instance?.editor; },
     getValue(): string {
       return instance?.editor?.getValue() ?? instance?.get() ?? "";
     },
     focus(): void {
+      if (destroyed) return;
+      claimActiveEditor();
       hostEl.querySelector<HTMLElement>(".cm-content")?.focus({ preventScroll: true });
       instance?.cm?.focus();
       instance?.editor?.focus();
@@ -113,9 +173,10 @@ export function mountNativeMarkdownEditor(
     destroy(): void {
       if (destroyed) return;
       destroyed = true;
-      if (workspaceWithActive.activeEditor === controller) {
-        workspaceWithActive.activeEditor = prevActiveEditor;
-      }
+      hostEl.removeEventListener("focusin", onFocusIn);
+      hostEl.removeEventListener("focusout", onFocusOut);
+      releaseActiveEditor();
+      savedActiveEditor = null;
       try { instance?.unload(); } catch { /* ignore */ }
     }
   };

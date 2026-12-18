@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { timedBook,verifyReopen } from './e2e/book-speed.mjs';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, readdirSync, unlinkSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { createServer } from 'node:http';
 import { parseArgs } from 'node:util';
 import { createDesktop, createReport, desktopOptions, listenLocal, pluginDir, until } from './e2e/desktop.mjs';
@@ -31,6 +32,8 @@ const exists=path=>existsSync(desktop.path(path));
 try {
   const endpoint=await listenLocal(server);
   desktop.put('Start.md','# Start'); desktop.put(card,front); desktop.put(peer,teammate);
+  const paper='论文/潮汐研究.pdf';
+  desktop.put(paper,pdf);
   desktop.put('Reading.md','---\nkanban-plugin: board\n---\n\n## 在读\n\n- [ ] [[书库/《潮汐观察》]]\n');
   desktop.json('.team/assets-manifest.json',{version:1,files:{[asset]:{sha256:hash,size:pdf.length,mime:'application/pdf',uploadedAt:new Date().toISOString(),uploadedBy:'Bob'}},retired:{}});
   const {evaluate,send}=await desktop.start({aiBridgeEnabled:false,gitUsername:'Alice',lazyAttachments:true,attachmentStorageProvider:'webdav',attachmentWebdavUrl:`${endpoint}/`});
@@ -39,6 +42,19 @@ try {
   const wait=(expr,label)=>until(()=>evaluate(expr),label,9000);
   const click=async s=>{await wait(`!!${q(s)}?.getClientRects().length`,s);await evaluate(`${q(s)}.click()`);};
   const btn=name=>click(`.tc-reader button[aria-label="${name}"]`);
+  const copied=async trigger=>{
+    await evaluate(`(()=>{
+      const clipboard=navigator.clipboard, prior=Object.getOwnPropertyDescriptor(clipboard,'writeText');
+      const writes=[];
+      Object.defineProperty(clipboard,'writeText',{configurable:true,value:async text=>{writes.push(text)}});
+      window.finishCopy=()=>{if(prior) Object.defineProperty(clipboard,'writeText',prior);else delete clipboard.writeText;
+        delete window.finishCopy;return writes};
+    })()`);
+    let writes;
+    try { await trigger(); } finally { writes=await evaluate('window.finishCopy()'); }
+    assert.equal(writes.length,1);
+    return writes[0];
+  };
   const page=n=>q(`.tc-pdf-page[data-page="${n}"]`);
   const ready=n=>wait(`(()=>{const page=${page(n)};if(!page?.dataset.ready || !${status}.textContent.startsWith('${n} / 12'))return false;
     const layer=page.querySelector('.tc-pdf-text');return !!layer && Math.abs(layer.getBoundingClientRect().width-layer.parentElement.getBoundingClientRect().width)<2})()`,`page ${n}`);
@@ -47,10 +63,10 @@ try {
   const evidence=async()=>({requests,notices:await desktop.notices(),view:await evaluate(`({type:app.workspace.activeLeaf.view.getViewType(),status:${status}?.textContent,viewport:${v}?.innerHTML.slice(0,850),drawer:${d}?.textContent,canvases:document.querySelectorAll('.tc-pdf-page canvas').length})`)});
   const run=async(name,test)=>{await report.test(name,test,evidence);if(!report.data.cases.at(-1).pass){await desktop.screenshot('pdf-failure');throw new Error(`Prerequisite failed: ${name}`);}};
   const line=words=>`[...${page(2)}.querySelectorAll('.tc-pdf-text span')].find(s=>s.textContent.startsWith('${words}'))`;
-  const select=async (words,ai=false)=>{
+  const select=async (words,ai=false,light=false)=>{
     await evaluate(`(()=>{const t=${line(words)}.firstChild,r=document.createRange();r.setStart(t,0);r.setEnd(t,t.length);getSelection().removeAllRanges();getSelection().addRange(r)})()`);
     await wait(`!${q('.tc-selection')}.hidden`,'text selection');
-    assert.equal(await evaluate(`${q('.tc-selection')}.querySelectorAll('button').length`),ai?7:6);
+    assert.equal(await evaluate(`${q('.tc-selection')}.querySelectorAll('button').length`),light?2:ai?7:6);
   };
   const save=async text=>{
     await wait(`!!${d}.querySelector('.cm-content')`,'thought form');
@@ -62,7 +78,7 @@ try {
     const error=await evaluate(`(()=>{const t=${line('The tide')},r=document.createRange();r.selectNodeContents(t);const a=r.getBoundingClientRect(),b=${q('.tc-pdf-mark.tc-ink-green')}.getBoundingClientRect();return Math.max(...['left','top','right','bottom'].map(k=>Math.abs(a[k]-b[k])))})()`);
     assert.ok(error<3,`text mark offset ${error}px`);return error;
   };
-  const progress=()=>JSON.parse(read(`${pluginDir}/data.json`)).readingProgress?.[asset];
+  const progress=()=>JSON.parse(read(`${pluginDir}/local-state.json`)).readingProgress?.[asset];
   await run('lazy-download-range-reader-and-outline',async()=>{
     await evaluate('app.workspace.leftSplit.collapse();app.workspace.rightSplit.collapse()');
     await command('open-bookshelf');const target=`.tc-book[data-path="${card}"] .tc-book-title`;
@@ -211,7 +227,7 @@ try {
       const bytes=readFileSync(png), digest=createHash('sha256').update(bytes).digest('hex');
       assert.equal(png.replaceAll('\\','/'),desktop.path(`${pluginDir}/ai-clips/${digest}.png`).replaceAll('\\','/'));
       assert.equal(bytes.toString('hex',0,8),'89504e470d0a1a0a');
-      await reply(crop,'这是对扫描图的解读。');await action('存为批注');
+      await reply(crop,'这是对扫描图的解读。','none');await action('存为批注');
       await wait(`!${q('.tc-book-ai')}`,'saved crop');
       await wait(`!${d}.hidden && ${d}.querySelector('.cm-content')?.textContent==='尚未保存的个人想法'`,'unsent thought restored');
       await btn('关闭批注');
@@ -222,7 +238,7 @@ try {
       await btn('上一页');await ready(2);await select('The tide',true);await click('.tc-selection .tc-ask-ai');
       const text=await ask('解释潮汐。');
       assert.equal(text.path,card);assert.equal(text.book.page,2);assert.match(text.book.quote,/^The tide/);assert.equal(text.book.imagePath,undefined);
-      await reply(text,'海面周期性升降。');await action('存为批注');
+      await reply(text,'海面周期性升降。','none');await action('存为批注');
       await wait(`!${q('.tc-book-ai')}`,'saved text');
       assert.ok(read(priv).includes('海面周期性升降。'));assert.equal(read(peer),teammate);
       report.data.bookAi={clipSha256:digest,cleaned:true,quote:text.book.quote};
@@ -248,6 +264,126 @@ try {
       assert.equal(await evaluate(`${q('.tc-reader [aria-label="下一页"]')}.disabled`),true);
     } finally {await send('Emulation.clearDeviceMetricsOverride');}
     await btn('关闭阅读');
+  });
+  await run('standalone-pdf-citation-split-and-collect',async()=>{
+    const state=()=>evaluate('app.workspace.activeLeaf.getViewState().state');
+    const newCard='书库/《潮汐研究》.md';
+    await open(paper);
+    await command('open-pdf-reader');await ready(1);
+    assert.equal((await state()).card,'');assert.ok(!exists(newCard));
+    assert.ok(await evaluate(`!!${q('.tc-reader.is-standalone')} && !${q('.tc-book-only')}.getClientRects().length`));
+    await btn('下一页');await ready(2);
+    await btn('关闭阅读');await wait(`!${v}`,'standalone closed');
+    await open(paper);await command('open-pdf-reader');await ready(2);
+    await withBookAi(desktop,{evaluate,send,wait},async({action,ask,reply})=>{
+      await select('The tide',true,true);
+      const link=`[[${paper}#page=2]]`;
+      const selection=await evaluate('getSelection().toString()');
+      assert.equal(await copied(()=>btn('复制引用')),selection.trimEnd()+'\n\n'+link);
+      await wait(`${q('.tc-selection')}.hidden`,'selection cleared');
+      await select('The tide',true,true);await click('.tc-selection .tc-ask-ai');
+      const question=await ask('请概括这一句。');
+      assert.equal(question.path,paper);assert.equal(question.book.title,'潮汐研究.pdf');assert.equal(question.book.page,2);
+      const message='潮水周期性地涌回海湾。';
+      await reply(question,message,'none');
+      await desktop.screenshot('desktop-v031-standalone-pdf');
+      assert.equal(await copied(()=>action('复制（带页码引用）')),message+'\n\n'+link);
+      await action('插入到分屏笔记');assert.ok(await evaluate(`!!${q('.tc-book-ai')}`));
+      assert.ok((await desktop.notices()).some(s=>s.includes('可编辑的 Markdown 笔记')));
+      await evaluate(`(async()=>{const reader=app.workspace.activeLeaf;const leaf=app.workspace.getLeaf('split','vertical');await leaf.openFile(app.vault.getFileByPath('Start.md'),{state:{mode:'source'}});app.workspace.setActiveLeaf(reader);return true})()`);
+      await wait(`!!${q('.workspace-leaf-content[data-type=markdown] .cm-content')} && !!${q('.tc-book-ai')}`,'split editor');
+      await action('插入到分屏笔记');
+      await wait(`!${q('.tc-book-ai')}`,'inserted in split');
+      await until(()=>read('Start.md').includes(message+'\n\n'+link),'split note saved');
+      assert.ok(!exists(newCard));
+      await btn('收录到书架');await wait(`!${q('.tc-reader.is-standalone')} && !!${q('.tc-book-only')}.getClientRects().length`,'full reader');
+      assert.ok(read(newCard).includes(`[[${paper}]]`));await ready(2);
+      report.data.standalone={path:question.path,link,card:(await state()).card};
+      await btn('关闭阅读');
+    });
+  });
+  await run('external-pdf-protocol-resume-ai-and-collect',async()=>{
+    const name='临时潮汐 # & %23 (1).pdf',path=join(dirname(desktop.vault),name);
+    writeFileSync(path,pdf,{flag:'wx'});
+    const files=()=>readdirSync(desktop.vault,{recursive:true,withFileTypes:true}).filter(e=>e.isFile()).map(e=>join(e.parentPath,e.name)).sort();
+    const local=()=>JSON.parse(read(`${pluginDir}/local-state.json`));
+    const start=async()=>{await command('open-external-pdf');await wait(`!!${q('.tc-pdf-drop')}?.getClientRects().length`,'temporary reader');};
+    await wait(`!${v}`,'previous reader closed');
+    await evaluate(`app.workspace.getLeavesOfType('markdown').filter(l=>l.view.file?.path==='Start.md' && l.view.containerEl.getClientRects().length).forEach(l=>l.detach())`);
+    await start();
+    const before=files(),requestsBefore=requests.length;
+    const uri=`obsidian://team-core-pdf?vault=TestVault&pdf=${encodeURIComponent(path)}`;
+    await evaluate(`app.workspace.protocolHandler.execCapacitorUrl(${JSON.stringify(uri)})`);
+    await ready(1);
+    assert.equal(await evaluate(`${v}.dataset.source`),'external');
+    assert.equal(await evaluate(`${q('.tc-reader-top strong')}.textContent`),name);
+    await btn('下一页');await ready(2);
+    await until(()=>local().externalReadingProgress?.[path]?.page===2,'external page persisted');
+    assert.deepEqual(local().recentExternalPdfs,[path]);
+    assert.deepEqual(files(),before);
+    await btn('关闭阅读');await wait(`!${v}`,'external closed');await start();
+    await wait(`${q('.tc-pdf-resume')}?.textContent.includes('第 2 页')`,'recent PDF resume page');
+    const point=await evaluate(`(()=>{const b=${q('.tc-pdf-drop')}.getBoundingClientRect();return {x:b.x+b.width/2,y:b.y+b.height/2}})()`);
+    for (const type of ['dragEnter','dragOver','drop']) await send('Input.dispatchDragEvent',{type,...point,data:{items:[],files:[path],dragOperationsMask:1}});
+    await ready(2);assert.deepEqual(files(),before);
+    await btn('关闭阅读');await wait(`!${v}`,'dropped PDF closed');await start();
+    if(options.screenshots) await wait(`!${q('.notice')}`,'clear prior notifications');
+    await desktop.screenshot('desktop-v031-external-pdf-start');
+    await click('.tc-pdf-resume');await ready(2);
+    const citation=`《${name}》第 2 页`;
+    await withBookAi(desktop,{evaluate,send,wait},async({action,ask,reply})=>{
+      await select('The tide',true,true);
+      const selection=await evaluate('getSelection().toString()');
+      assert.equal(await copied(()=>btn('复制引用')),selection.trimEnd()+'\n\n'+citation);
+      await select('The tide',true,true);await click('.tc-selection .tc-ask-ai');
+      const question=await ask('这句话描述什么现象？');
+      assert.equal(question.book.citation,citation);assert.equal(question.book.page,2);
+      assert.equal(question.book.title,name);assert.ok(!JSON.stringify(question).includes('team-core-pdf-'));
+      await reply(question,'海水随潮汐周期性地涌回海湾。','diagram','<svg viewBox="0 0 320 75"><path stroke="currentColor" fill="none" stroke-width="2" d="M0 38 Q40 -20 80 38 T160 38 T240 38 T320 38"/></svg>');
+      await wait(`!!${q('.tc-book-ai iframe')}`,'inline diagram');
+      if(options.screenshots) await wait(`!${q('.notice')}`,'clear copy notification');
+      await desktop.screenshot('desktop-v031-external-pdf');
+      await action('继续追问');
+      const next=await ask('用一句话总结。');assert.equal(next.book.citation,citation);
+      const message='潮汐使海面周期性升降。';
+      await reply(next,message,'none');
+      assert.equal(await copied(()=>action('复制（带页码引用）')),message+'\n\n'+citation);
+      await evaluate(`(async()=>{const reader=app.workspace.activeLeaf,split=window.externalSplit=app.workspace.getLeaf('split','vertical');await split.openFile(app.vault.getFileByPath('Start.md'),{state:{mode:'source'}});app.workspace.setActiveLeaf(reader);return true})()`);
+      await wait(`!!${q('.workspace-leaf-content[data-type=markdown] .cm-content')}`,'external split');
+      await action('插入到分屏笔记');await wait(`!${q('.tc-book-ai')}`,'inserted external answer');
+      await until(()=>read('Start.md').includes(message+'\n\n'+citation),'plain source in split');
+      await evaluate('window.externalSplit.detach();delete window.externalSplit');
+      await wait(`${v}.clientWidth>800`,'full-width reader');
+      await evaluate(`new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))`);
+      await ready(2);
+      await btn('下一页');await ready(3);await btn('框选区域');
+      const b=await evaluate(`${page(3)}.getBoundingClientRect().toJSON()`);
+      for(const [type,x,y] of [['mousePressed',.29,.12],['mouseMoved',.64,.32],['mouseReleased',.64,.32]]) {
+        await send('Input.dispatchMouseEvent',{type,x:b.x+x*b.width,y:b.y+y*b.height,button:'left',buttons:type==='mouseReleased'?0:1,clickCount:1});
+      }
+      await click('.tc-selection .tc-ask-ai');
+      const crop=await ask('解释这个区域。');
+      assert.equal(crop.book.citation,`《${name}》第 3 页`);
+      assert.ok(existsSync(crop.book.imagePath));
+      await reply(crop,'扫描页示意。','none');await action('关闭');
+      await until(()=>!existsSync(crop.book.imagePath),'temporary crop removed');
+    });
+    assert.deepEqual(files(),before);assert.equal(requests.length,requestsBefore);
+    assert.ok(!JSON.stringify(local().readingProgress).includes('external-pdf:'));
+    assert.ok(!read(`${pluginDir}/data.json`).includes(name));
+    assert.ok(!await evaluate(`JSON.stringify(app.plugins.plugins['team-core'].books.reading.snapshot()).includes(${JSON.stringify(name)})`));
+    await btn('收录到书架');await wait(`!!${q('.tc-reader:not(.is-standalone)')} && ${v}.dataset.source!=='external'`,'collected external PDF');
+    await ready(3);
+    const state=await evaluate('app.workspace.activeLeaf.getViewState().state');
+    assert.equal(state.path,`私人笔记/${asset}`);assert.match(state.card,/^私人笔记\/书库\/《临时潮汐/);
+    assert.ok(read(state.card).includes(`[[${state.path}]]`));assert.ok(readFileSync(desktop.path(state.path)).equals(pdf));
+    assert.ok(readFileSync(path).equals(pdf));assert.equal(local().readingProgress[state.path].page,3);
+    report.data.external={name,citation,addedFilesBeforeCollect:0,continuedPage:2,collectedPage:3,card:state.card};
+    await btn('关闭阅读');await wait(`!${v}`,'collected closed');
+    unlinkSync(path);await start();await click('.tc-pdf-resume');
+    await until(async()=> (await desktop.notices()).some(s=>s.includes('找不到本机 PDF')),'missing external PDF notice');
+    await click('.tc-pdf-recents button[aria-label^="移除记录"]');
+    await until(()=>!local().recentExternalPdfs.length,'remove missing PDF');
   });
   assert.deepEqual(desktop.consoleMessages,[]);
 } catch(error){report.error(error);}

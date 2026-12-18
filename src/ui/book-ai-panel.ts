@@ -5,20 +5,20 @@ import type { InlineAi } from "./inline-ai";
 
 export type BookAi = Pick<InlineAi, "running" | "checkBookAccess" | "askBook" | "closeBook" | "sendNote">;
 
-export interface BookPanel {
+export type BookPanel = {
   host: HTMLElement;
-  context: BookPrompt;
   image?: Blob;
-  shared: boolean;
   onClose?: () => void;
-  save: (markdown: string) => Promise<void>;
-}
+} & (
+  | { standalone: true; external?: boolean; context: BookPrompt & { citation: string } }
+  | { standalone?: false; context: BookPrompt; shared: boolean; save: (markdown: string) => Promise<void> }
+);
 
 export function renderBookContext(root: HTMLElement, panel: BookPanel, preview?: string): void {
   const quote = root.createDiv({ cls: "tc-book-ai-quote" });
   if (preview) quote.createEl("img", { attr: { src: preview, alt: panel.context.quote } });
   else quote.createDiv({ text: panel.context.quote });
-  quote.createEl("small", { text: panel.shared ? "存为批注后团队可见" : "存为批注后仅自己可见" });
+  if (!panel.standalone) quote.createEl("small", { text: panel.shared ? "存为批注后团队可见" : "存为批注后仅自己可见" });
 }
 
 // Each stage rebuilds the header. Delegate to the persistent card so capture

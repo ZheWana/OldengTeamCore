@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { timedBook,verifyReopen } from './e2e/book-speed.mjs';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { createServer } from 'node:http';
 import { parseArgs } from 'node:util';
 import { createDesktop, createReport, desktopOptions, listenLocal, pluginDir, until } from './e2e/desktop.mjs';
@@ -20,7 +21,11 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const path = `assets/tc-sha256-${hash(data)}.epub`;
 const large = fixtureEpub({padding: 9*1024*1024, nav:false});
 const largePath = `assets/tc-sha256-${hash(large)}.epub`;
-const local = () => JSON.parse(readFileSync(desktop.path(`${pluginDir}/data.json`), 'utf8'));
+const local = () => {
+  const config = JSON.parse(readFileSync(desktop.path(`${pluginDir}/data.json`), 'utf8'));
+  const path = desktop.path(`${pluginDir}/local-state.json`);
+  return {readingPreferences:config.readingPreferences,readingProgress:existsSync(path) ? JSON.parse(readFileSync(path,'utf8')).readingProgress : undefined};
+};
 const traffic = [];
 const server = createServer((req,res) => {
   traffic.push([req.method, req.url]);
@@ -30,6 +35,7 @@ const server = createServer((req,res) => {
 try {
   const endpoint = await listenLocal(server);
   desktop.put('Start.md','# Reader\n');
+  desktop.put('独立航海.epub',data);
   const card = ebook => `---\ntype: book\nebook: "[[${ebook}]]"\n---\n`;
   desktop.put('书.md',card(path));
   desktop.put('大书.md',card(largePath));
@@ -37,7 +43,17 @@ try {
   desktop.put('assets/islands.epub',fixtureEpub({extraChapters:4}));
   desktop.put(largePath,large);
   desktop.json('.team/assets-manifest.json', { version:1, files: { [path]: {sha256:hash(data), size:data.length, mime:'application/epub+zip',uploadedAt:new Date().toISOString(),uploadedBy:'fixture'} }, retired:{} });
-  const { evaluate, send } = await desktop.start({ aiBridgeEnabled:true, gitUsername:'Alice', lazyAttachments:true, attachmentStorageProvider:'webdav', attachmentWebdavUrl:`${endpoint}/` });
+  desktop.json(`${pluginDir}/ai-bridge-seq.json`,{sequence:41});
+  desktop.json(`${pluginDir}/inbox-board.json`,{items:['fixture']});
+  const { evaluate, send } = await desktop.start({ aiBridgeEnabled:true, gitUsername:'Alice', lazyAttachments:true, attachmentStorageProvider:'webdav', attachmentWebdavUrl:`${endpoint}/`,readingProgress:{'旧书.epub':{spineIndex:1,ratio:.25,updatedAt:12}},privateSyncState:{version:1,entries:{}},diagnosticLogs:[] });
+  const pluginJson = name=>JSON.parse(readFileSync(desktop.path(`${pluginDir}/${name}.json`),'utf8'));
+  const migrated = pluginJson('local-state');
+  assert.equal(migrated.aiBridgeSeq,41);
+  assert.deepEqual(migrated.inboxBoard,{items:['fixture']});
+  assert.equal(migrated.readingProgress['旧书.epub'].updatedAt,12);
+  assert.equal(pluginJson('private-sync-state').version,1);
+  assert.ok(existsSync(desktop.path(`${pluginDir}/diagnostic-logs.json`)));
+  for(const name of ['inbox-board','ai-bridge-seq']) assert.ok(!existsSync(desktop.path(`${pluginDir}/${name}.json`)));
   assert.equal(await desktop.version(),'1.15.1');
   const q = selector => `document.querySelector(${JSON.stringify(selector)})`;
   const root = q('.tc-reader');
@@ -89,7 +105,7 @@ try {
     assert.equal(first.path,'群岛.md');assert.equal(first.book.quote,quote);assert.equal(first.book.chapter,'海岸');
     assert.equal(first.book.imagePath,undefined);
     const thought='从岸边的灯塔到远处的小船，视线由近及远。';
-    await reply(first,thought);
+    await reply(first,thought,'none');
     await position();
     await action('继续追问');
     await position();
@@ -98,7 +114,7 @@ try {
     await position();
     const waiting=await drag(1000,900);
     assert.ok(Math.abs(waiting.right)<1 && Math.abs(waiting.bottom)<1);
-    await reply(second,'**倒影将视线引回近处。**\n\n灯塔和小船之间的亮光落在水面上，让读者看见了它们之间的距离。',
+    await reply(second,'**倒影将视线引回近处。**\n\n灯塔和小船之间的亮光落在水面上，让读者看见了它们之间的距离。','diagram',
       '<svg viewBox="0 0 400 108"><rect width="400" height="108" rx="8" fill="#162f49"/><path fill="#244761" d="M0 71H400V108H0z"/><path fill="#ffe5a1" d="M47 70L52 26H65L70 70M48 23L58 10L69 23M321 65h40l-10 8h-22z"/><path d="M58 30L344 64 345 48Z" fill="#ffe39d" opacity="0.35"/><path stroke="#eac982" stroke-width="3" stroke-dasharray="21 8" d="M65 96L330 78M130 90L290 82"/></svg>');
     await wait(`!!${q('.tc-book-ai iframe')}`, 'reader interactive widget');
     const replied=await stable();
@@ -231,6 +247,10 @@ try {
     assert.deepEqual(local().readingPreferences,{mode:'scrolled',columns:2,fontSize:23,lineHeight:2,maxWidth:660,pdfZoomMode:'fit',pdfZoom:1,pdfAutoCrop:false,pdfDarkFilter:false,paper:'white',font:'default',indent:false,margin:16});
     assert.equal(local().readingProgress[path].spineIndex,1);
     assert.ok(local().readingProgress[path].updatedAt>0);
+    const config=pluginJson('data');
+    for(const key of ['readingProgress','readingProgressDeleted','privateSyncState','diagnosticLogs','aiBridgeSeq','inboxBoard']) assert.ok(!(key in config));
+    assert.ok(pluginJson('local-state').aiBridgeSeq>41);
+    report.data.localState={configBytes:Buffer.byteLength(JSON.stringify(config)),legacySequence:41,sequence:pluginJson('local-state').aiBridgeSeq};
     await close();
   });
   await run('book-banner-restores-whole-book-progress-and-second-chapter-position',async()=>{
@@ -373,9 +393,83 @@ try {
     assert.ok(await evaluate(`${root}.dataset.paper==='paper' && ${root}.dataset.font==='sans' && parseFloat(getComputedStyle(${v}.querySelector('p')).textIndent)>0`));
     await close();
   });
+  await run('external-epub-protocol-citation-resume-and-collect',async()=>{
+    const name='临时航海 # & %23 (1).epub',file=join(dirname(desktop.vault),name);
+    writeFileSync(file,data,{flag:'wx'});
+    const files=()=>readdirSync(desktop.vault,{recursive:true,withFileTypes:true}).filter(e=>e.isFile()).map(e=>join(e.parentPath,e.name)).sort();
+    const start=async()=>{
+      await evaluate("app.commands.executeCommandById('team-core:open-external-pdf')");
+      await wait(`!!${q('.tc-pdf-drop')}?.getClientRects().length`,'temporary reader');
+    };
+    await start();
+    assert.equal(await evaluate(`${q('.tc-external-pdf input[type=file]')}.accept`),'.pdf,.epub');
+    const before=files(),requests=traffic.length;
+    const uri=`obsidian://team-core-pdf?vault=TestVault&pdf=${encodeURIComponent(file)}`;
+    await evaluate(`app.workspace.protocolHandler.execCapacitorUrl(${JSON.stringify(uri)})`);
+    await chapter('海岸');
+    assert.equal(await evaluate(`${v}.dataset.source`),'external');
+    const state=()=>evaluate('app.workspace.activeLeaf.getViewState().state');
+    assert.match((await state()).externalKey,/^[0-9a-f]{64}$/);
+    await button('目录');await click('.tc-reader-toc ol ol button');await chapter('远航');
+    const citation=`《${name}》第 2 章 · 远航`;
+    await withBookAi(desktop,{evaluate,send,wait},async({ask,reply,action})=>{
+      await evaluate(`(()=>{const t=${v}.querySelector('article[data-spine="1"] p').firstChild;
+        const r=document.createRange();r.setStart(t,t.data.indexOf('岸边'));r.setEnd(t,t.length);getSelection().removeAllRanges();getSelection().addRange(r)})()`);
+      await click('.tc-selection .tc-ask-ai');
+      const event=await ask('灯塔和倒影如何呼应？');
+      assert.match(event.path,/^external-epub:[a-f0-9-]{36}\.epub$/);
+      assert.equal(event.book.citation,citation);assert.equal(event.book.page,undefined);
+      assert.ok(!JSON.stringify(event).includes('team-core-reader-'));
+      const answer='灯塔照亮远处的小船，水面上的倒影又把视线引回岸边。';
+      await reply(event,answer,'none');
+      await readerDrag({evaluate,send,wait}).stable();
+      await desktop.screenshot('desktop-v031-external-epub');
+      const paneWidth=await evaluate(`${root}.clientWidth`);
+      await evaluate(`(async()=>{const reader=app.workspace.activeLeaf,split=window.epubSplit=app.workspace.getLeaf('split','vertical');await split.openFile(app.vault.getFileByPath('Start.md'),{state:{mode:'source'}});app.workspace.setActiveLeaf(reader);return true})()`);
+      await wait(`!!${q('.workspace-leaf-content[data-type=markdown] .cm-content')}`,'split note');
+      await action('插入到分屏笔记');
+      await until(()=>readFileSync(desktop.path('Start.md'),'utf8').includes(answer+'\n\n'+citation),'EPUB chapter citation in split');
+      await evaluate('window.epubSplit.detach();delete window.epubSplit');
+      await wait(`${root}.clientWidth===${paneWidth} && !${q('.tc-book-ai')}`,'restored reader pane');
+    });
+    const second=`${v}.querySelector('article[data-spine="1"]')`;
+    const positioned=()=>wait(`!!${second} && Math.abs((${v}.scrollTop-${second}.offsetTop)/(${second}.offsetHeight-${v}.clientHeight)-.42)<.015`,'EPUB restored chapter offset');
+    await evaluate(`${v}.scrollTop=${second}.offsetTop+(${second}.offsetHeight-${v}.clientHeight)*.42`);
+    await until(()=>{const p=pluginJson('local-state').externalReadingProgress?.[file];return p?.spineIndex===1 && Math.abs(p.ratio-.42)<.015;},'local EPUB position');
+    await close();await start();
+    await wait(`${q('.tc-pdf-resume')}?.textContent.includes('第 2 章')`,'EPUB recent');
+    if(options.screenshots) await wait(`!${q('.notice')}`,'clear notices');
+    await desktop.screenshot('desktop-v031-external-epub-start');
+    await click('.tc-pdf-resume');await chapter('远航');await positioned();
+    assert.deepEqual(files(),before);assert.equal(traffic.length,requests);
+    assert.ok(!JSON.stringify(pluginJson('data')).includes(name));
+    assert.ok(!JSON.stringify(pluginJson('local-state').readingProgress).includes('external-epub:'));
+    await button('收录到书架');await wait(`!!${q('.tc-reader:not(.is-standalone)')} && ${v}.dataset.source!=='external'`,'EPUB collection');
+    await chapter('远航');await positioned();
+    const collected=await state();
+    assert.equal(collected.path,`私人笔记/${path}`);assert.match(collected.card,/^私人笔记\/书库\/《临时航海/);
+    assert.ok(readFileSync(desktop.path(collected.card),'utf8').includes(`[[${collected.path}]]`));
+    assert.deepEqual(readFileSync(desktop.path(collected.path)),Buffer.from(data));
+    assert.deepEqual(readFileSync(file),Buffer.from(data));
+    report.data.externalEpub={citation,chapter:2,ratio:.42,addedBeforeCollect:0,requestsBeforeCollect:0,card:collected.card};
+    await close();
+  });
+  await run('standalone-epub-file-menu-and-collection',async()=>{
+    await evaluate(`(()=>{const item={setTitle(s){this.label=s;return this},onClick(fn){if(this.label==='用 Team Core 阅读器打开')window.openLooseBook=fn;return this}};
+      const menu=new Proxy(item,{get:(obj,key)=>obj[key]??(()=>menu)});
+      app.workspace.trigger('file-menu',{addItem(fn){fn(menu);return this},addSeparator(){return this},setSectionSubmenu(){return this}},app.vault.getFileByPath('独立航海.epub'),'file-explorer');
+      window.openLooseBook();delete window.openLooseBook;return true})()`);
+    await chapter('海岸');assert.equal(await evaluate('app.workspace.activeLeaf.getViewState().state.card'),'');
+    await button('收录到书架');await wait(`!!${q('.tc-reader:not(.is-standalone)')}`,'standalone EPUB collected');
+    assert.ok(readFileSync(desktop.path('书库/《独立航海》.md'),'utf8').includes('[[独立航海.epub]]'));
+    await close();
+  });
   await run('active-minute-persists-to-card-and-banner',async()=>{
     await open('群岛');await chapter('海岸');
-    await button('进度');
+    await wait(`!document.hidden && app.workspace.activeLeaf.getViewState().state?.card==='群岛.md'`,'active reading pane');
+    const point=await evaluate(`(()=>{const b=${q('.tc-reader button[aria-label="进度"]')}.getBoundingClientRect();return {x:b.x+b.width/2,y:b.y+b.height/2}})()`);
+    for(const type of ['mousePressed','mouseReleased']) await send('Input.dispatchMouseEvent',{type,...point,button:'left',clickCount:1});
+    await wait(`!!${q('.tc-reader-stats')}?.getClientRects().length`,'visible reading time');
     const minutes=()=>Number(readFileSync(desktop.path('群岛.md'),'utf8').match(/^reading_minutes:\s*(\d+)/m)?.[1]??0);
     const initial=minutes();
     await until(()=>minutes()===initial+1,'first active minute persisted',71000);

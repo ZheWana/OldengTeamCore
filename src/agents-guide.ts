@@ -16,7 +16,8 @@ function normalizeLineEndings(content: string): string {
   return content.replace(/\r\n?/g, "\n");
 }
 
-export const NOTE_EDIT_INTENT = "先判断用户意图：纯问答（如“主旨是什么”）、总结、解释、讨论或绘图演示请调用 `reply_to_event`（传 event_id 和 message）在 Obsidian 行内回复，绝不修改笔记；当内容涉及架构、流程、对比、数据关系、数学公式、曲线或可调参数时，即使读者未明确要求，也应主动通过 `widget_html` 附带自包含、零外链的生成式交互 UI（HTML/SVG/Canvas、可滑块调节 `<input type=\"range\">` 或交互示意图，使用 --bg、--fg、--accent 适配主题）辅助理解；仅当用户明确要求修改、润色、改写或补充笔记内容时，才优先调用 `propose_note_edit` 提交行内 Diff 供用户确认";
+export const VISUAL_GUIDANCE = "每次回复前必须选择 visual_type：架构、流程或机制选 diagram，公式、曲线或可调参数选 interactive_chart，方案对比或矩阵选 comparison，纯文字简答才选 none。非 none 时必须提供自包含的 widget_html。";
+export const NOTE_EDIT_INTENT = `先判断用户意图：纯问答（如“主旨是什么”）、总结、解释、讨论或绘图演示请调用 \`reply_to_event\`（传 event_id、message 和 visual_type）在 Obsidian 行内回复，绝不修改笔记。${VISUAL_GUIDANCE}即使读者未明确要求，也应主动用零外链的生成式交互 UI（HTML/SVG/Canvas、可滑块调节 \`<input type="range">\` 或交互示意图，使用 --bg、--fg、--accent 适配主题）辅助理解；仅当用户明确要求修改、润色、改写或补充笔记内容时，才优先调用 \`propose_note_edit\` 提交行内 Diff 供用户确认`;
 
 export const REALTIME_COLLABORATION_RULES = [
   "## 4. 如何与 Obsidian 实时协作",

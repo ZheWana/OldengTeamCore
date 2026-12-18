@@ -1,6 +1,9 @@
 import { ItemView, Notice, Platform, setIcon, type App, type ViewStateResult, type WorkspaceLeaf } from "obsidian";
 import type { AnnotationBook, Annotation } from "../book-annotations";
 import { ReaderAnnotations } from "./reader-annotations";
+import { standaloneBook } from "../standalone-pdf";
+import { pdfFilename, readExternalBook, type ExternalBook } from "../external-pdf";
+import { sha256Hex } from "../crypto";
 import type { BookAi } from "./book-ai-panel";
 import { selectSentence, sentenceHandles } from "../reader-sentence";
 import { EpubBook, type EpubChapter, type ReadingRange, type ReadingTarget, type TocEntry } from "../epub-reader";
@@ -26,6 +29,14 @@ export function blurAndroidEditor(doc: Document): void {
 // Start the native stat as soon as a book is requested, while Obsidian builds
 // the new leaf. Scope the result to this opening only, never to a later reopen.
 const openingFiles=new WeakMap<WorkspaceLeaf,{path:string;stat:ReturnType<App["vault"]["adapter"]["stat"]>}>();
+
+export async function openExternalReader(app:App,externalPath:string):Promise<void> {
+  const key=await sha256Hex(externalPath);
+  const existing=app.workspace.getLeavesOfType(READER_VIEW_TYPE).find(leaf=>leaf.getViewState().state?.externalKey===key);
+  if (existing) return app.workspace.revealLeaf(existing);
+  const leaf=app.workspace.getLeaf("tab");
+  await leaf.setViewState({type:READER_VIEW_TYPE,active:true,state:{externalPath}});
+}
 
 export async function openBookReader(app: App, book: AnnotationBook, note?: Annotation): Promise<void> {
   blurAndroidEditor(activeDocument);
@@ -60,9 +71,11 @@ function saveError(): void { new Notice("无法保存本机阅读记录"); }
 
 export class BookReaderView extends ItemView {
   private lease?:BookLease;
+  private external?:{path:string;key:string;source:ExternalBook;backend?:PdfBackend};
   private path = "";
   private title = "";
   private card = "";
+  private collect!: HTMLButtonElement;
   private annotations!: ReaderAnnotations;
   private book?: EpubBook;
   private pdf?: PdfReader;
@@ -112,7 +125,10 @@ export class BookReaderView extends ItemView {
   getViewType(): string { return READER_VIEW_TYPE; }
   getIcon(): string { return "book-open"; }
   getDisplayText(): string { return this.title || "电子书阅读"; }
-  getState(): Record<string, unknown> { return { path: this.path, title: this.title, card: this.card }; }
+  getState(): Record<string, unknown> {
+    // Keep absolute paths out of the workspace layout as well as synced progress.
+    return this.external ? {externalKey:this.external.key} : { path: this.path, title: this.title, card: this.card };
+  }
 
   async setState(state: unknown, result: ViewStateResult): Promise<void> {
     await super.setState(state, result);
@@ -121,15 +137,29 @@ export class BookReaderView extends ItemView {
 
   private async loadBook(state:unknown,fromBinding=false):Promise<void> {
     if (this.closed || !state || typeof state !== "object") return;
-    const { path, title, card } = state as Record<string, unknown>;
+    const input = state as Record<string,unknown>;
+    let externalPath=typeof input.externalPath==="string" ? input.externalPath : undefined;
+    if (!externalPath && typeof input.externalKey==="string") {
+      for (const candidate of this.local.recentExternalPdfs) {
+        if (await sha256Hex(candidate)===input.externalKey) { externalPath=candidate; break; }
+      }
+      if (!externalPath) { this.viewport.setText("本机没有这份临时电子书的记录，请重新选择文件"); return; }
+    }
+    if (this.closed) return;
+    const {title}=input;
+    const format=externalPath && /\.epub$/i.test(externalPath) ? "epub" : "pdf";
+    const path=externalPath ? `external-${format}:${crypto.randomUUID()}.${format}` : input.path;
+    const card=externalPath ? "" : input.card;
     if (typeof path !== "string" || !/\.(epub|pdf)$/i.test(path) || path !== normalizeVaultPath(path) || path.startsWith(".")) return;
-    if (isPrivatePath(path) && (typeof card!=="string" || !isPrivatePath(card) || (!fromBinding && this.library.annotations.book(card)?.ebook!==path))) return;
+    const paper = externalPath ? {path,title:pdfFilename(externalPath),external:true} : standaloneBook(path,card,this.app.vault.configDir);
+    if (!paper && (!card || typeof card !== "string")) return;
+    if (!paper && isPrivatePath(path) && (typeof card!=="string" || !isPrivatePath(card) || (!fromBinding && this.library.annotations.book(card)?.ebook!==path))) return;
     if (path === this.path && card === this.card && (this.current || this.pdfReady)) return;
     // Overlap the native bridge round-trip with reader setup, still checking
     // the actual file's size and mtime before using any cached data.
     const adapter=this.app.vault.adapter;
     const opening=openingFiles.get(this.leaf);
-    const pendingStat=opening?.path===path ? opening.stat : adapter.stat(path);
+    const pendingStat=externalPath ? undefined : opening?.path===path ? opening.stat : adapter.stat(path);
     void this.flush();
     this.tick(false, true);
     this.clock = new ActiveReading();
@@ -150,13 +180,30 @@ export class BookReaderView extends ItemView {
     this.applyLayout();
     this.card = typeof card === "string" ? card : "";
     this.elapsed = this.library.readingMinutes(this.card);
-    this.annotations.bind(this.card ? {path:this.card, title:typeof title === "string" ? title : "", ebook:path} : undefined);
-    this.title = typeof title === "string" ? title : "";
+    this.title = paper?.title ?? (typeof title === "string" ? title : "");
+    this.contentEl.toggleClass("is-standalone", !!paper);
+    this.contentEl.toggleClass("is-external", !!externalPath);
+    this.annotations.bind(this.card ? {path:this.card, title:this.title, ebook:path} : undefined, paper);
     this.heading.setText(this.getDisplayText());
     this.contentEl.win.requestAnimationFrame(()=>this.fullscreen?.());
     this.viewport.setText("正在打开电子书…");
     const generation = ++this.generation;
     try {
+      if (externalPath) {
+        const key=await sha256Hex(externalPath);
+        const source=await readExternalBook(this.app,externalPath);
+        if (generation!==this.generation) return source.close();
+        this.external={path:externalPath,key,source};
+        this.viewport.dataset.cache="miss";
+        this.viewport.dataset.source="external";
+        if (source.format==="pdf") await this.openPdf(this.external.backend=new PdfBackend(source),generation);
+        else await this.openEpub(EpubBook.open(source),generation);
+        if (this.external?.source===source) {
+          await this.flush(true);
+          this.app.workspace.requestSaveLayout();
+        }
+        return;
+      }
       let stat = await pendingStat;
       if (generation !== this.generation) return;
       if (!stat && !isPrivatePath(path)) {
@@ -172,32 +219,82 @@ export class BookReaderView extends ItemView {
       const {entry}=lease;
       this.viewport.dataset.cache=lease.hit ? "hit" : "miss";
       this.viewport.dataset.source=entry.source.direct ? "disk" : "adapter";
-      const saved = this.local.get(path);
       if (/\.pdf$/i.test(path)) {
-        const pdf = this.pdf = new PdfReader(this.viewport,()=>{
-          this.pdfReady = true;
-          this.update();
-          this.queueSave();
-        },e=>this.failure(e));
-        this.annotations.displayPdf(pdf);
-        pdf.setAutoCrop(!!this.prefs.pdfAutoCrop);
-        const outline=this.search.outline;
-        await pdf.open(entry.pdf ??= new PdfBackend(entry.source),this.paged,saved?.page ?? 1,saved?.ratio ?? 0,this.prefs.pdfZoomMode==="fit"?1:this.prefs.pdfZoom,items=>{
-          if (generation===this.generation && pdf===this.pdf) this.pdfToc(outline,items,false);
-        });
-        if (generation !== this.generation || pdf !== this.pdf) return;
-        this.pdfToc(outline,[]);
-        this.tick(true);
+        await this.openPdf(entry.pdf ??= new PdfBackend(entry.source),generation);
         return;
       }
-      const book = await (entry.epub ??= EpubBook.open(entry.source));
+      await this.openEpub(entry.epub ??= EpubBook.open(entry.source),generation);
+    } catch (error) {
       if (generation !== this.generation) return;
-      this.book = book;
-      this.heading.setText(book.title || this.getDisplayText());
-      this.renderToc(this.search.outline, book.toc);
-      await this.navigate({ spineIndex: Math.min(saved?.spineIndex ?? 0, book.spine.length - 1) }, saved?.ratio);
-      if (this.book === book) this.tick(true);
-    } catch (error) { if (generation === this.generation) this.failure(error); }
+      this.failure(error);
+      if (externalPath) {
+        new Notice(error instanceof Error ? error.message : "无法打开本机电子书");
+        if (input.externalPath) this.leaf.detach();
+      }
+    }
+  }
+
+  private async openEpub(pending:Promise<EpubBook>,generation:number):Promise<void> {
+    const book=await pending;
+    if (generation!==this.generation) return;
+    const saved=this.external ? this.local.externalProgress(this.external.path) : this.local.get(this.path);
+    this.book=book;
+    this.heading.setText(this.card && book.title ? book.title : this.getDisplayText());
+    this.renderToc(this.search!.outline,book.toc);
+    await this.navigate({spineIndex:Math.min(saved?.spineIndex ?? 0,book.spine.length-1)},saved?.ratio);
+    if (this.book===book) this.tick(true);
+  }
+
+  private async openPdf(backend:PdfBackend,generation:number):Promise<void> {
+    const saved=this.external ? this.local.externalProgress(this.external.path) : this.local.get(this.path);
+    const pdf = this.pdf = new PdfReader(this.viewport,()=>{
+      this.pdfReady = true;
+      this.update();
+      this.queueSave();
+    },e=>{if (generation===this.generation) this.failure(e);});
+    this.annotations.displayPdf(pdf);
+    pdf.setAutoCrop(!!this.prefs.pdfAutoCrop);
+    const outline=this.search!.outline;
+    await pdf.open(backend,this.paged,saved?.page ?? 1,saved?.ratio ?? 0,this.prefs.pdfZoomMode==="fit"?1:this.prefs.pdfZoom,items=>{
+      if (generation===this.generation && pdf===this.pdf) this.pdfToc(outline,items,false);
+    });
+    if (generation !== this.generation || pdf !== this.pdf) return;
+    this.pdfToc(outline,[]);
+    this.tick(true);
+  }
+
+  private async collectPdf(): Promise<void> {
+    if ((!this.pdfReady && !this.current) || this.card || this.collect.disabled) return;
+    const generation = this.generation;
+    this.collect.disabled = true;
+    try {
+      if (this.external) {
+        const source=this.external.source;
+        const book=await this.library.collectExternalBook(this.title,source);
+        if (this.closed || this.external?.source!==source) return;
+        if (this.pdf && this.pdfReady) await this.local.savePdf(book.ebook,this.pdf.page,this.pdf.ratio,this.pdf.count);
+        else if (this.current && this.book) await this.local.save(book.ebook,this.current.spineIndex,this.ratio,this.book.spine.length);
+        else return;
+        if (this.closed || this.external?.source!==source) return;
+        await this.loadBook({path:book.ebook,title:book.title,card:book.path},true);
+        this.app.workspace.requestSaveLayout();
+        new Notice(`已收录到私人书架：${book.path}`);
+        return;
+      }
+      const book = await this.library.collectBook(this.path);
+      if (this.closed || generation !== this.generation) return;
+      this.card = book.path;
+      this.title = book.title;
+      this.heading.setText(book.title);
+      this.clock = new ActiveReading();
+      this.elapsed = this.library.readingMinutes(book.path);
+      this.closeTools();
+      this.contentEl.removeClass("is-standalone");
+      this.annotations.bind(book);
+      this.app.workspace.requestSaveLayout();
+      new Notice(`已收录到书架：${book.path}`);
+    } catch (error) { new Notice(error instanceof Error ? error.message : "收录失败"); }
+    finally { this.collect.disabled = false; }
   }
 
   onOpen(): Promise<void> {
@@ -212,6 +309,22 @@ export class BookReaderView extends ItemView {
     this.annotations = this.addChild(new ReaderAnnotations(this.app,this.library,root,top,note=>{this.remember();return this.jump(note);},()=>{
       this.closeTools();
     },this.ai));
+    this.register(this.local.subscribe((path, remote) => {
+      if (!remote || this.closed || this.path !== path) return;
+      const saved = this.local.get(path);
+      if (!saved) {
+        window.clearTimeout(this.saveTimer);
+        this.dirty = false;
+        return;
+      }
+      // A pending local page turn is newer than the last persisted snapshot.
+      if (this.dirty) return;
+      if (this.pdfReady && this.pdf && saved.page !== undefined && saved.page <= this.pdf.count) {
+        this.pdf.go(saved.page, undefined, saved.ratio);
+      } else if (this.current && this.book && saved.spineIndex !== undefined && saved.spineIndex < this.book.spine.length) {
+        void this.navigate({spineIndex:saved.spineIndex},saved.ratio);
+      }
+    }));
     this.register(this.library.onBindingChange(async(card,previous,path)=>{
       if (this.card!==card || this.path!==previous || this.closed) return;
       // processFrontMatter has committed the new hash; the metadata index can
@@ -247,11 +360,13 @@ export class BookReaderView extends ItemView {
     root.toggleClass("is-pdf-dark",!!this.prefs.pdfDarkFilter);
     const box = control(top,"框选批注","scan",()=>undefined);
     box.addClass("tc-pdf-only");
+    this.collect = control(top,"收录到书架","book-plus",()=>void this.collectPdf());
+    this.collect.addClass("tc-pdf-collect");
     control(top,"用原生打开","external-link",()=>{
       const file = this.app.vault.getFileByPath(this.path);
       if (!file) { new Notice("未找到电子书文件"); return; }
       void this.app.workspace.getLeaf("tab").openFile(file).catch(()=>new Notice("无法打开原生阅读器"));
-    }).addClass("tc-pdf-only");
+    }).addClass("tc-pdf-only","tc-native-pdf");
     control(top, "关闭阅读", "x", () => this.leaf.detach());
     this.settings = root.createDiv({ cls: "tc-reader-settings" });
     this.settings.hidden = true;
@@ -881,12 +996,19 @@ export class BookReaderView extends ItemView {
     this.saveTimer = window.setTimeout(() => void this.flush(), 300);
   }
 
-  private async flush(): Promise<void> {
+  private async flush(force=false): Promise<void> {
     window.clearTimeout(this.saveTimer);
-    if (!this.dirty) return;
+    if (!this.dirty && !force) return;
     this.dirty = false;
-    if (this.pdf && this.pdfReady) return this.local.savePdf(this.path,this.pdf.page,this.pdf.ratio,this.pdf.count).catch(saveError);
+    const saved = this.external ? this.local.externalProgress(this.external.path) : this.local.get(this.path);
+    if (this.pdf && this.pdfReady) {
+      if (!force && saved?.page === this.pdf.page && saved.pageCount === this.pdf.count && Math.abs(saved.ratio-this.pdf.ratio)<0.0001) return;
+      if (this.external) return this.local.saveExternal(this.external.path,this.pdf.page,this.pdf.ratio,this.pdf.count).catch(saveError);
+      return this.local.savePdf(this.path,this.pdf.page,this.pdf.ratio,this.pdf.count).catch(saveError);
+    }
     if (!this.current) return;
+    if (!force && saved?.spineIndex === this.current.spineIndex && saved.spineCount === this.book?.spine.length && Math.abs(saved.ratio-this.ratio)<0.0001) return;
+    if (this.external) return this.local.saveExternal(this.external.path,this.current.spineIndex,this.ratio,this.book!.spine.length).catch(saveError);
     await this.local.save(this.path, this.current.spineIndex, this.ratio, this.book?.spine.length).catch(saveError);
   }
 
@@ -930,6 +1052,11 @@ export class BookReaderView extends ItemView {
 
   private disposePdf(): void {
     this.pdf?.dispose();
+    if (this.external) {
+      this.external.backend?.dispose();
+      void this.external.source.close().catch(()=>undefined);
+      this.external=undefined;
+    }
     this.pdf = undefined;
     this.pdfReady = false;
     this.annotations?.displayPdf();

@@ -1,4 +1,5 @@
-import { ItemView, Menu, Modal, Notice, prepareFuzzySearch, setIcon, type App, type WorkspaceLeaf } from "obsidian";
+import { ItemView, Menu, Modal, Notice, Platform, prepareFuzzySearch, setIcon, type App, type WorkspaceLeaf } from "obsidian";
+import { EXTERNAL_PDF_LABEL, openPdfStart } from "./external-pdf-view";
 import { BOOK_STATUSES, buildBookIndex, type BookCard } from "../book-index";
 import type { BookLibrary } from "../book-library";
 import { ebookTitleMatches, safeBookTitle } from "../book-title";
@@ -315,6 +316,11 @@ export class BookshelfView extends ItemView {
     const header = root.createDiv({ cls: "tc-books-header" });
     header.createEl("h2", { text: "书架" });
     this.count = header.createSpan({ attr: { "aria-live": "polite" } });
+    if (Platform.isDesktopApp) {
+      const local=button(header,"临时阅读",()=>void openPdfStart(this.app),"file-text");
+      local.addClass("mod-muted");
+      local.setAttr("aria-label",EXTERNAL_PDF_LABEL);
+    }
     button(header, "新建书籍卡", () => new BookNoteModal(this.app, this.library).open(), "plus").addClass("mod-cta");
     scopes(root,true,scope=>{this.shelfScope=scope;this.rebuild();});
     const tools = root.createDiv({ cls: "tc-books-tools" });
@@ -341,6 +347,7 @@ export class BookshelfView extends ItemView {
       window.clearTimeout(this.refreshTimer);
       this.refreshTimer = window.setTimeout(() => this.rebuild(), 160);
     };
+    this.register(this.library.reading.subscribe((_path, remote) => { if (remote) refresh(); }));
     this.registerEvent(this.app.metadataCache.on("changed", refresh));
     this.registerEvent(this.app.metadataCache.on("resolved", refresh));
     this.registerEvent(this.app.vault.on("delete", refresh));

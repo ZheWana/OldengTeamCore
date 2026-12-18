@@ -3,9 +3,12 @@ import { Decoration, EditorView, WidgetType, type DecorationSet } from "@codemir
 import { Component, MarkdownRenderer, MarkdownView, Notice, Platform, setIcon, type App, type Editor, type TFile } from "obsidian";
 import { bindBookDrag, BookClips, renderBookContext, type BookPanel } from "./book-ai-panel";
 import { BridgeError, captureSelection, conflict, selectionRange, type PromptEvent, type PromptSelection } from "../ai-events";
-import { nextStage, replyInsertion, replyMarkdown, type AiReply, type InlineStage } from "../ai-reply";
+import { nextStage, parseReply, replyInsertion, replyMarkdown, type AiReply, type InlineStage } from "../ai-reply";
+import { cliPrompt, runCli, type CliSettings } from "../ai-cli";
+import type { TeamCoreSettings } from "../types";
 import { computeUnifiedDiff, highlightPair, type DiffFragment } from "../diff";
 import { InteractiveWidget } from "./interactive-widget";
+import { insertPdfReply } from "../standalone-pdf";
 import { CardMotion } from "./card-motion";
 import type { LocalAiBridgeServer } from "../ai-bridge";
 import { isPrivatePath } from "../vault";
@@ -34,7 +37,7 @@ function editorView(editor: Editor): EditorView {
 }
 
 interface Conversation {
-  file: TFile;
+  file: TFile | null;
   path: string;
   root: HTMLElement;
   motion: CardMotion;
@@ -47,9 +50,11 @@ interface Conversation {
   historyCollapsed: boolean;
   input?: MountedNativeEditor;
   render?: Component;
+  cli?: AbortController;
 }
 
 interface NoteCard extends Conversation {
+  file: TFile;
   cm: EditorView;
   book?: never;
   at: number;
@@ -135,7 +140,7 @@ export class InlineAi {
   private stopped = false;
   private proposalId = 0;
   private titleSeq = 0;
-  constructor(private readonly app: App, private readonly bridge: LocalAiBridgeServer) {
+  constructor(private readonly app: App, private readonly bridge: LocalAiBridgeServer, private readonly settings?: () => TeamCoreSettings) {
     if (app.vault?.adapter) this.clips = new BookClips(app);
   }
 
@@ -166,6 +171,10 @@ export class InlineAi {
   }
 
   private close(card: Card, accepted = false): void {
+    card.cli?.abort();
+    card.cli = undefined;
+    if (card.event?.localOnly && card.stage !== "diff") this.bridge.events.cancel(card.event.id);
+    for (const turn of card.history) if (turn.event.localOnly) this.bridge.events.cancel(turn.event.id);
     if (card.book) {
       const { host, onClose } = card.book;
       if (this.readers.get(host) !== card || card.motion.closing) return;
@@ -211,7 +220,7 @@ export class InlineAi {
 
   checkViews(): void {
     for (const [host, card] of this.readers) {
-      if (card.path !== card.file.path || this.app.vault.getFileByPath(card.path) !== card.file) this.closeBook(host);
+      if (!this.sourceCurrent(card)) this.closeBook(host);
     }
     const views = this.app.workspace.getLeavesOfType("markdown").map(leaf => leaf.view);
     for (const card of this.cards.values()) {
@@ -242,7 +251,7 @@ export class InlineAi {
     root.setAttribute("aria-labelledby", titleId);
     if (card.stage === "waiting") header.createSpan({ cls: "tc-ai-pulse" });
     const context = card.book?.context;
-    header.createSpan({ cls: "tc-ai-scope", text: context ? `《${context.title}》 · ${context.chapter ?? "摘录"}` : scopeLabel(card.selection) });
+    header.createSpan({ cls: "tc-ai-scope", text: context ? context.citation ?? `《${context.title}》 · ${context.chapter ?? "摘录"}` : scopeLabel(card.selection) });
     const id = card.event?.id ?? (range ? ++this.proposalId : undefined);
     header.createSpan({ cls: "tc-ai-id", text: id ? `#${id}` : "" });
     if (card.book) renderBookContext(root, card.book, card.preview);
@@ -291,12 +300,18 @@ export class InlineAi {
     card.motion.flush();
   }
 
+  private sourceCurrent(card:Card):boolean {
+    if (card.book?.standalone && card.book.external) return this.readers.get(card.book.host)===card && card.book.host.isConnected;
+    return !!card.file && card.path===card.file.path && this.app.vault.getFileByPath(card.path)===card.file;
+  }
+
   async askBook(panel: BookPanel): Promise<void> {
     const { host, context, image } = panel;
     const path = context.bookPath;
     this.checkBookAccess(path);
-    const file = this.app.vault.getFileByPath(path);
-    if (!file) conflict("找不到原书卡");
+    const external=panel.standalone && panel.external;
+    const file = external ? null : this.app.vault.getFileByPath(path);
+    if (!external && !file) conflict("找不到原书卡或电子书");
     const previous = this.readers.get(host);
     if (previous?.motion.closing) previous.motion.flush();
     if (this.readers.has(host)) throw new BridgeError("busy", "请先关闭当前阅读提问");
@@ -324,7 +339,7 @@ export class InlineAi {
   async replyBook(event: PromptEvent, reply: AiReply): Promise<void> {
     const card = [...this.readers.values()].find(c => c.event === event);
     if (!card || card.motion.closing || card.path !== event.path || this.bridge.events.get(event.id) !== event ||
-      this.app.vault.getFileByPath(card.path) !== card.file) conflict("阅读提问已关闭或书卡已变更");
+      !this.sourceCurrent(card)) conflict("阅读提问已关闭或书卡已变更");
     this.checkBookAccess(card.path);
     card.stage = nextStage(card.stage, "reply");
     await this.answer(card, event, reply);
@@ -343,20 +358,119 @@ export class InlineAi {
 
   private send(card: Card, prompt: string, pointer = false): void {
     const { path, selection } = card;
-    if (this.app.vault.getFileByPath(path) !== card.file || !this.bridge.getRuntimeInfo().running) conflict();
+    if (!this.sourceCurrent(card) || !this.bridge.getRuntimeInfo().running) conflict();
     if (selection && card.cm) selectionRange(card.cm.state.doc.toString(), selection);
-    const { id } = this.bridge.enqueue(path, prompt, selection, card.book?.context);
+    const settings=this.settings?.();
+    const cli=!pointer && !Platform.isMobile && settings?.aiClientMode === "cli";
+    const { id } = this.bridge.enqueue(path, prompt, selection, card.book?.context, cli);
     card.draft = "";
     card.event = this.bridge.events.get(id);
     card.stage = nextStage(card.stage, "send");
     const waitingFrom = card.motion.capture();
     const { header } = this.show(card);
+    if (cli && card.event) {
+      void this.stream(card,card.event,settings,header);
+      card.motion.morph(waitingFrom, () => card.cm?.requestMeasure());
+      card.cm?.focus();
+      return;
+    }
     const short = `oldeng-team-core: poll_obsidian_events(unread_only=false, mark_consumed=false) #${id}`;
     if (pointer) copy(short);
     action(header, "复制指令", () => copy(short), "tc-ai-btn-ghost", "terminal");
     action(header, "取消", () => { this.bridge.events.cancel(id); this.close(card); }, "tc-ai-btn-ghost", "x");
     card.motion.morph(waitingFrom, () => card.cm?.requestMeasure());
     card.cm?.focus();
+  }
+
+  private async stream(card: Card, event: PromptEvent, settings: CliSettings, header: HTMLElement): Promise<void> {
+    const controller=card.cli=new AbortController();
+    const live=()=>card.cli===controller && !controller.signal.aborted && !card.motion.closing && card.stage==="waiting";
+    const win=header.ownerDocument.defaultView!;
+    const title=header.querySelector<HTMLElement>(".tc-ai-title")!;
+    title.setText("AI 生成中…");
+    const body=card.root.createDiv({cls:"tc-ai-body"});
+    const trace=body.createEl("details",{cls:"tc-ai-trace"});
+    trace.hidden=true;
+    const summary=trace.createEl("summary");
+    summary.createSpan({text:"思考与工具过程"});
+    const latest=summary.createSpan({cls:"tc-ai-trace-latest"});
+    const log=trace.createDiv({cls:"tc-ai-trace-log"});
+    trace.ontoggle=()=>card.cm?.requestMeasure();
+    const pane=body.createDiv({cls:"tc-ai-reply-pane"});
+    const answer=pane.createDiv({cls:"tc-ai-answer markdown-rendered"});
+    let text="", steps="", status="", frame=0, rendering=false, painted="";
+    const schedule=()=>{ if (!frame && live()) frame=win.requestAnimationFrame(()=>void paint()); };
+    const paint=async()=>{
+      frame=0;
+      if (!live()) return;
+      if (steps) {
+        trace.hidden=false;
+        latest.setText(status.slice(-90));
+        log.setText(steps);
+      }
+      // Interactive blocks are mounted once, from the completed answer only.
+      const markdown=text.split(/^```interactive-html\b/m,1)[0];
+      if (rendering || painted===markdown) { card.cm?.requestMeasure(); return; }
+      rendering=true;
+      painted=markdown;
+      const render=new Component();
+      render.load();
+      const target=createDiv();
+      try { await MarkdownRenderer.render(this.app,markdown,target,card.path,render); }
+      catch { target.textContent=markdown; }
+      rendering=false;
+      if (!live()) {render.unload();return;}
+      const follow=pane.scrollHeight-pane.scrollTop-pane.clientHeight<24;
+      card.render?.unload();
+      card.render=render;
+      answer.replaceChildren(target);
+      if (follow) pane.scrollTop=pane.scrollHeight;
+      card.cm?.requestMeasure();
+      if (text.split(/^```interactive-html\b/m,1)[0]!==painted) schedule();
+    };
+    const edit=()=>{
+      if (card.motion.closing || card.event!==event || card.stage!=="waiting") return;
+      if (!controller.signal.aborted) controller.abort();
+      this.bridge.events.cancel(event.id);
+      card.cli=undefined;
+      card.event=card.history[card.activeTurn]?.event;
+      card.draft=event.prompt;
+      card.stage="composing";
+      this.input(card);
+    };
+    const stop=action(header,"停止",edit,"tc-ai-btn-ghost tc-ai-stop","square");
+    action(header,"关闭",()=>this.close(card),"tc-ai-btn-ghost","x");
+    try {
+      const adapter=this.app.vault.adapter as {getBasePath?:()=>string};
+      await runCli(settings,adapter.getBasePath?.() ?? "",cliPrompt(event,card.history),controller.signal,part=>{
+        if (!live() || part.type==="done") return;
+        if (part.type==="text") text+=part.text;
+        else {
+          status=part.type==="thinking" ? part.text : `${part.type==="tool_use" ? "调用" : "完成"} · ${part.text}`;
+          steps=(steps+(part.type==="thinking" ? part.text : `\n${status}\n`)).slice(-12000);
+        }
+        schedule();
+      });
+      if (!live()) return;
+      if (!text.trim()) throw new Error("命令未返回正文");
+      if (this.bridge.events.get(event.id)!==event || !this.sourceCurrent(card)) conflict("原文件或请求已失效");
+      this.checkBookAccess(card.path);
+      // CLI returns Markdown rather than MCP arguments; fenced widgets remain optional.
+      const reply=parseReply({event_id:event.id,message:text.trimEnd(),visual_type:"none"});
+      card.stage=nextStage(card.stage,"reply");
+      await this.answer(card,event,reply);
+    } catch (error) {
+      if (!live()) return;
+      stop.remove();
+      header.querySelector(".tc-ai-pulse")?.remove();
+      title.setText("生成失败");
+      body.createDiv({cls:"tc-ai-cli-error",text:`${error instanceof Error ? error.message : String(error)}。请检查本机 CLI 路径和参数，或在设置中切回 MCP。`});
+      action(header,"重新编辑",edit,"tc-ai-btn-ghost");
+      card.cm?.requestMeasure();
+    } finally {
+      if (frame) win.cancelAnimationFrame(frame);
+      if (card.cli===controller) card.cli=undefined;
+    }
   }
 
   private input(card: Card, reference?: { header: HTMLElement; body: HTMLElement; pane: HTMLElement }): void {
@@ -548,18 +662,30 @@ export class InlineAi {
     if (card.history.length > 1) this.turns(card, header, pane);
     const controls = root.createDiv({ cls: "tc-ai-actions" });
     const secondary = controls.createDiv({ cls: "tc-ai-actions-group" });
-    action(secondary, "复制回复", () => copy(replyMarkdown(card.history[card.activeTurn].reply)), "tc-ai-btn-ghost", "copy");
+    const standalone = card.book?.standalone;
+    const output = () => {
+      const markdown = replyMarkdown(card.history[card.activeTurn].reply);
+      return card.book?.standalone ? `${markdown.trimEnd()}\n\n${card.book.context.citation}` : markdown;
+    };
+    const copyLabel=card.book?.context.page ? "复制（带页码引用）" : "复制（带章节引用）";
+    action(secondary, standalone ? copyLabel : "复制回复", () => copy(output()), "tc-ai-btn-ghost", "copy");
     action(secondary, "继续追问", () => {
       card.stage = nextStage(card.stage, "follow");
       this.input(card, { header, body, pane });
     }, "tc-ai-btn-ghost", "message-square-plus");
     action(controls, "关闭", () => this.close(card), "tc-ai-btn-ghost");
-    const primary = action(controls, card.book ? "存为批注" : "插入到下方", () => {
+    const primary = action(controls, standalone ? "插入到分屏笔记" : card.book ? "存为批注" : "插入到下方", () => {
       const turn = card.history[card.activeTurn];
-      if (this.app.vault.getFileByPath(card.path) !== card.file || this.bridge.events.get(turn.event.id) !== turn.event) conflict();
+      if (!this.sourceCurrent(card) || this.bridge.events.get(turn.event.id) !== turn.event) conflict();
       if (card.book) {
         if (primary.disabled || card.motion.closing) return;
         this.checkBookAccess(card.path);
+        if (card.book.standalone) {
+          const path = insertPdfReply(this.app, card.book.host, card.path, output());
+          new Notice(`已插入到 ${path}`);
+          this.close(card);
+          return;
+        }
         primary.disabled = true;
         void card.book.save(replyMarkdown(turn.reply)).then(() => {
           new Notice("AI 回复已存为批注");
@@ -571,11 +697,11 @@ export class InlineAi {
         return;
       }
       const doc = card.cm.state.doc;
-      const end = turn.event.selection ? selectionRange(doc.toString(), turn.event.selection).to : doc.length;
+      const end = turn.event.selection ? selectionRange(doc.toString(), turn.event.selection).to : Math.min(card.at, doc.length);
       const at = doc.lineAt(end).to;
       card.cm.dispatch(replyInsertion(doc.toString(), at, replyMarkdown(turn.reply)));
       this.close(card);
-    }, "mod-cta", card.book ? "highlighter" : "corner-down-left");
+    }, "mod-cta", card.book && !standalone ? "highlighter" : "corner-down-left");
     card.motion.morph(fromHeight, () => cm?.requestMeasure());
     cm?.requestMeasure();
   }
@@ -584,19 +710,34 @@ export class InlineAi {
     const card = await this.target(path, "diff", event);
     const body = before.replace(/\r\n/g, "\n");
     if (card.cm.state.doc.toString() !== body) { this.close(card); conflict(); }
-    const range = card.selection ? selectionRange(body, card.selection) : { from: 0, to: body.length };
+    const selRange = card.selection ? selectionRange(body, card.selection) : null;
     const updated = after.replace(/\r\n/g, "\n");
     const computed = computeUnifiedDiff(body, updated, 2);
     const removedMarks: Array<{ from: number; to: number }> = [];
     for (const line of computed.lines) {
       if (line.kind !== "removed" || !line.oldLine || line.oldLine > card.cm.state.doc.lines) continue;
       const docLine = card.cm.state.doc.line(line.oldLine);
-      const from = card.selection ? Math.max(docLine.from, range.from) : docLine.from;
-      const to = card.selection ? Math.min(docLine.to, range.to) : docLine.to;
+      const from = selRange ? Math.max(docLine.from, selRange.from) : docLine.from;
+      const to = selRange ? Math.min(docLine.to, selRange.to) : docLine.to;
       if (from < to) removedMarks.push({ from, to });
     }
+    const diffLine = (() => {
+      let lastOld = 0;
+      for (const line of computed.lines) {
+        if (line.oldLine) lastOld = line.oldLine;
+        if (line.kind !== "context") return line.oldLine ?? (lastOld || 1);
+      }
+      return 0;
+    })();
+    const anchor = selRange
+      ? selRange.to
+      : event
+        ? Math.min(card.at, body.length)
+        : diffLine
+          ? card.cm.state.doc.line(Math.min(diffLine, card.cm.state.doc.lines)).to
+          : Math.min(card.at, body.length);
     const fromHeight = card.motion.capture();
-    const { header, body: stageBody } = this.show(card, range, removedMarks);
+    const { header, body: stageBody } = this.show(card, { from: anchor, to: anchor }, removedMarks);
     renderDiff(stageBody, header, computed, summary);
     const controls = card.root.createDiv({ cls: "tc-ai-actions" });
     return new Promise<boolean>(resolve => {

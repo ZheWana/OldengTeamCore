@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import { DOMParser } from "linkedom";
 import { zipSync } from "fflate/browser";
 import type { App } from "obsidian";
@@ -13,6 +14,29 @@ vi.mock("obsidian",async original=>({...await original<object>(),loadPdfJs:async
 afterEach(()=>{vi.unstubAllGlobals();getDocument.mockReset();});
 
 describe("ebook import guards", () => {
+  it("collects a local EPUB as a private, content-addressed attachment with one linked card",async()=>{
+    const data=fixtureEpub();
+    const expected=`私人笔记/assets/tc-sha256-${createHash("sha256").update(data).digest("hex")}.epub`;
+    const files=new Map<string,Buffer>();
+    const adapter={
+      exists:async(path:string)=>files.has(path),mkdir:async()=>{},
+      stat:async(path:string)=>files.has(path) ? {type:"file",size:files.get(path)!.length,mtime:1,ctime:1} : null,
+      appendBinary:async(path:string,chunk:ArrayBuffer)=>{files.set(path,Buffer.concat([files.get(path)??Buffer.alloc(0),Buffer.from(chunk)]));},
+      rename:async(from:string,to:string)=>{files.set(to,files.get(from)!);files.delete(from);},
+      remove:async(path:string)=>{files.delete(path);}
+    };
+    const create=vi.fn(async(path:string,body:string)=>{files.set(path,Buffer.from(body));return {path};});
+    const vault={adapter,configDir:".obsidian",getMarkdownFiles:()=>[],getAbstractFileByPath:()=>null,getFolderByPath:()=>({}),create};
+    const library=new BookLibrary({vault} as unknown as App,()=>"Alice",vi.fn(),vi.fn(),new ReadingState({},new SerializedPluginData({},vi.fn())));
+    const source={format:"epub" as const,size:data.length,read:async(start:number,length:number)=>data.slice(start,start+length),checkUnchanged:vi.fn(async()=>{}),close:vi.fn(async()=>{})};
+    const book=await library.collectExternalBook("航海日志.EPUB",source);
+    expect(book).toEqual({path:"私人笔记/书库/《航海日志》.md",title:"航海日志",ebook:expected});
+    expect(files.get(expected)).toEqual(Buffer.from(data));
+    expect(files.get(book.path)?.toString()).toContain(`ebook: "[[${expected}]]"`);
+    expect(files.size).toBe(2);
+    expect(source.checkUnchanged).toHaveBeenCalledTimes(2);
+    expect(source.close).not.toHaveBeenCalled();
+  });
   it.each([["a.pdf", "PK\x03\x04"], ["a.epub", "%PDF-"], ["a.pdf", "%PDF"], ["a.epub", "PK\x05\x06"]])("rejects incorrect headers for %s", async (name, data) => {
     await expect(validateFile(new File([data], name), "ebook")).rejects.toThrow(/不是有效的 (PDF|EPUB)/);
   });

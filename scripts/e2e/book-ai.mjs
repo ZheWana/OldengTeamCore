@@ -57,8 +57,8 @@ export async function withBookAi(desktop, { evaluate, send, wait }, test) {
     assert.equal(event.book.bookPath,event.path);
     return event;
   };
-  const reply = async (event,message,widget_html) => {
-    const result = await tool('reply_to_event',{event_id:event.id,message,widget_html});
+  const reply = async (event,message,visual_type,widget_html) => {
+    const result = await tool('reply_to_event',{event_id:event.id,message,visual_type,widget_html});
     assert.ok(result.displayed);
     await wait(`!!document.querySelector('.tc-book-ai[data-stage=replied]:not(.is-morphing) .tc-ai-answer')`, 'reader answer');
   };

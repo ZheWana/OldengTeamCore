@@ -54,6 +54,7 @@ export function replaceSelection(body: string, selection: PromptSelection, repla
 export interface BookPrompt {
   title: string;
   bookPath: string;
+  citation?: string;
   chapter?: string;
   page?: number;
   quote: string;
@@ -69,6 +70,7 @@ export interface PromptEvent {
   createdAt: number;
   selection: PromptSelection | null;
   consumedAt?: number;
+  localOnly?: boolean;
 }
 
 export class PromptQueue {
@@ -89,14 +91,16 @@ export class PromptQueue {
     if (!this.allowPrivate()) this.events = this.events.filter(event => !isPrivatePath(event.path));
   }
 
-  push(path: string, prompt: string, selection: PromptSelection | null, book?: BookPrompt) {
+  push(path: string, prompt: string, selection: PromptSelection | null, book?: BookPrompt, localOnly = false) {
     if (book && (selection || book.bookPath !== path)) conflict("书籍卡与阅读选区不匹配");
     if (isPrivatePath(path) && !this.allowPrivate()) throw new BridgeError("permission_denied", "未授权 AI 访问私人笔记");
     const event: PromptEvent = { id: ++this.sequence, type: book ? "book_prompt" : selection ? "selection_prompt" : "note_prompt", createdAt: Date.now(), path, prompt, selection };
     if (book) event.book = { ...book };
+    if (localOnly) event.localOnly = true;
     this.onAdvance?.(this.sequence);
     if (this.events.length === 50) this.events.shift();
     this.events.push(event);
+    if (localOnly) return { id: event.id, delivered: false };
     let delivered = false;
     for (const listener of this.listeners) if (listener(event)) delivered = true;
     return { id: event.id, delivered };
@@ -109,7 +113,7 @@ export class PromptQueue {
 
   poll(unread = true, consume = true) {
     this.purgeDenied();
-    return this.events.filter(e => !unread || !e.consumedAt).map(e => {
+    return this.events.filter(e => !e.localOnly && (!unread || !e.consumedAt)).map(e => {
       if (consume) e.consumedAt ??= Date.now();
       return { ...e };
     });

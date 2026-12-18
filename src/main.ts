@@ -19,7 +19,8 @@ import { GitRepository } from "./git";
 import { createEmptyFileAuthorRegistry, FileAuthorService } from "./file-authors";
 import { AuthorDisplayService } from "./author-display";
 import { AGENTS_GUIDE_PATH, FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
-import { SerializedPluginData } from "./persistence";
+import type { SerializedPluginData } from "./persistence";
+import { openLocalState } from "./local-state";
 import { QuickAuthorModal } from "./quick-author-modal";
 import { LocalAiBridgeServer, type AiBridgeRuntimeInfo } from "./ai-bridge";
 import { conflict } from "./ai-events";
@@ -38,6 +39,9 @@ import { ReadingState } from "./reading-state";
 import { BookCardBanners } from "./ui/book-card-banner";
 import { blurAndroidEditor, BookReaderView, READER_VIEW_TYPE, openBookReader } from "./ui/book-reader-view";
 import { BOOKSHELF_VIEW_TYPE, BookNoteModal, BookshelfView } from "./ui/bookshelf-view";
+import { EXTERNAL_PDF_LABEL, EXTERNAL_PDF_VIEW, ExternalPdfView, openLocalPdf, openPdfStart, READER_FORMATS } from "./ui/external-pdf-view";
+import { isReaderBook } from "./standalone-pdf";
+import { applyParagraphSpacing } from "./editor-spacing";
 
 function createInstallationId(): string {
   const bytes = new Uint8Array(24);
@@ -63,6 +67,7 @@ export default class TeamCorePlugin extends Plugin {
   private authorService!: FileAuthorService;
   private lastAuthorRefreshAt: number | undefined;
   private persistentData!: SerializedPluginData;
+  private files!: Awaited<ReturnType<typeof openLocalState>>;
   private restartRequiredModalOpen = false;
   private aiBridge!: LocalAiBridgeServer;
   private inlineAi?: InlineAi;
@@ -70,26 +75,37 @@ export default class TeamCorePlugin extends Plugin {
   private books!: BookLibrary;
   private pullingQqInbox = false;
   private lastQqInboxPullAt = 0;
+  private readonly noteWindows = new Set<Window>();
+
+  private trackNoteWindow(win: Window): void {
+    this.noteWindows.add(win);
+    applyParagraphSpacing(win.document.body, this.teamCoreSettings.editorParagraphSpacing);
+  }
 
   async onload(): Promise<void> {
     this.registerMarkdownCodeBlockProcessor("interactive-html", renderInteractiveBlock);
     if (Platform.isMobile) trackMobileKeyboard(this,window);
-    const storedData: unknown = await this.loadData() as unknown;
-    this.persistentData = new SerializedPluginData(storedData, (data) => this.saveData(data));
-    const local = storedData && typeof storedData === "object" ? storedData as { inboxReceipts?: unknown; diagnosticLogs?: unknown } : {};
-    this.inboxReceipts = new InboxReceipts(local.inboxReceipts, (inboxReceipts) => this.persistentData.update({ inboxReceipts }));
-    this.teamCoreSettings = mergeSettings(storedData);
+    this.files = await openLocalState(this.app.vault.adapter, this.app.vault.configDir, await this.loadData(), data => this.saveData(data));
+    const { config: storedData, local, privateSyncState, state } = this.files;
+    this.persistentData = this.files.settings;
+    this.inboxReceipts = new InboxReceipts(local.inboxReceipts, inboxReceipts => state.update({ inboxReceipts }));
+    this.teamCoreSettings = mergeSettings({ ...storedData, privateSyncState });
+    this.trackNoteWindow(window);
+    this.app.workspace.iterateAllLeaves(leaf => this.trackNoteWindow(leaf.view.containerEl.win));
+    this.registerEvent(this.app.workspace.on("window-open", (_, win) => this.trackNoteWindow(win)));
+    this.registerEvent(this.app.workspace.on("window-close", (_, win) => { this.noteWindows.delete(win); }));
+    const reading = new ReadingState({ ...local, readingPreferences: storedData.readingPreferences }, state, this.persistentData);
     // Attachment retirement is shared through .team/assets-manifest.json.
     // Discard the former local-only queue rather than letting a device-specific
     // timestamp continue to influence shared object cleanup.
-    if (storedData && typeof storedData === "object" && !Array.isArray(storedData) && "assetRetention" in storedData) {
+    if ("assetRetention" in storedData) {
       await this.persistentData.remove(["assetRetention"]);
     }
     if (!this.teamCoreSettings.installationId) {
       this.teamCoreSettings.installationId = createInstallationId();
       await this.persistentData.update({ installationId: this.teamCoreSettings.installationId });
     }
-    this.logger = new PluginLogger(() => false, parseLogEntries(local.diagnosticLogs), (entries) => this.persistDiagnosticLogs(entries));
+    this.logger = new PluginLogger(() => false, parseLogEntries(this.files.diagnosticLogs), (entries) => this.persistDiagnosticLogs(entries));
     this.registerDomEvent(window, "error", (event) => {
       this.logger.error("未捕获运行时错误", { message: event.message, source: event.filename, line: event.lineno, column: event.colno });
     });
@@ -103,12 +119,13 @@ export default class TeamCorePlugin extends Plugin {
     this.statusProgress = this.statusBar.createEl("progress", { cls: "team-core-status-progress" });
     this.statusProgress.hidden = true;
     this.coordinator = new SyncCoordinator(this.app, () => this.teamCoreSettings, {
+      reading,
       onSnapshot: (snapshot) => this.updateSnapshot(snapshot),
       onNotice: (message) => new Notice(message),
       onRestartRequired: () => this.openRestartRequiredModal(),
       onPrivateSyncState: async (state) => {
         this.teamCoreSettings.privateSyncState = state;
-        await this.saveSettings();
+        await this.files.privateState.update({ value: state });
       },
       onPendingDeletionPaths: async (paths) => {
         this.teamCoreSettings.pendingDeletionPaths = paths;
@@ -131,6 +148,8 @@ export default class TeamCorePlugin extends Plugin {
     }, this.logger);
     this.authorService = this.createFileAuthorService();
     this.aiBridge = new LocalAiBridgeServer({
+      sequence: typeof local.aiBridgeSeq === "number" ? local.aiBridgeSeq : 0,
+      saveSequence: aiBridgeSeq => state.update({ aiBridgeSeq }),
       app: this.app,
       getSettings: () => this.teamCoreSettings,
       getSnapshot: () => this.latestSnapshot,
@@ -164,7 +183,7 @@ export default class TeamCorePlugin extends Plugin {
     const desktop = desktopTools(Platform);
     if (desktop) {
       this.registerEditorExtension(inlineAiField);
-      this.inlineAi = new InlineAi(this.app, this.aiBridge);
+      this.inlineAi = new InlineAi(this.app, this.aiBridge, () => this.teamCoreSettings);
       this.registerEvent(this.app.workspace.on("layout-change", () => this.inlineAi?.checkViews()));
       this.registerEvent(this.app.workspace.on("file-open", () => this.inlineAi?.checkViews()));
       this.addCommand({ id: "send-to-ai", name: "发送给 AI", editorCallback: (editor, view) => this.sendToAi(editor, view.file) });
@@ -225,7 +244,6 @@ export default class TeamCorePlugin extends Plugin {
         this.registerView(type, leaf => new MobileRestoredView(leaf, type));
       }
     }
-    const reading = new ReadingState(storedData, this.persistentData);
     this.books = new BookLibrary(this.app, () => this.teamCoreSettings.gitUsername, (path) => this.coordinator.ensurePublicAsset(path),()=>this.coordinator.awaitStaging(),reading);
     const recent=this.books.recent;
     this.register(()=>recent.shutdown());
@@ -236,6 +254,11 @@ export default class TeamCorePlugin extends Plugin {
     this.addChild(new BookCardBanners(this.app, this.books, reading, this.inlineAi));
     annotationPreview(this,this.books.annotations);
     this.registerView(READER_VIEW_TYPE, (leaf) => new BookReaderView(leaf, this.books, reading, this.inlineAi));
+    if (Platform.isDesktopApp) {
+      this.registerView(EXTERNAL_PDF_VIEW,leaf=>new ExternalPdfView(leaf,reading));
+      this.addCommand({id:"open-external-pdf",name:EXTERNAL_PDF_LABEL,callback:()=>void openPdfStart(this.app)});
+      this.registerObsidianProtocolHandler("team-core-pdf",data=>openLocalPdf(this.app,data.pdf ?? data.file ?? data.path));
+    }
     this.registerView(KANBAN_VIEW_TYPE, (leaf) => new TeamCoreKanbanView(leaf, {
       reading,
       onOpenAsMarkdown: async (targetLeaf) => this.openKanbanLeafAsMarkdown(targetLeaf),
@@ -272,6 +295,24 @@ export default class TeamCorePlugin extends Plugin {
     this.addRibbonIcon("kanban", "打开看板", () => void this.openKanban());
     this.addRibbonIcon("library", "打开书架", () => void this.openBookshelf());
     this.addCommand({ id: "open-bookshelf", name: "打开书架", callback: () => void this.openBookshelf() });
+    const readerLabel = "用 Team Core 阅读器打开";
+    const readable = (file:TFile) => isReaderBook(file.path,this.app.vault.configDir);
+    const openReader = (file: TFile) => {
+      const book = this.books.findBookCard(file.path) ?? { path: "", title: file.name, ebook: file.path };
+      void openBookReader(this.app, book).catch(() => new Notice("无法打开电子书"));
+    };
+    this.addCommand({ id: "open-pdf-reader", name: readerLabel, callback: () => {
+      const active = this.app.workspace.getActiveFile();
+      if (active && readable(active)) return openReader(active);
+      class BookPicker extends FuzzySuggestModal<TFile> {
+        getItems(): TFile[] { return this.app.vault.getFiles().filter(readable); }
+        getItemText(file: TFile): string { return file.path; }
+        onChooseItem(file: TFile): void { openReader(file); }
+      }
+      const picker = new BookPicker(this.app);
+      picker.setPlaceholder(`选择要阅读的 ${READER_FORMATS}`);
+      picker.open();
+    } });
     this.addCommand({ id: "jump-to-book-annotation", name: "跳转到批注原文", editorCallback: (editor, ctx) => {
       if (!ctx.file) return;
       try {
@@ -315,6 +356,10 @@ export default class TeamCorePlugin extends Plugin {
       this.refreshKanbanHeaderButtons();
     });
     this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
+      if (file instanceof TFile && readable(file)) {
+        menu.addItem(item => item.setTitle(readerLabel).setIcon("book-open").onClick(() => openReader(file)));
+        return;
+      }
       if (!(file instanceof TFile) || file.extension !== "md") return;
       const isBoard = this.isKanbanFileByCache(file);
       menu.addItem((item) => item
@@ -385,6 +430,8 @@ export default class TeamCorePlugin extends Plugin {
   }
 
   onunload(): void {
+    for (const win of this.noteWindows) applyParagraphSpacing(win.document.body, "default");
+    this.noteWindows.clear();
     this.logger?.flush();
     this.conflictEditor?.close();
     this.conflictEditor = undefined;
@@ -399,7 +446,9 @@ export default class TeamCorePlugin extends Plugin {
   }
 
   async saveSettings(): Promise<void> {
-    await this.persistentData.update(this.teamCoreSettings);
+    for (const win of this.noteWindows) applyParagraphSpacing(win.document.body, this.teamCoreSettings.editorParagraphSpacing);
+    const { privateSyncState, ...settings } = this.teamCoreSettings;
+    await Promise.all([this.files.privateState.update({ value: privateSyncState }), this.persistentData.update(settings)]);
     this.authorService = this.createFileAuthorService();
     void this.refreshNoteAuthors();
     this.coordinator?.start();
@@ -1355,7 +1404,7 @@ export default class TeamCorePlugin extends Plugin {
   }
 
   private persistDiagnosticLogs(entries: readonly LogEntry[]): void {
-    void this.persistentData.update({ diagnosticLogs: [...entries] }).catch((error: unknown) => {
+    void this.files.diagnostics.update({ entries: [...entries] }).catch((error: unknown) => {
       console.warn("[Oldeng Team Core] 无法持久化诊断日志", error);
     });
   }

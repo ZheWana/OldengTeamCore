@@ -11,7 +11,6 @@ export const AI_BRIDGE_SERVER_NAME = "oldeng-team-core";
 export const AI_BRIDGE_PLUGIN_DIR = "plugins/team-core";
 export const AI_BRIDGE_SHIM_FILENAME = "mcp-stdio.mjs";
 export const AI_BRIDGE_STATE_FILENAME = "ai-bridge.json";
-export const AI_BRIDGE_SEQ_FILENAME = "ai-bridge-seq.json";
 
 export function externalAiPrompt(vaultName: string): string {
   return `请通过 ${AI_BRIDGE_SERVER_NAME} MCP 与 Obsidian 知识库「${vaultName}」开始实时协作：先调用 poll_obsidian_events 处理积压请求，队列空时调用 watch_obsidian_events 挂起后台监听，唤醒后按工具说明与 AGENTS.md 规范持续协作。`;
@@ -33,10 +32,6 @@ export function aiBridgeShimPath(configDir: string): string {
 
 export function aiBridgeStatePath(configDir: string): string {
   return normalizeVaultPath(`${configDir}/${AI_BRIDGE_PLUGIN_DIR}/${AI_BRIDGE_STATE_FILENAME}`);
-}
-
-export function aiBridgeSeqPath(configDir: string): string {
-  return normalizeVaultPath(`${configDir}/${AI_BRIDGE_PLUGIN_DIR}/${AI_BRIDGE_SEQ_FILENAME}`);
 }
 
 export function renderAgentsMarkdown(settings: Pick<TeamCoreSettings, "authorDisplayMappings">, configDir: string): string {

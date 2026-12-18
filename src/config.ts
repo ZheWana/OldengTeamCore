@@ -112,7 +112,8 @@ export function importPrivateSettings(encoded: string, current: TeamCoreSettings
   if (!parsed || typeof parsed !== "object") throw new Error("私人笔记配置字符串格式无效");
   const bundle = parsed as Partial<PrivateImportBundle>;
   if (bundle.version !== 1 || !bundle.settings || typeof bundle.settings !== "object") throw new Error("不支持的私人笔记配置版本");
-  const next = { ...current, ...bundle.settings, privateSyncEnabled: true };
+  const { editorParagraphSpacing, aiClientMode, aiCliProvider, aiCliCommand, aiCliExtraArgs } = current;
+  const next = { ...current, ...bundle.settings, privateSyncEnabled: true, editorParagraphSpacing, aiClientMode, aiCliProvider, aiCliCommand, aiCliExtraArgs };
   return normalizeSettings(next);
 }
 
@@ -193,6 +194,12 @@ export function mergeSettings(data: unknown): TeamCoreSettings {
     pendingPublicMoves: Array.isArray(input.pendingPublicMoves) ? input.pendingPublicMoves : DEFAULT_SETTINGS.pendingPublicMoves,
     publicSyncTransaction: normalizePublicSyncTransaction(input.publicSyncTransaction),
     lazyAttachments: typeof input.lazyAttachments === "boolean" ? input.lazyAttachments : DEFAULT_SETTINGS.lazyAttachments,
+    editorParagraphSpacing: input.editorParagraphSpacing === "default" || input.editorParagraphSpacing === "relaxed"
+      ? input.editorParagraphSpacing : DEFAULT_SETTINGS.editorParagraphSpacing,
+    aiClientMode: input.aiClientMode === "cli" ? "cli" : "mcp",
+    aiCliProvider: input.aiCliProvider === "opencode" || input.aiCliProvider === "codex" || input.aiCliProvider === "custom" ? input.aiCliProvider : "claude",
+    aiCliCommand: typeof input.aiCliCommand === "string" ? input.aiCliCommand.trim() : "",
+    aiCliExtraArgs: typeof input.aiCliExtraArgs === "string" ? input.aiCliExtraArgs : "",
     aiBridgeEnabled: typeof input.aiBridgeEnabled === "boolean" ? input.aiBridgeEnabled : DEFAULT_SETTINGS.aiBridgeEnabled,
     aiBridgeAllowWrite: typeof input.aiBridgeAllowWrite === "boolean" ? input.aiBridgeAllowWrite : DEFAULT_SETTINGS.aiBridgeAllowWrite,
     aiBridgeAllowPrivateNotes: typeof input.aiBridgeAllowPrivateNotes === "boolean" ? input.aiBridgeAllowPrivateNotes : DEFAULT_SETTINGS.aiBridgeAllowPrivateNotes,

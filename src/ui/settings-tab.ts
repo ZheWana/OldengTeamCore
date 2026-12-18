@@ -9,6 +9,9 @@ import { requestConfirmation } from "../confirm";
 import { AGENTS_GUIDE_PATH, AGENTS_RULES_PATH, PRIVATE_FOLDER } from "../constants";
 import { buildDefaultAgentsRules } from "../agents-guide";
 import type { AiBridgeRuntimeInfo } from "../ai-bridge";
+import { renderAiClient, clientAliases } from "./ai-client-settings";
+import { segments } from "./segments";
+import { windowsPdfMenu } from "../windows-pdf";
 import { fetchRemoteTeamConfig, pushRemoteTeamConfig } from "../remote-config";
 import { DEFAULT_INBOX_NOTE_PATH, extractNoteSections, resolveInboxTargetPath } from "../inbox-pull";
 import { AgentsRulesModal, AuthorDisplayMappingsModal, SharedPluginsModal } from "./settings-modals";
@@ -109,7 +112,11 @@ export class TeamCoreSettingTab extends PluginSettingTab {
         this.toggleDefinition("按需下载附件", "lazyAttachments", "默认开启。平时同步不会一次性下载所有历史大图，只有你点开带图笔记时才会自动加载，打开速度更快、更省空间。"),
         this.downloadAllAttachmentsDefinition()
       ]),
+      this.group("编辑与视图", [this.spacingDefinition()]),
       this.group("团队视图", [this.teamViewsDefinition()]),
+      ...(Platform.isDesktopApp && Platform.isWin ? [this.group("本机 PDF / EPUB 临时阅读",[{
+        name:"Windows 文件管理器右键菜单（.pdf / .epub）",aliases:["PDF","EPUB","临时阅读"],render:setting=>this.pdfMenu(setting)
+      }])] : []),
       this.group("灵感收件箱", this.inboxTargetDefinitions()),
       this.group("私人笔记多端同步", this.privateSyncDefinitions()),
       ...(desktopTools(Platform) ? [this.group("AI 协作与本地接口", this.aiBridgeDefinitions())] : []),
@@ -158,8 +165,12 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     this.addAutoSyncIdleControl(new Setting(containerEl));
     this.addToggleControl(new Setting(containerEl).setName("按需下载附件").setDesc("默认开启。平时同步不会一次性下载所有历史大图，只有你点开带图笔记时才会自动加载，打开速度更快、更省空间。"), "lazyAttachments");
     this.addDownloadAllAttachmentsAction(new Setting(containerEl).setName("下载全部远端附件").setDesc("一次性把云端所有历史图片和附件都下载到本机，方便断网离线浏览。"));
+    new Setting(containerEl).setName("编辑与视图").setHeading();
+    const spacing = this.spacingDefinition();
+    spacing.render(new Setting(containerEl).setName(spacing.name).setDesc(spacing.desc));
     new Setting(containerEl).setName("团队视图").setHeading();
     this.addTeamViewsActions(new Setting(containerEl).setName("打开团队视图").setDesc(this.teamViewsDescription()));
+    if (Platform.isDesktopApp && Platform.isWin) this.pdfMenu(new Setting(containerEl).setName("Windows 文件管理器右键菜单（.pdf / .epub）"));
     this.renderInboxTargetSettings(containerEl);
     this.renderPrivateSyncSettings(containerEl);
     if (desktopTools(Platform)) this.renderAiBridgeSettings(containerEl);
@@ -408,6 +419,23 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       button.buttonEl.appendText("导入远端");
       button.onClick(() => void this.teamPlugin.confirmClone());
     });
+  }
+
+  private spacingDefinition() {
+    const labels = { default: "默认", comfortable: "舒适", relaxed: "宽松" };
+    return {
+      name: "正文段间距",
+      desc: "仅影响本机的笔记编辑和阅读视图。选择「默认」可恢复主题原有间距。",
+      aliases: ["段落间距", "排版", "Typora", "编辑器", "editorParagraphSpacing"],
+      render: (setting: Setting) => {
+        setting.settingEl.addClass("tc-spacing-setting");
+        const settings = this.teamPlugin.teamCoreSettings;
+        segments(setting.controlEl, labels, settings.editorParagraphSpacing, value => {
+          settings.editorParagraphSpacing = value;
+          void this.teamPlugin.saveSettings().catch(error => new Notice(`保存设置失败：${String(error)}`));
+        });
+      }
+    } satisfies SettingDefinition;
   }
 
   private teamViewsDefinition(): SettingDefinition {
@@ -813,8 +841,39 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     };
   }
 
-  private aiBridgeDefinitions(): SettingDefinition[] {
-    const definitions: SettingDefinition[] = [
+  private pdfMenu(setting:Setting):void {
+    const vault=this.app.vault.getName();
+    setting.addButton(button=>{
+      let enabled=false;
+      const refresh=async()=>{
+        button.setDisabled(true).setButtonText("正在读取…");
+        try {
+          enabled=await windowsPdfMenu("query",vault);
+          setting.setDesc(enabled ? "当前 Windows 用户已注册 PDF 和 EPUB 右键菜单。移除后可重新绑定当前库。" : `尚未全部注册。为当前 Windows 用户添加或更新两个入口，用「${vault}」临时阅读库外 PDF 和 EPUB。`);
+          button.setButtonText(enabled ? "移除右键菜单" : "注册或补齐右键菜单").setDisabled(false);
+        } catch { setting.setDesc("无法读取当前用户的注册表设置"); button.setButtonText("读取失败"); }
+      };
+      void refresh();
+      button.onClick(async()=>{
+        button.setDisabled(true);
+        try {
+          if (!enabled && !await requestConfirmation(this.app,{
+            title:"注册 Windows PDF / EPUB 右键菜单",message:`将为当前 Windows 用户添加或更新 PDF 和 EPUB 右键入口，使用「${vault}」临时阅读。可随时在此移除。`,confirmText:"注册"
+          })) return;
+          await windowsPdfMenu(enabled ? "remove" : "register",vault);
+        } catch (error) { new Notice(String(error)); }
+        finally { await refresh(); }
+      });
+    });
+  }
+
+  private aiBridgeDefinitions() {
+    return [
+      {
+        name: "AI 客户端模式",
+        aliases: clientAliases,
+        render: (setting: Setting) => renderAiClient(setting, this.app.vault.adapter, this.teamPlugin.teamCoreSettings, () => this.teamPlugin.saveSettings())
+      },
       {
         name: "启用本地 AI 桥接服务",
         desc: this.aiBridgeStatusDescription(),
@@ -839,8 +898,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
         aliases: ["AI 规范", "生成桥接配置"],
         render: (setting) => this.addGenerateAiWorkspaceAction(setting)
       }
-    ];
-    return definitions;
+    ] satisfies SettingDefinition[];
   }
 
   private addGenerateAiWorkspaceAction(setting: Setting): void {
@@ -855,23 +913,12 @@ export class TeamCoreSettingTab extends PluginSettingTab {
 
   private renderAiBridgeSettings(container: HTMLElement): void {
     new Setting(container).setName("AI 协作与本地接口").setHeading();
-    this.addAiBridgeToggle(
-      new Setting(container).setName("启用本地 AI 桥接服务").setDesc(this.aiBridgeStatusDescription()),
-      "aiBridgeEnabled"
-    );
-    this.addAiBridgeToggle(
-      new Setting(container).setName("允许 AI 执行写操作与同步").setDesc("开启后，AI 可以帮你改笔记、调作者并触发同步；关掉后 AI 只能看，不能改。"),
-      "aiBridgeAllowWrite"
-    );
-    this.addAiBridgeToggle(
-      new Setting(container).setName("允许 AI 管理私人笔记").setDesc(`默认开启。开启后，AI 可以读写「${PRIVATE_FOLDER}/」里的草稿并帮你发布；关掉后私人笔记对 AI 完全隐身。`),
-      "aiBridgeAllowPrivateNotes"
-    );
-    this.addGenerateAiWorkspaceAction(
-      new Setting(container)
-        .setName("生成知识库 AI 规范与目录级配置")
-        .setDesc("手动重新生成本机 AI 规范与接入配置文件（平时启动插件会自动维护）。")
-    );
+    for (const item of this.aiBridgeDefinitions()) {
+      const setting = new Setting(container).setName(item.name);
+      if (item.desc) setting.setDesc(item.desc);
+      item.render(setting);
+    }
+    new Setting(container).setName("浏览器剪藏").setHeading();
     this.addCopyClipperPairingAction(
       new Setting(container)
         .setName("浏览器剪藏扩展配对")
@@ -1274,6 +1321,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
       component.setValue(this.teamPlugin.teamCoreSettings.privateSyncEnabled);
       component.onChange(async (enabled) => {
         await this.teamPlugin.coordinator.setPrivateSyncEnabled(enabled);
+        await this.teamPlugin.saveSettings();
         this.refreshSettings();
       });
     });

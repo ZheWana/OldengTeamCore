@@ -5,6 +5,7 @@ import type { EpubChapter } from "../epub-reader";
 import type { BookLibrary } from "../book-library";
 import { BookArticleModal } from "./book-article-modal";
 import type { BookAi } from "./book-ai-panel";
+import { epubSourceLabel, pdfSource } from "../standalone-pdf";
 import { thoughtEditor } from "./thought-editor";
 import { isPrivatePath } from "../vault";
 import { groupNotes, peerThreads, threadKey } from "../book-annotations";
@@ -79,6 +80,8 @@ function highlight(chapter: EpubChapter, entries: Note[], author: string, open:(
 
 export class ReaderAnnotations extends Component {
   private book?: AnnotationBook;
+  private paper?: {path:string;title:string;external?:boolean};
+  private regionToggle!: HTMLButtonElement;
   private chapters: EpubChapter[] = [];
   private editor?: ReturnType<typeof thoughtEditor>;
   private pdf?: PdfReader;
@@ -104,9 +107,11 @@ export class ReaderAnnotations extends Component {
     this.drawer = root.createEl("aside", {cls:"tc-thoughts",attr:{"aria-label":"读书批注"}});
     this.drawer.hidden = true;
     this.team = button(top,"全队共读",()=>{ this.all = !this.all; this.paint(); },"users");
-    button(top,"批注",()=>{ if (this.drawer.hidden) this.show(); else this.close(); },"message-square-text");
+    this.team.addClass("tc-book-only");
+    button(top,"批注",()=>{ if (this.drawer.hidden) this.show(); else this.close(); },"message-square-text").addClass("tc-book-only");
     this.registerDomEvent(root.ownerDocument,"selectionchange",()=>this.selection());
     const changed = (path: string) => {
+      if (this.paper?.path === path && !app.vault.getFileByPath(path)) this.ai?.closeBook(root);
       if (!this.book || !path.endsWith(".md")) return;
       const file = app.vault.getFileByPath(path);
       if (path === this.book.path && !file) this.ai?.closeBook(root);
@@ -120,10 +125,12 @@ export class ReaderAnnotations extends Component {
     this.register(()=>{window.clearTimeout(this.timer); this.serial++; this.chapters = []; this.ai?.closeBook(root); this.close();});
   }
 
-  bind(book?: AnnotationBook): void {
+  bind(book?: AnnotationBook, paper?: {path:string;title:string;external?:boolean}): void {
     this.ai?.closeBook(this.root);
     this.close();
     this.book = book;
+    this.paper = paper;
+    this.regionToggle.setAttr("aria-label",paper ? "框选区域" : "框选批注");
     this.serial++;
     this.collection = {sources:[],notes:[]};
     this.all = false;
@@ -151,6 +158,7 @@ export class ReaderAnnotations extends Component {
   }
 
   bindRegion(view: HTMLElement, toggle: HTMLButtonElement): void {
+    this.regionToggle = toggle;
     let drag: {id:number; page:HTMLElement; box:HTMLElement; x:number; y:number} | undefined;
     const enable = (active:boolean) => {
       toggle.setAttr("aria-pressed",String(active));
@@ -193,12 +201,17 @@ export class ReaderAnnotations extends Component {
       const rect = region(e);
       const page = Number(drag.page.dataset.page);
       const valid = rect && rect[2]*drag.page.clientWidth>=5 && rect[3]*drag.page.clientHeight>=5;
+      const bounds = drag.box.getBoundingClientRect();
       cancel();
       // The synthetic click after pointerup must not dismiss the thought form.
       const suppress = (event:MouseEvent) => event.stopImmediatePropagation();
       view.addEventListener("click",suppress,{capture:true,once:true});
       view.win.setTimeout(()=>view.removeEventListener("click",suppress,true),400);
-      if (valid && rect) this.form({kind:"pdf-rect",page,rect,chapter:`第 ${page} 页`,quote:`第 ${page} 页 · 框选区域`});
+      if (valid && rect) {
+        const excerpt: Excerpt = {kind:"pdf-rect",page,rect,chapter:`第 ${page} 页`,quote:`第 ${page} 页 · 框选区域`};
+        if (this.paper) this.paperTools(excerpt, bounds);
+        else this.form(excerpt);
+      }
     },true);
   }
 
@@ -249,7 +262,7 @@ export class ReaderAnnotations extends Component {
   private selection(): void {
     const selection = this.root.ownerDocument.getSelection();
     this.bar.hidden = true;
-    if (!selection?.rangeCount || selection.isCollapsed || !this.book) return;
+    if (!selection?.rangeCount || selection.isCollapsed || (!this.book && !this.paper)) return;
     const range = selection.getRangeAt(0);
     const quote = range.toString();
     if (!quote.trim()) return;
@@ -277,6 +290,9 @@ export class ReaderAnnotations extends Component {
         chapter:chapter.root.querySelector("h1,h2,h3")?.textContent?.trim() || `第 ${chapter.spineIndex+1} 章`};
     }
     const clear = () => { this.bar.hidden = true; selection.removeAllRanges(); };
+    const bounds = this.root.getBoundingClientRect();
+    const rect = Array.from(range.getClientRects()).find(r=>r.right>bounds.left && r.left<bounds.right && r.bottom>bounds.top && r.top<bounds.bottom) ?? range.getBoundingClientRect();
+    if (this.paper) return this.paperTools(excerpt, rect);
     const bar = this.bar;
     bar.empty();
     bar.onmousedown = event => event.preventDefault();
@@ -288,11 +304,43 @@ export class ReaderAnnotations extends Component {
     button(bar,"写想法",()=>{clear(); this.form(excerpt);},"pencil");
     if (this.ai?.running) button(bar,"问 AI",()=>{clear(); void this.ask(excerpt).catch(errorNotice);}).addClass("tc-ask-ai");
     button(bar,"复制",()=>{void navigator.clipboard.writeText(quote).then(clear).catch(errorNotice);},"copy");
+    this.positionBar(rect);
+  }
+
+  private paperTools(excerpt: Excerpt, rect: DOMRect): void {
+    const paper = this.paper, pdf = this.pdf, bar = this.bar;
+    if (!paper || (excerpt.kind && !pdf)) return;
+    const citation=excerpt.kind ? pdfSource(paper.path,excerpt.page,paper.external ? paper.title : undefined)
+      : epubSourceLabel(paper.path,paper.title,excerpt.spine,excerpt.chapter,paper.external);
+    const clear = () => { bar.hidden = true; this.root.ownerDocument.getSelection()?.removeAllRanges(); };
+    bar.empty();
+    bar.onmousedown = e => e.preventDefault();
+    button(bar,"复制引用",()=>{
+      void navigator.clipboard.writeText(`${excerpt.quote.trimEnd()}\n\n${citation}`).then(()=>{
+        clear(); new Notice(excerpt.kind ? "已复制 PDF 页码引用" : "已复制 EPUB 章节引用");
+      }).catch(errorNotice);
+    });
+    const ask = async (ai: BookAi) => {
+      ai.checkBookAccess(paper.path);
+      const image = excerpt.kind === "pdf-rect" ? await pdf?.crop(excerpt.page,excerpt.rect) : undefined;
+      if (paper !== this.paper || pdf !== this.pdf || !this.root.isConnected) return;
+      if (excerpt.kind === "pdf-rect" && !image) throw new Error("截图未生成，请重新框选");
+      await ai.askBook({host:this.root,standalone:true,external:paper.external,image,context:{bookPath:paper.path,title:paper.title,
+        citation,page:excerpt.kind ? excerpt.page : undefined,chapter:excerpt.chapter,quote:excerpt.quote}});
+      this.hideTools();
+    };
+    const ai = this.ai;
+    if (ai?.running) button(bar,"问 AI",()=>{clear(); void ask(ai).catch(errorNotice);}).addClass("tc-ask-ai");
+    if (excerpt.kind === "pdf-rect") button(bar,"取消",clear,"x");
+    this.positionBar(rect);
+  }
+
+  private positionBar(rect: DOMRect): void {
+    const bar = this.bar;
     bar.hidden = false;
     // Native selection actions occupy the space above the text on mobile.
     if (Platform.isMobile) return;
     const bounds = this.root.getBoundingClientRect();
-    const rect = Array.from(range.getClientRects()).find(r=>r.right>bounds.left && r.left<bounds.right && r.bottom>bounds.top && r.top<bounds.bottom) ?? range.getBoundingClientRect();
     const x = Math.max(4,Math.min(bounds.width-bar.offsetWidth-4,rect.left-bounds.left+(rect.width-bar.offsetWidth)/2));
     const above = rect.top-bounds.top-bar.offsetHeight-6;
     const y = above > 4 ? above : Math.min(bounds.height-bar.offsetHeight-4,rect.bottom-bounds.top+6);
