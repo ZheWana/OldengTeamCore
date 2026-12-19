@@ -2,12 +2,14 @@
 
 ## Unreleased
 
+## 0.3.2 - 2026-12-19
+
+- Fix a data-loss bug in 0.3.1: public initialization, import and reset no longer touch private files, history or storage, even with joint sync enabled. Private reset requires separate confirmation and a usable remote index.
 - Stream large WebDAV uploads over desktop HTTP/1.1 without browser preflight, checking the digest before sending the last chunk. Set up public folders once per upload batch and verify unknown Range totals with HEAD.
 - Limit small attachment buffering during scans, reuse S3 signing keys within a batch and check single-part upload bytes against their object hash.
 - Inspect the actual Git content before updating the branch, including initial commits and manual merge results. Pause interrupted merges if the working file or staged version has since changed.
 - Skip redundant Git transfers and index writes on unchanged vaults, reuse author history, and read the private WebDAV manifest without recreating folders. Retry failed staging and show commits still awaiting push after a restart.
 - Serialize sync operations and track public and private results separately. A private retry preserves public conflicts, and public maintenance cannot reuse or authorize a private reset. Resume interrupted public transactions before normal sync.
-- Fix a data-loss bug in 0.3.1: public initialization, import and reset no longer touch private files, history or storage, even with joint sync enabled. Private reset requires separate confirmation and a usable remote index.
 - Preserve private sync history across toggles and credential changes, recheck edits made while disabled, and stop on unreadable folders or recovery journals. Keep edits arriving during transfers queued.
 - Pause private sync on a damaged local history without blocking public sync. A failed attachment transfer no longer moves edits made in a private note back into the public folder.
 - Honor private S3 prefixes. Existing users with a non-empty prefix must verify their data at the bucket root and clear the private prefix to continue there. Re-export old configurations after verification. Public test cleanup deletes only managed attachment objects; WebDAV cleanup requires PROPFIND.
