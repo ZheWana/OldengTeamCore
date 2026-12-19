@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -34,6 +35,10 @@ let outage = false;
 let denyGitWrite = false;
 const davRoot = '/fixture-assets/oldeng-team-core-attachments/v1';
 const managed = `${davRoot}/sha256/${'a'.repeat(64)}`;
+const cacheBody = 'Cache fixture - public bytes';
+let corruptCacheRemote = false;
+const cacheHash = createHash('sha256').update(cacheBody).digest('hex');
+const cachePath = `assets/tc-sha256-${cacheHash}.bin`;
 const unrelated = `${davRoot}/sha256/oldeng-team-core-private/v1/index.json`;
 const objects = new Map([[managed, 'managed'], [unrelated, 'unrelated']]);
 const requests = [];
@@ -46,6 +51,9 @@ const server = createServer(async (req, res) => {
   const json = (status, object) => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(object));
   if (url.pathname === '/team-core-inbox/api/whoami') return json(200, { username: 'fixture-member', isAdmin: admin });
   if (url.pathname === '/team-core-inbox/api/inbox') return json(200, { items: [] });
+  if (url.pathname === `${davRoot}/sha256/${cacheHash}` && ['GET', 'HEAD'].includes(req.method)) {
+    return res.writeHead(200, { 'Content-Length': cacheBody.length }).end(corruptCacheRemote ? 'x'.repeat(cacheBody.length) : cacheBody);
+  }
   if (req.method === 'PROPFIND' && url.pathname === `${davRoot}/sha256/`) {
     return res.writeHead(207, { 'Content-Type': 'application/xml' }).end(`<D:multistatus xmlns:D="DAV:">${[...objects.keys()].map(path => `<D:response><D:href>${path}</D:href><D:propstat><D:prop><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`).join('')}</D:multistatus>`);
   }
@@ -425,7 +433,7 @@ try {
       await until(async () => ref(desktop.vault) === wanted && (await snapshot()).state === 'synced', 'idle fetch of remote commit', 18000);
       assert.equal(read(privateFile), secretBody);
       assert.equal(read(incomingPath), incoming);
-    } finally { await evaluate(`${p}.teamCoreSettings.autoSync=false;${sync}.stop();null`); }
+    } finally { await evaluate(`${p}.teamCoreSettings.autoSync=false;${sync}.start();null`); }
   });
   await run('conflict-editor-cancel-preserves-conflict-and-merged-result-syncs', async () => {
     const writer = join(root, 'conflict-writer');
@@ -675,6 +683,49 @@ try {
     assert.equal(read(target), '# Author assignment fixture\n');
     await evaluate(`(async()=>{await ${sync}.publicStagePersistence;return true})()`);
     assert.equal(await evaluate(`${p}.logger.entries().some(e=>e.message==='Immediate public staging failed')`), false);
+  });
+  await run('public-cache-pin-verify-release-and-rehydrate', async rows => {
+    await evaluate(`(async()=>{await app.vault.adapter.mkdir('assets');await app.vault.adapter.write('${cachePath}','${cacheBody}');return true})()`);
+    await until(() => evaluate(`!!app.vault.getFileByPath('${cachePath}')`), 'asset indexed');
+    await call('normalizeAllAttachments');
+    assert.equal(head(desktop.vault), head(remote));
+    const before = head(remote);
+    const cache = `${sync}.attachmentCache`;
+    const marker = `async()=> (await ${cache}.list(true)).find(f=>f.path==='${cachePath}')`;
+    assert.equal((await evaluate(`(${marker})()`)).state, 'verified');
+    await evaluate(`${cache}.pin('${cachePath}',true)`);
+    assert.equal((await evaluate(`(${marker})()`)).pinned, true);
+    await assert.rejects(evaluate(`${cache}.release('${cachePath}')`), /保护/);
+    await evaluate(`${cache}.pin('${cachePath}',false)`);
+    corruptCacheRemote = true;
+    try { await assert.rejects(evaluate(`${cache}.release('${cachePath}')`), /哈希校验失败/); }
+    finally { corruptCacheRemote = false; }
+    assert.equal(read(cachePath), cacheBody);
+    assert.equal(await evaluate(`${cache}.release('${cachePath}')`), cacheBody.length);
+    assert.equal(read(cachePath), null);
+    assert.equal(await evaluate(`${cache}.isEvicted('${cachePath}')`), true);
+    await manual();
+    assert.equal(head(remote), before);
+    assert.equal(read(cachePath), null);
+    await evaluate(`${sync}.ensurePublicAsset('${cachePath}')`);
+    assert.equal(read(cachePath), cacheBody);
+    assert.equal(await evaluate(`${cache}.isEvicted('${cachePath}')`), false);
+    await until(() => evaluate(`!!app.vault.getFileByPath('${cachePath}')`), 'rehydrated cache indexed');
+    const trimmed = await evaluate(`${cache}.trim(0)`);
+    assert.equal(trimmed.released, cacheBody.length);
+    await until(() => evaluate(`!app.vault.getFileByPath('${cachePath}')`), 'released cache no longer indexed');
+    await evaluate(`${p}.teamCoreSettings.lazyAttachments=false`);
+    try { await manual(); }
+    finally { await evaluate(`${p}.teamCoreSettings.lazyAttachments=true`); }
+    assert.equal(head(remote), before);
+    assert.equal(read(cachePath), cacheBody);
+    assert.equal(await evaluate(`${cache}.isEvicted('${cachePath}')`), false);
+    assert.equal(read(privateFile), secretBody);
+    assert.ok(!rows().some(r => r.method === 'DELETE'));
+    await evaluate(`app.commands.executeCommandById('team-core:attachment-manager')`);
+    await until(() => evaluate(`document.querySelector('.modal')?.textContent.includes('${cachePath}')`), 'cache manager');
+    await escape();
+    await until(() => evaluate(`!document.querySelector('.modal')`), 'cache manager closed');
   });
   await run('admin-git-rejection-leaves-webdav-and-local-untouched', async rows => {
     admin = true;

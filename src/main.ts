@@ -8,6 +8,7 @@ import { MobileSyncSession, progressDetail } from "./sync-progress";
 import { MobileSyncProgressModal } from "./ui/mobile-sync-progress";
 import { assertPrivateRootCanBeCreated, mergeSettings, PRIVATE_STATE_ERROR } from "./config";
 import { DiagnosticsModal } from "./diagnostics-ui";
+import { AttachmentManager } from "./ui/attachment-manager";
 import { parseLogEntries, PluginLogger, type LogEntry } from "./logger";
 import { SyncCoordinator, type RemoteDeletionDecision, type RemoteDeletionGroups } from "./sync";
 import type { PublicWorktreeChange } from "./git";
@@ -234,7 +235,8 @@ export default class TeamCorePlugin extends Plugin {
         this.registerView(type, leaf => new MobileRestoredView(leaf, type));
       }
     }
-    this.books = new BookLibrary(this.app, () => this.teamCoreSettings.gitUsername, (path) => this.coordinator.ensurePublicAsset(path),()=>this.coordinator.awaitStaging(),reading);
+    this.books = new BookLibrary(this.app, () => this.teamCoreSettings.gitUsername, (path, signal, cover) => this.coordinator.ensurePublicAsset(path, signal, cover),()=>this.coordinator.awaitStaging(),reading,
+      path => new AttachmentManager(this.app, this.coordinator, path).open());
     const recent=this.books.recent;
     this.register(()=>recent.shutdown());
     this.registerEvent(this.app.vault.on("delete",file=>recent.invalidate(file.path)));
@@ -312,6 +314,7 @@ export default class TeamCorePlugin extends Plugin {
     } });
     this.addCommand({ id: "new-book-card", name: "新建书籍卡", callback: () => new BookNoteModal(this.app, this.books).open() });
     this.addCommand({ id: "sync-now", name: "立即同步", callback: () => void this.handleSyncAction() });
+    this.addCommand({ id: "attachment-manager", name: "附件传输与本地缓存", callback: () => new AttachmentManager(this.app, this.coordinator).open() });
     this.addCommand({ id: "clone-remote", name: "从远端知识库导入", callback: () => void this.confirmClone() });
     this.addCommand({ id: "pull-qq-inbox", name: "拉取灵感收件箱", callback: () => void this.pullQqInbox(true) });
     this.addCommand({ id: "open-kanban", name: "打开看板", callback: () => void this.openKanban() });
@@ -887,7 +890,8 @@ export default class TeamCorePlugin extends Plugin {
       { category: "视图与看板", label: "将当前笔记转为看板视图", description: "为当前打开的任意 Markdown 笔记启用看板视图（可随时切回原文）", keywords: "kanban convert board", run: () => void this.convertActiveNoteToKanban() },
       { category: "视图与看板", label: "新建空白看板", description: "在私人笔记目录新建一个包含灵感/在做/维护/放弃四列的看板", keywords: "kanban board new", run: () => void this.createNewKanbanBoard() },
       { category: "冲突与恢复", label: "重置本地并重新同步", description: "仅清空并恢复本机公共知识库，保留私人笔记及其同步记录", keywords: "reset overwrite", run: () => void this.confirmRemoteOverwrite() },
-      { category: "附件", label: "下载全部远端附件", description: "把云端所有历史图片和附件一次性下载到本机，方便离线浏览", keywords: "attachment download", run: () => void this.downloadAllRemoteAttachments() },
+      { category: "附件", label: "下载全部远端附件", description: "为离线浏览下载全部公共附件，建议在空闲时使用", keywords: "attachment download", run: () => void this.downloadAllRemoteAttachments() },
+      { category: "附件", label: "附件传输与本地缓存", description: "暂停、恢复下载，检查完整性，离线保留或释放公共附件缓存", keywords: "cache offline", run: () => new AttachmentManager(this.app, this.coordinator).open() },
       { category: "附件", label: "规范化全部附件", description: "批量整理所有公共图片名称与链接（仅在初次迁移或图片乱了时使用）", keywords: "normalize", run: () => void this.normalizeAllAttachments() },
       { category: "附件", label: "迁移已有公共附件到当前存储", description: "换了新图片存储后，把旧存储里的全部图片复制过来", keywords: "migrate s3 webdav", run: () => void this.migratePublicAttachments() },
       { category: "私人笔记", label: "仅同步私人笔记", description: "只通过你的个人网盘同步「私人笔记/」，不影响团队知识库", keywords: "private sync", run: () => void this.syncPrivateNotes() },

@@ -1,6 +1,6 @@
 import { FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER } from "./constants";
 import { parseFileAuthorRegistry } from "./file-authors";
-import { validateManifest } from "./manifest";
+import { parseAssetManifest } from "./manifest";
 import { maskMarkdownCode } from "./markdown-code";
 import { parseSharedPluginState, SHARED_PLUGIN_STATE_PATH } from "./shared-plugins";
 import type { TeamCoreSettings } from "./types";
@@ -72,7 +72,7 @@ export async function validatePublicChangesBeforeCommit(
       try {
         const text = decoder.decode(await vault.read(rawPath));
         if (rawPath === MANIFEST_PATH) {
-          validateManifest(JSON.parse(text) as unknown);
+          parseAssetManifest(text);
         } else if (rawPath === SHARED_PLUGIN_STATE_PATH) {
           parseSharedPluginState(text);
         } else {

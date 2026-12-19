@@ -172,7 +172,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     this.addToggleControl(new Setting(containerEl).setName("启用自动同步").setDesc("开启后停笔一会儿会自动同步；关闭后需要你手动点右下角状态栏才会同步。"), "autoSync");
     this.addAutoSyncIdleControl(new Setting(containerEl));
     this.addToggleControl(new Setting(containerEl).setName("按需下载附件").setDesc("默认开启。平时同步不会一次性下载所有历史大图，只有你点开带图笔记时才会自动加载，打开速度更快、更省空间。"), "lazyAttachments");
-    this.addDownloadAllAttachmentsAction(new Setting(containerEl).setName("下载全部远端附件").setDesc("一次性把云端所有历史图片和附件都下载到本机，方便断网离线浏览。"));
+    this.addDownloadAllAttachmentsAction(new Setting(containerEl).setName("下载全部远端附件").setDesc("日常阅读建议按需下载。需要离线使用整个知识库时，请在空闲时下载全部公共附件。"));
     new Setting(containerEl).setName("编辑与视图").setHeading();
     const spacing = this.spacingDefinition();
     spacing.render(new Setting(containerEl).setName(spacing.name).setDesc(spacing.desc));
@@ -394,7 +394,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
   private downloadAllAttachmentsDefinition(): SettingDefinition {
     return {
       name: "下载全部远端附件",
-      desc: "一次性把云端所有历史图片和附件都下载到本机，方便断网离线浏览。",
+      desc: "日常阅读建议按需下载。需要离线使用整个知识库时，请在空闲时下载全部公共附件。",
       aliases: ["离线附件", "缓存附件"],
       render: (setting) => this.addDownloadAllAttachmentsAction(setting)
     };

@@ -3,6 +3,9 @@ import { createSHA256 } from "hash-wasm";
 import { hmacSha256, sha256Hex, bytesToHex } from "./crypto";
 import type { Logger, TeamCoreSettings } from "./types";
 import type { PrivateIndexWriteResult, PrivateRemoteIndex } from "./private-sync";
+import { TRANSFER_CHUNK_SIZE } from "./constants";
+import { ObjectVersionChanged, readRanges, strongEtag, verifyDownload, type ChunkDownloadTarget, type ChunkUploadSource, type DownloadPrefix } from "./transfer-range";
+export type { ChunkDownloadTarget, ChunkUploadSource, DownloadPrefix } from "./transfer-range";
 
 export class S3NotFoundError extends Error {
   constructor(public readonly key: string) {
@@ -29,10 +32,19 @@ export class S3HttpError extends Error {
     public readonly key: string,
     public readonly status: number,
     public readonly serviceCode?: string,
-    public readonly requestId?: string
+    public readonly requestId?: string,
+    public readonly retryAfter?: string
   ) {
     super(`${method} ${key} failed with HTTP ${status}${serviceCode ? ` (${serviceCode})` : ""}${requestId ? ` [request ${requestId}]` : ""}`);
     this.name = "S3HttpError";
+  }
+
+  /** Both the store-wide cooldown and the batch retry must honor the same server delay. */
+  retryDelayMs(now = Date.now()): number {
+    const value = this.retryAfter?.trim();
+    if (!value) return 0;
+    const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - now;
+    return Number.isFinite(ms) ? Math.max(0, ms) : 0;
   }
 }
 
@@ -42,19 +54,11 @@ interface S3Response {
   arrayBuffer: ArrayBuffer;
 }
 
-export const S3_DOWNLOAD_CHUNK_SIZE = 8 * 1024 * 1024;
+export const S3_DOWNLOAD_CHUNK_SIZE = TRANSFER_CHUNK_SIZE;
 export const S3_CHUNKED_DOWNLOAD_THRESHOLD = S3_DOWNLOAD_CHUNK_SIZE;
 const S3_MIN_MULTIPART_PART_SIZE = 5 * 1024 * 1024;
 const S3_MAX_MULTIPART_PARTS = 10_000;
 const S3_SHA256_METADATA_HEADER = "x-amz-meta-sha256";
-
-export interface ChunkDownloadTarget {
-  (chunk: ArrayBuffer, offset: number, total: number): Promise<void>;
-}
-
-export interface ChunkUploadSource {
-  (onChunk: ChunkDownloadTarget): Promise<void>;
-}
 
 const encodePath = (value: string): string => value.split("/").map((part) => encodeURIComponent(part).replace(/%2F/gi, "/")).join("/");
 const encodeQuery = (value: string): string => encodeURIComponent(value).replace(/[!'()*]/g, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
@@ -243,49 +247,45 @@ export class S3Transport {
     return response.arrayBuffer;
   }
 
-  async downloadInChunks(hash: string, expectedSize: number, onChunk: ChunkDownloadTarget, chunkSize = S3_DOWNLOAD_CHUNK_SIZE): Promise<void> {
+  async downloadInChunks(hash: string, expectedSize: number, onChunk: ChunkDownloadTarget, options: number | DownloadPrefix = S3_DOWNLOAD_CHUNK_SIZE): Promise<void> {
+    const chunkSize = typeof options === "number" ? options : S3_DOWNLOAD_CHUNK_SIZE;
+    const prefix = typeof options === "number" ? undefined : options;
     if (!Number.isSafeInteger(expectedSize) || expectedSize < 0) throw new S3PermanentError("Invalid expected attachment size");
     if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) throw new S3PermanentError("Invalid attachment chunk size");
-    const hasher = await createSHA256();
-    hasher.init();
-    await this.readObjectInChunks(this.objectKey(hash), expectedSize, async (chunk, offset, total) => {
-      if (total !== expectedSize) throw new S3PermanentError("S3 chunk total changed during download");
-      hasher.update(new Uint8Array(chunk));
-      await onChunk(chunk, offset, total);
-    }, chunkSize);
-    const actual = hasher.digest();
-    if (actual !== hash.toLowerCase()) throw new S3PermanentError(`S3 hash verification failed for ${this.objectKey(hash)}`);
+    const key = this.objectKey(hash);
+    await verifyDownload(hash, prefix, onChunk,
+      sink => this.readObjectInChunks(key, expectedSize, sink, chunkSize, prefix?.offset, prefix?.etag),
+      () => new S3PermanentError(`S3 hash verification failed for ${key}`));
   }
 
   /** Range-download an arbitrary private object without retaining the whole body. */
-  async readObjectInChunks(key: string, expectedSize: number, onChunk: ChunkDownloadTarget, chunkSize = S3_DOWNLOAD_CHUNK_SIZE): Promise<void> {
+  async readObjectInChunks(key: string, expectedSize: number, onChunk: ChunkDownloadTarget, chunkSize = S3_DOWNLOAD_CHUNK_SIZE, start = 0, version?: string): Promise<void> {
+    if (!Number.isSafeInteger(start) || start < 0 || start > expectedSize) throw new S3PermanentError("Invalid range offset");
     if (!Number.isSafeInteger(expectedSize) || expectedSize < 0) throw new S3PermanentError("Invalid expected object size");
     if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) throw new S3PermanentError("Invalid S3 chunk size");
     const head = await this.request("HEAD", key);
     if (head.status === 404) throw new S3NotFoundError(key);
     if (head.status < 200 || head.status >= 300) throw await this.httpError("HEAD", key, head);
     const remoteSize = Number(head.headers["content-length"] ?? 0);
+    const etag = strongEtag(head.headers.etag);
+    if (version && version !== etag) throw new ObjectVersionChanged();
     if (remoteSize !== expectedSize) throw new S3PermanentError(`S3 object size mismatch for ${key}`);
-    let offset = 0;
-    while (offset < expectedSize) {
-      const end = Math.min(offset + chunkSize, expectedSize) - 1;
-      // `Range` is optional in SigV4. Obsidian's native request bridge may
-      // normalize this transport header, so keeping it outside SignedHeaders
-      // avoids a signature mismatch while preserving byte-range semantics.
-      const response = await this.request("GET", key, undefined, undefined, {}, { range: `bytes=${offset}-${end}` }, ["range"]);
-      if (response.status === 404) throw new S3NotFoundError(key);
-      if (response.status < 200 || response.status >= 300) throw await this.httpError("GET", key, response);
-      if (response.status !== 206) throw new S3PermanentError(`S3 range request was not honored for ${key}`);
-      const expectedChunkSize = end - offset + 1;
-      const contentRange = response.headers["content-range"] ?? "";
-      const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(contentRange);
-      if (!range || Number(range[1]) !== offset || Number(range[2]) !== end || Number(range[3]) !== expectedSize || response.arrayBuffer.byteLength !== expectedChunkSize) {
-        throw new S3PermanentError(`S3 range response was invalid for ${key}`);
+    await readRanges({ size: expectedSize, chunkSize, start, etag,
+      invalid: () => new S3PermanentError(`S3 range response was invalid for ${key}`),
+      get: async headers => {
+        // Obsidian may normalize Range; keep it outside SigV4 SignedHeaders.
+        const response = await this.request("GET", key, undefined, undefined, {}, headers, ["range"]);
+        if (response.status === 412) throw new ObjectVersionChanged();
+        if (response.status === 404) throw new S3NotFoundError(key);
+        if (response.status < 200 || response.status >= 300) throw await this.httpError("GET", key, response);
+        if (response.status !== 206) throw new S3PermanentError(`S3 range request was not honored for ${key}`);
+        return response;
+      },
+      onChunk: async (...args) => {
+        await onChunk(...args);
+        this.logger.debug("S3 download chunk completed", { key, offset: args[1], size: args[0].byteLength, total: expectedSize });
       }
-      await onChunk(response.arrayBuffer, offset, expectedSize);
-      this.logger.debug("S3 download chunk completed", { key, offset, size: expectedChunkSize, total: expectedSize });
-      offset = end + 1;
-    }
+    });
   }
 
   async listManagedObjects(): Promise<string[]> {
@@ -456,7 +456,7 @@ export class S3Transport {
     const requestId = response.headers["x-amz-request-id"]
       ?? response.headers["x-qiniu-request-id"]
       ?? xmlTagText(body, "RequestId");
-    return new S3HttpError(method, key, response.status, serviceCode, requestId);
+    return new S3HttpError(method, key, response.status, serviceCode, requestId, response.headers["retry-after"]);
   }
 }
 

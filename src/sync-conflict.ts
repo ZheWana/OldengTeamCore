@@ -4,10 +4,9 @@ import { GitRepository, type ConflictEditorSession, type ConflictResolution } fr
 import { createEmptyManifest, readManifest } from "./manifest";
 import type { AssetManifest, Logger, PublicSyncTransaction, TeamCoreSettings } from "./types";
 import { recoveryAction } from "./sync-machine";
-import { hashFromAssetPath, isAssetPath, normalizeVaultPath, type BinaryVault } from "./vault";
+import { hashFromAssetPath, isAssetPath, normalizeVaultPath, sha256VaultFile, type BinaryVault } from "./vault";
 import { readSharedPluginIds } from "./shared-plugins";
 import { type RemoteReconciliationResult } from "./sync-policy";
-import { sha256VaultFile } from "./attachment-planner";
 import type { SyncCallbacks } from "./sync-callbacks";
 
 interface SyncConflictHost {

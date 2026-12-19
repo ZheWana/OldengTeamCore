@@ -8,14 +8,17 @@ import { SyncTimeline, type SyncOperation, type SyncStep } from "./sync-progress
 import { GitRepository, type ConflictEditorSession, type ConflictResolution } from "./git";
 import { assertRemoteAdminPermission } from "./inbox-pull";
 import { PluginLogger } from "./logger";
-import { createEmptyManifest, readManifest, updateManifestEntry, validateManifest, writeManifest } from "./manifest";
+import { createEmptyManifest, parseAssetManifest, readManifest, updateManifestEntry, writeManifest } from "./manifest";
 import { createAttachmentStore } from "./attachment-store";
+import { downloadRoot, recoverInstalls } from "./attachment-install";
+import { AttachmentCache } from "./attachment-cache";
+import { publicStoreId } from "./attachment-transfers";
 import { PrivateNotesSynchronizer, type PrivateSyncResult } from "./private-sync";
 import type { AssetManifest, AssetManifestEntry, LocalChangeItem, LocalChangeSnapshot, LocalChangeStatus, Logger, PendingPublicMove, PrivateSyncState, PublicSyncTransaction, SyncProgress, SyncSnapshot, SyncState, TeamCoreSettings } from "./types";
-import { collectManifestAttachmentReferences, collectMarkdownReferences, createVaultAdapter, ensureAssetsExcluded, hashFromAssetPath, isAssetPath, isManagedPath, isPrivateAssetPath, isPrivatePath, isTrashPath, legacyHashFromAssetPath, listRemoteOverwriteFiles, normalizeVaultPath, pastedImageExtension, pastedImageTargetPath, planFastRemoteReset, pruneEmptyManagedFolders, readVaultInChunks, repairMovedAttachmentLinks, rewriteAssetReferences, VAULT_TRANSFER_CHUNK_SIZE, type BinaryVault } from "./vault";
+import { collectManifestAttachmentReferences, collectMarkdownReferences, createVaultAdapter, ensureAssetsExcluded, hashFromAssetPath, isAssetPath, isManagedPath, isPrivateAssetPath, isPrivatePath, isTrashPath, legacyHashFromAssetPath, listRemoteOverwriteFiles, normalizeVaultPath, pastedImageExtension, pastedImageTargetPath, planFastRemoteReset, pruneEmptyManagedFolders, repairMovedAttachmentLinks, rewriteAssetReferences, sha256VaultFile, VAULT_TRANSFER_CHUNK_SIZE, type BinaryVault } from "./vault";
 import { applySharedPluginState as applySharedPluginStateToVault, isCommunityPluginStatePath, readCommunityPluginIds, readSharedPluginIds, readSharedPluginState, SHARED_PLUGIN_STATE_PATH, writeSharedPluginIds, writeSharedPluginState } from "./shared-plugins";
 import { classifyPrivateLocalChange, classifyPublicFolderDeletionPaths, classifyPublicLocalChange, groupRemoteDeletionPaths, isPublicPluginConfigurationPath, mergePendingPublicMove, pushWithNonFastForwardRetry, runWithConcurrency, shouldCommitManagedChanges, shouldMaterializeRemoteAttachment, shouldNormalizeMovedAttachment, shouldProtectMismatchedLocalAttachment, shouldPublishPrivateDraftRename, shouldTrackPrivateSyncEvent, shouldTrackVaultEvent, takePendingPaths, type PublicFolderDeletionPaths, type RemoteDeletionDecision, type RemoteDeletionGroups, type RemoteReconciliationResult } from "./sync-policy";
-import { planPrivateDraftPublication, planPublicNotePrivatization, sha256VaultFile, type MarkdownSnapshot, type PrivateDraftAttachmentPlan, type PrivateDraftPublicationPlan } from "./attachment-planner";
+import { planPrivateDraftPublication, planPublicNotePrivatization, type MarkdownSnapshot, type PrivateDraftAttachmentPlan, type PrivateDraftPublicationPlan } from "./attachment-planner";
 import type { SyncCallbacks } from "./sync-callbacks";
 import { SyncAttachments, type AttachmentMaterializationOptions } from "./sync-attachments";
 import { SyncConflict } from "./sync-conflict";
@@ -122,16 +125,34 @@ export class SyncCoordinator {
   readonly logger: Logger;
 
   private readonly attachments = SyncCoordinator.createSyncAttachments(this);
+  readonly attachmentCache = new AttachmentCache({
+    settings: () => this.settings(), vault: () => this.createVault(), logger: () => this.logger,
+    root: () => downloadRoot(this.app.vault.configDir),
+    transfers: this.attachments.transfers, writing: this.internalAssetWrites,
+    exclusive: operation => this.runExclusive(() => { this.assertPublicReady(); return operation(); }),
+    repository: () => this.createRepository(), ensure: path => this.ensurePublicAsset(path),
+    busy: path => this.stopped || this.pendingAssets.has(path) || !!this.settings().pendingDeletionPaths?.includes(path)
+      || this.pendingDraftPublications.size > 0 || this.pendingNotePrivatizations.size > 0
+      || this.app.workspace.getLeavesOfType("team-core-book-reader").some(leaf => leaf.getViewState().state?.path === path)
+      || this.app.workspace.getActiveFile()?.path === path
+  });
+
+  attachmentStatus() { return this.attachments.status(); }
+  repairAttachment(path: string): Promise<void> { return this.attachments.repair(path); }
+  controlDownloads(action: "pause" | "resume" | "cancel"): void { this.attachments.control(action); }
 
   private static createSyncAttachments(owner: SyncCoordinator): SyncAttachments {
     return new SyncAttachments({
       get logger() { return owner.logger; },
       createVault: () => owner.createVault(),
       settings: () => owner.publicTarget ?? owner.settings(),
+      currentSettings: () => owner.settings(),
+      pending: path => owner.pendingAssets.has(path) || !!owner.settings().pendingDeletionPaths?.includes(path),
       get app() { return owner.app; },
       startProgress: (phase, total, step) => owner.startProgress(phase, total, step),
       advanceProgress: (item) => owner.advanceProgress(item),
       get internalAssetWrites() { return owner.internalAssetWrites; },
+      materialized: path => owner.attachmentCache.materialized(path),
       rewriteLinksForRenames: (renames) => owner.rewriteLinksForRenames(renames),
       createRepository: (vault, settings, sharedPluginIds) => owner.createRepository(vault, settings, sharedPluginIds),
       get hasPublicStagedChanges() { return owner.hasPublicStagedChanges; },
@@ -189,8 +210,8 @@ export class SyncCoordinator {
   }
 
   /** Fetch only the requested cover or book; browsing never prefetches ebooks. */
-  async ensurePublicAsset(path: string): Promise<void> {
-    return this.attachments.ensurePublicAsset(path);
+  async ensurePublicAsset(path: string, signal?: AbortSignal, cover = false): Promise<void> {
+    return this.attachments.ensurePublicAsset(path, signal, cover);
   }
 
   async ensureAttachmentsForFile(file: TFile): Promise<void> {
@@ -198,14 +219,7 @@ export class SyncCoordinator {
   }
 
   async downloadAllAttachments(): Promise<void> {
-    const target = { ...this.settings() };
-    return this.runExclusive(() => this.runCommand("download-attachments", async () => {
-      this.assertPublicTarget(target);
-      this.beginSync("download", "下载远端附件");
-      await this.materializeRemoteAttachments(createEmptyManifest(), await readManifest(this.createVault()), { deferRetryableFailures: true });
-      const error = this.attachments.remoteAttachmentError();
-      if (error) throw new Error(error);
-    }));
+    return this.attachments.downloadAll();
   }
 
   private rememberSettledRemoteAttachmentWrite(path: string, entry: AssetManifestEntry): void {
@@ -283,6 +297,7 @@ export class SyncCoordinator {
 
   start(): void {
     this.stopped = false;
+    this.attachments.transfers.refresh();
     // Persisting event journals calls start() too. Keep the local check alive
     // across settings saves, including saves made by the check itself.
     this.clearSyncTimers();
@@ -295,6 +310,8 @@ export class SyncCoordinator {
 
   stop(): void {
     this.stopped = true;
+    this.attachments.control("cancel");
+    this.attachments.transfers.reset();
     this.localCheckGeneration++;
     if (this.localCheckTimer !== undefined) window.clearTimeout(this.localCheckTimer);
     this.localCheckTimer = undefined;
@@ -377,7 +394,13 @@ export class SyncCoordinator {
     const path = normalizeVaultPath(file.path);
     if (this.internalManagedWrites.delete(path)) return;
     if (this.internalAssetWrites.delete(path)) return;
-    if (this.attachments.consumeSettledRemoteAttachmentWrite(path, file.stat.size)) return;
+    this.attachments.transfers.changed(path);
+    if (this.attachments.consumeSettledRemoteAttachmentWrite(path, file.stat.size)) {
+      void this.attachments.checkDelayedWrite(path, file.stat.size).then(matches => {
+        if (!matches && !this.stopped) { this.pendingAssets.add(path); this.scheduleSync(); }
+      });
+      return;
+    }
     if (isPrivatePath(path)) {
       if (!this.internalMarkdownWrites.has(path)) this.markPrivateMoveEdited(file);
       if (!shouldTrackPrivateSyncEvent(this.settings())) return;
@@ -395,6 +418,9 @@ export class SyncCoordinator {
     if (!shouldTrackVaultEvent(path, this.app.vault.configDir, this.sharedPluginIds)) return;
     if (isAssetPath(path)) {
       this.pendingAssets.add(path);
+      if (this.attachmentCache.isEvicted(path)) void this.runExclusive(async () => {
+        if (await this.createVault().exists(path)) await this.attachmentCache.materialized(path);
+      }).catch(() => this.logger.warn("Could not clear local cache marker"));
       this.scheduleSync();
       return;
     }
@@ -427,10 +453,11 @@ export class SyncCoordinator {
 
   markFileDeleted(file: TFile): void {
     const path = normalizeVaultPath(file.path);
+    this.attachments.transfers.changed(path);
     if (this.internalManagedWrites.delete(path)) return;
     // In on-demand (lazyAttachments) mode, local assets/ is a disposable cache.
     // Missing or locally cleared cache files must never be treated as team-wide deletions.
-    if (this.settings().lazyAttachments && isAssetPath(path)) return;
+    if (isAssetPath(path) && (this.settings().lazyAttachments || this.attachmentCache.isEvicted(path))) return;
     this.forgetPendingPublicMoves(path);
     if (path === MANIFEST_PATH) {
       this.fullAttachmentScanPending = true;
@@ -556,6 +583,8 @@ export class SyncCoordinator {
       this.internalAssetWrites.delete(current);
       return;
     }
+    this.attachments.transfers.changed(previous);
+    this.attachments.transfers.changed(current);
     if (isPrivatePath(previous) && isPrivatePath(current)) {
       if (!shouldTrackPrivateSyncEvent(this.settings())) return;
       this.queuePrivatePaths([this.privateRelativePath(previous), this.privateRelativePath(current)]);
@@ -695,6 +724,8 @@ export class SyncCoordinator {
 
   private async prepareVault(): Promise<void> {
     const vault = this.createVault();
+    await recoverInstalls(vault, downloadRoot(this.app.vault.configDir), await sha256Hex(publicStoreId(this.settings())));
+    await this.attachmentCache.restoreMarkers();
     try {
       if (ensureAssetsExcluded(this.app.vault)) this.logger.debug("已将公共和私人附件目录加入 Obsidian 排除文件规则");
     } catch (error) {
@@ -993,6 +1024,7 @@ export class SyncCoordinator {
    */
   async migratePublicAttachmentsToConfiguredStore(): Promise<number> {
     const target = { ...this.settings() };
+    const epoch = this.attachments.transfers.refresh();
     return this.runExclusive(() => this.runCommand("migrate-attachments", async () => {
       this.assertPublicTarget(target);
       this.beginSync("single", "迁移公共附件");
@@ -1007,14 +1039,11 @@ export class SyncCoordinator {
         if (!(file instanceof TFile) || file.stat.size !== entry.size || hashFromAssetPath(path) !== entry.sha256) {
           throw new Error(`无法迁移附件，本地文件缺失或与清单不一致：${path}`);
         }
-        if (entry.size > VAULT_TRANSFER_CHUNK_SIZE) {
-          if (await sha256VaultFile(vault, path, entry.size) !== entry.sha256) throw new Error(`无法迁移附件，本地文件哈希不一致：${path}`);
-          await store.ensureUploadedFromChunks(entry.sha256, entry.size, entry.mime, (onChunk) => readVaultInChunks(vault, path, entry.size, onChunk));
-        } else {
-          const data = await vault.read(path);
-          if (data.byteLength !== entry.size || await sha256Hex(data) !== entry.sha256) throw new Error(`无法迁移附件，本地文件哈希不一致：${path}`);
-          await store.ensureUploaded(entry.sha256, data, entry.mime);
+        // Unlike normal uploads, migration has no preceding source scan.
+        if (entry.size > VAULT_TRANSFER_CHUNK_SIZE && await sha256VaultFile(vault, path, entry.size) !== entry.sha256) {
+          throw new Error(`无法迁移附件，本地文件哈希不一致：${path}`);
         }
+        await this.attachments.uploadSource(vault, store, { ...entry, sourcePath: path }, epoch, target);
         this.advanceProgress(path);
       }
       if (!entries.length) this.advanceProgress("没有需要迁移的公共附件");
@@ -1085,6 +1114,7 @@ export class SyncCoordinator {
     this.debounceTimer = undefined;
     return this.runExclusive(() => this.runCommand("public-clear", async (id, settle) => {
       this.assertPublicTarget(target);
+      this.attachments.transfers.reset();
       const result = await this.executeRemoteClear(id, { ...this.settings() });
       settle("uninitialized");
       return result;
@@ -1383,6 +1413,7 @@ export class SyncCoordinator {
     this.debounceTimer = undefined;
     return this.runExclusive(() => this.runCommand(command, async id => {
       this.assertPublicTarget(target);
+      this.attachments.transfers.reset();
       const changed = await this.executeCloneRemote(id, { ...this.settings() });
       const issue = this.attachments.remoteAttachmentError();
       if (issue) throw new Error(issue);
@@ -1391,11 +1422,7 @@ export class SyncCoordinator {
   }
 
   private assertPublicTarget(target: TeamCoreSettings): void {
-    const current = this.settings();
-    const sameStore = target.attachmentStorageProvider === "webdav"
-      ? target.attachmentWebdavUrl === current.attachmentWebdavUrl && target.attachmentWebdavUsername === current.attachmentWebdavUsername
-      : target.s3Bucket === current.s3Bucket && target.s3Prefix === current.s3Prefix && target.s3Endpoint === current.s3Endpoint;
-    if (target.gitUrl !== current.gitUrl || target.gitUsername !== current.gitUsername || target.attachmentStorageProvider !== current.attachmentStorageProvider || !sameStore) {
+    if (publicStoreId(target) !== publicStoreId(this.settings())) {
       throw new Error("公共存储位置已变化，请重新发起操作");
     }
   }
@@ -1434,9 +1461,7 @@ export class SyncCoordinator {
     this.advanceProgress(MANIFEST_PATH);
     this.assertPublicTarget(target);
     if (!target.lazyAttachments) {
-      await this.materializeRemoteAttachments(createEmptyManifest(), remoteManifest, {
-        deferRetryableFailures: true
-      });
+      await this.materializeRemoteAttachments(createEmptyManifest(), remoteManifest);
     }
     this.startProgress("整理本地目录", 1, "finalize");
     await pruneEmptyManagedFolders(vault, this.app.vault.configDir);
@@ -1766,7 +1791,7 @@ export class SyncCoordinator {
         const manifestForDeletionCheck = await readManifest(vault);
         const candidates = new Set([...(settings.pendingDeletionPaths ?? []), ...pendingAssets].map(normalizeVaultPath));
         for (const path of candidates) {
-          if (isAssetPath(path) && manifestForDeletionCheck.files[path] && !await vault.exists(path)) deletedAssetPaths.push(path);
+          if (isAssetPath(path) && !this.attachmentCache.isEvicted(path) && manifestForDeletionCheck.files[path] && !await vault.exists(path)) deletedAssetPaths.push(path);
         }
       }
       let deletionCandidates = [...new Set([...deletedManagedPaths, ...deletedAssetPaths])]
@@ -1979,7 +2004,7 @@ export class SyncCoordinator {
     if (!this.settings().lazyAttachments) return this.materializeRemoteAttachments(before, after);
     this.attachments.pruneRemoteAttachmentIssues(after);
     const active = this.app.workspace.getActiveFile();
-    if (active?.extension === "md" && !isPrivatePath(active.path)) await this.attachments.ensureActiveNoteAttachments(active, after);
+    if (active?.extension === "md" && !isPrivatePath(active.path)) void this.attachments.ensureAttachmentsForFile(active);
   }
 
   private async executePrivateNotesSync(vault: BinaryVault, id: number): Promise<void> {
@@ -2134,6 +2159,7 @@ export class SyncCoordinator {
   }
 
   private assertPublicReady(): void {
+    if (this.stopped) throw new Error("同步服务已停止");
     if (this.settings().publicSyncTransactionInvalid) throw new Error(INVALID_CHECKPOINT);
     const transaction = this.settings().publicSyncTransaction;
     if (transaction) throw new Error(`存在未完成的公共同步事务（${transaction.phase}），请先恢复事务或解决冲突。`);
@@ -2161,7 +2187,7 @@ export class SyncCoordinator {
       } else {
         let headManifest: AssetManifest;
         try {
-          headManifest = validateManifest(JSON.parse(new TextDecoder().decode(headManifestBytes)));
+          headManifest = parseAssetManifest(headManifestBytes);
         } catch (error) {
           throw new Error(`无法恢复删除的附件：Git 历史中的附件清单无效（${error instanceof Error ? error.message : String(error)}）`);
         }

@@ -67,11 +67,22 @@ export function serializeManifest(manifest: AssetManifest): string {
   return `${JSON.stringify({ version: MANIFEST_VERSION, files, retired }, null, 2)}\n`;
 }
 
-export async function readManifest(vault: BinaryVault): Promise<AssetManifest> {
+export function parseAssetManifest(source: string | ArrayBuffer): AssetManifest {
+  return validateManifest(JSON.parse(typeof source === "string" ? source : new TextDecoder().decode(source)));
+}
+
+/** Only read-only consumers may share a snapshot. Compare text, since a Git
+ * checkout or same-size rewrite can preserve mtime. Never cache a failed parse. */
+export interface ManifestCache { snapshot?: { text: string; manifest: AssetManifest } }
+
+export async function readManifest(vault: BinaryVault, cache?: ManifestCache): Promise<AssetManifest> {
   if (!(await vault.exists(MANIFEST_PATH))) return createEmptyManifest();
   const bytes = await vault.read(MANIFEST_PATH);
   const text = new TextDecoder().decode(bytes);
-  return validateManifest(JSON.parse(text));
+  if (cache?.snapshot?.text === text) return cache.snapshot.manifest;
+  const manifest = parseAssetManifest(text);
+  if (cache) cache.snapshot = { text, manifest };
+  return manifest;
 }
 
 export async function writeManifest(vault: BinaryVault, manifest: AssetManifest): Promise<void> {

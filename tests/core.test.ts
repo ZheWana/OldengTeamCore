@@ -14,6 +14,8 @@ import { conflictFilesFromError, GitRepository, isNonFastForwardPushError, isPus
 import { createEmptyManifest, mergeAssetManifests, serializeManifest, validateManifest } from "../src/manifest";
 import { S3_CHUNKED_DOWNLOAD_THRESHOLD, S3_DOWNLOAD_CHUNK_SIZE, S3Transport } from "../src/s3";
 import { createAttachmentStore } from "../src/attachment-store";
+import { resumeDownload } from "../src/attachment-checkpoint";
+import { recoverInstalls, replaceOrEvict } from "../src/attachment-install";
 import { createPrivateRemote, PrivateNotesSynchronizer, type PrivateSyncRemote } from "../src/private-sync";
 import { ReadingState } from "../src/reading-state";
 import { classifyPrivateLocalChange, classifyPublicFolderDeletionPaths, classifyPublicLocalChange, groupRemoteDeletionPaths, isPublicPluginConfigurationPath, mergePendingPublicMove, planPrivateDraftPublication, planPublicNotePrivatization, pushWithNonFastForwardRetry, shouldCommitManagedChanges, shouldMaterializeRemoteAttachment, shouldNormalizeMovedAttachment, shouldProtectMismatchedLocalAttachment, shouldPublishPrivateDraftRename, shouldTrackPrivateSyncEvent, shouldTrackVaultEvent, SyncCoordinator, takePendingPaths, type RemoteDeletionGroups } from "../src/sync";
@@ -2478,6 +2480,36 @@ describe("S3 transport", () => {
 });
 
 describe("public WebDAV attachment storage", () => {
+  it("isolates public and private WebDAV credentials and unknown-range policies on the same server", async () => {
+    const calls: string[] = [];
+    const server = createServer((req, res) => {
+      const area = req.url!.split("/")[1];
+      const credentials = Buffer.from((req.headers.authorization ?? "").slice(6), "base64").toString();
+      calls.push(`${area} ${req.method} ${credentials}`);
+      if (req.method === "HEAD") res.writeHead(200, { "content-length": 3 }).end();
+      else res.writeHead(206, { "content-range": "bytes 0-2/*" }).end("abc");
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing test port");
+      const root = `http://127.0.0.1:${address.port}`;
+      const config = settings({
+        attachmentStorageProvider: "webdav", attachmentWebdavUrl: `${root}/team`, attachmentWebdavUsername: "公共", attachmentWebdavPassword: "one",
+        privateSyncProvider: "webdav", privateWebdavUrl: `${root}/personal`, privateWebdavUsername: "个人", privateWebdavPassword: "two"
+      });
+      const team = createAttachmentStore(config, logger), personal = createPrivateRemote(config, logger);
+      const delivered = vi.fn(async () => {}), rejected = vi.fn(async () => {});
+      await Promise.all([
+        team.downloadInChunks(await sha256Hex("abc"), 3, delivered),
+        expect(personal.readInChunks!("files/test", 3, rejected)).rejects.toThrow("私人笔记分片响应无效")
+      ]);
+      expect(delivered).toHaveBeenCalledOnce();
+      expect(rejected).not.toHaveBeenCalled();
+      expect(calls.sort()).toEqual(["personal GET 个人:two", "team GET 公共:one", "team HEAD 公共:one"]);
+    } finally { server.close(); }
+  });
+
   it("shares collection setup across concurrent uploads, retries a failed setup and skips it for existing files", async () => {
     const objects = new Set<string>();
     const collections: string[] = [];
@@ -2683,6 +2715,160 @@ describe("remote attachment materialization", () => {
       await attachments.prepareAttachments(new Set(), pending, true, [file]);
       expect(JSON.parse(decode(await vault.read(path))).files).toEqual({});
     } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it.each(["s3", "webdav"] as const)("resumes %s on a fresh store, rejects a tampered prefix and verifies the whole object", async provider => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-resume-"));
+    const vault = new NodeVault(root);
+    const chunk = 8388608;
+    const bytes = new Uint8Array(chunk + 123).fill(45);
+    const object = { ...entry, sha256: await sha256Hex(bytes), size: bytes.length };
+    const starts: number[] = [];
+    let interrupt = true;
+    let etag = '"one"';
+    const validators: string[] = [];
+    const server = createServer((request, response) => {
+      response.setHeader("ETag", etag);
+      if (request.method === "HEAD") { response.writeHead(200, { "content-length": String(bytes.length) }); response.end(); return; }
+      if (request.headers["if-match"]) {
+        validators.push(request.headers["if-match"]);
+        if (request.headers["if-match"] !== etag) { response.writeHead(412); response.end(); return; }
+      }
+      const [, a, b] = /bytes=(\d+)-(\d+)/.exec(request.headers.range ?? "")!;
+      starts.push(Number(a));
+      if (interrupt && Number(a) === chunk) { response.writeHead(404); response.end(); return; }
+      response.writeHead(206, { "content-range": `bytes ${a}-${b}/${provider === "webdav" ? "*" : bytes.length}` });
+      response.end(bytes.subarray(Number(a), Number(b) + 1));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing test port");
+    const endpoint = `http://127.0.0.1:${address.port}`;
+    const cfg = settings({ attachmentStorageProvider: provider, s3Endpoint: endpoint, attachmentWebdavUrl: endpoint });
+    const download = () => resumeDownload(new NodeVault(root), "tmp", "vault", object, createAttachmentStore(cfg, logger), { check() {}, verifying() {}, progress() {} });
+    try {
+      await expect(download()).rejects.toThrow();
+      const part = (await vault.list("tmp/v1")).files.find(p => p.endsWith(".part"))!;
+      expect((await vault.stat(part))?.size).toBe(chunk);
+      await vault.write(part, new Uint8Array(chunk).buffer);
+      await expect(download()).rejects.toThrow("断点分片校验失败");
+      expect(starts).toEqual([0, chunk]);
+      await expect(download()).rejects.toThrow();
+      etag = '"two"';
+      await expect(download()).rejects.toThrow("版本已变更");
+      expect(await vault.exists(part)).toBe(false);
+      await expect(download()).rejects.toThrow();
+      await vault.rename(part.replace(/\.part$/, ".json"), part.replace(/\.part$/, ".next"));
+      await vault.append(part, encode("uncommitted"));
+      interrupt = false;
+      const result = await download();
+      expect(starts).toEqual([0, chunk, 0, chunk, 0, chunk, chunk]);
+      expect(validators.at(-1)).toBe(etag);
+      expect(await sha256Hex(await vault.read(result.temporary!))).toBe(object.sha256);
+      await result.dispose!();
+      expect((await vault.list("tmp/v1")).files).toEqual([]);
+    } finally {
+      server.closeAllConnections(); server.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("restores interrupted evictions once and preserves both copies on a concurrent edit", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-eviction-"));
+    const vault = new NodeVault(root);
+    const path = "assets/paper.pdf";
+    const original = { sha256: await sha256Hex("old"), size: 3 };
+    const record = `downloads/${crypto.randomUUID()}.install`;
+    try {
+      await vault.write(record, encode(JSON.stringify({ version: 1, path, scope: "test", original })));
+      await vault.write(`${record}.backup`, encode("old"));
+      await expect(recoverInstalls(vault, "downloads", "other")).rejects.toThrow("目标已变更");
+      await recoverInstalls(vault, "downloads", "test");
+      await recoverInstalls(vault, "downloads", "test");
+      expect(decode(await vault.read(path))).toBe("old");
+      const move = vault.rename.bind(vault);
+      vi.spyOn(vault, "rename").mockImplementation(async (from, to) => {
+        await move(from, to);
+        if (from === path) await vault.write(path, encode("new"));
+      });
+      await expect(replaceOrEvict(vault, "downloads", "test", path, original, () => {})).rejects.toThrow("原件保留");
+      expect(decode(await vault.read(path))).toBe("new");
+      const backup = (await vault.list("downloads")).files.find(f => f.endsWith(".backup"))!;
+      expect(decode(await vault.read(backup))).toBe("old");
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("rejects a queued public migration if the S3 region changes before it starts", async () => {
+    const cfg = settings({ attachmentStorageProvider: "s3", autoSync: false });
+    const coordinator = new SyncCoordinator(coordinatorTestApp({} as NodeVault), () => cfg, {
+      onSnapshot() {}, onNotice() {}, onRestartRequired() {}, onPrivateSyncState() {}
+    }, logger);
+    const migration = coordinator.migratePublicAttachmentsToConfiguredStore();
+    cfg.s3Region = "different-region";
+    await expect(migration).rejects.toThrow("公共存储位置已变化");
+  });
+
+  it.each(["edit", "delete", "manifest", "same-size manifest", "target", "stop"])("does not install an obsolete preview after %s", async reason => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-stale-"));
+    const vault = new NodeVault(root);
+    const settingsNow = settings({ lazyAttachments: true, autoSync: false });
+    const coordinator = new SyncCoordinator(coordinatorTestApp(vault), () => settingsNow, {
+      onSnapshot() {}, onNotice() {}, onRestartRequired() {}, onPrivateSyncState() {}
+    }, logger);
+    const hash = await sha256Hex("old");
+    const path = assetPathForHash(hash, "bin");
+    const manifest = createEmptyManifest();
+    manifest.files[path] = { ...entry, sha256: hash, size: 3 };
+    const download = vi.spyOn(S3Transport.prototype, "download").mockImplementation(async () => {
+      if (reason === "edit") await vault.write(path, encode("new"));
+      if (reason === "delete") coordinator.markFileDeleted({ path } as TFile);
+      if (reason === "manifest") await vault.write(".team/assets-manifest.json", encode(serializeManifest(createEmptyManifest())));
+      if (reason === "same-size manifest") {
+        manifest.files[path].sha256 = await sha256Hex("new");
+        await vault.write(".team/assets-manifest.json", encode(serializeManifest(manifest)));
+      }
+      if (reason === "target") settingsNow.s3Bucket = "another";
+      if (reason === "stop") coordinator.stop();
+      return encode("old");
+    });
+    try {
+      await vault.write(".team/assets-manifest.json", encode(serializeManifest(manifest)));
+      await expect(coordinator.ensurePublicAsset(path)).rejects.toThrow();
+      expect(download).toHaveBeenCalledTimes(1);
+      if (reason === "edit") expect(decode(await vault.read(path))).toBe("new");
+      else expect(await vault.exists(path)).toBe(false);
+      expect(coordinator.attachmentStatus().jobs).toEqual([]);
+    } finally { download.mockRestore(); await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("pauses and resumes bulk demand without cancelling a reader or duplicating the GET", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-batch-"));
+    const vault = new NodeVault(root);
+    const cfg = settings({ lazyAttachments: true, autoSync: false });
+    const coordinator = new SyncCoordinator(coordinatorTestApp(vault), () => cfg, {
+      onSnapshot() {}, onNotice() {}, onRestartRequired() {}, onPrivateSyncState() {}
+    }, logger);
+    const hash = await sha256Hex("abc");
+    const path = assetPathForHash(hash, "bin");
+    const manifest = createEmptyManifest();
+    manifest.files[path] = { ...entry, sha256: hash, size: 3 };
+    let finish!: () => void;
+    const pending = new Promise<ArrayBuffer>(resolve => { finish = () => resolve(encode("abc")); });
+    const download = vi.spyOn(S3Transport.prototype, "download").mockReturnValue(pending);
+    try {
+      await vault.write(".team/assets-manifest.json", encode(serializeManifest(manifest)));
+      const batch = coordinator.downloadAllAttachments();
+      const reader = coordinator.ensurePublicAsset(path);
+      await vi.waitFor(() => expect(coordinator.attachmentStatus().jobs[0]?.consumers).toBe(2));
+      coordinator.controlDownloads("pause");
+      await vi.waitFor(() => expect(coordinator.attachmentStatus().jobs[0]?.consumers).toBe(1));
+      finish(); await reader;
+      expect(coordinator.attachmentStatus().batch?.phase).toBe("paused");
+      coordinator.controlDownloads("resume"); await batch;
+      expect(coordinator.attachmentStatus().batch?.phase).toBe("delivered");
+      expect(download).toHaveBeenCalledTimes(1);
+      expect(decode(await vault.read(path))).toBe("abc");
+    } finally { finish(); coordinator.stop(); download.mockRestore(); await rm(root, { recursive: true, force: true }); }
   });
 
   it("materializes a chunked attachment in a cold vault without an assets folder", async () => {

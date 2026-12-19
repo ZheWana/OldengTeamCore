@@ -1,12 +1,13 @@
-import { requestUrl, type RequestUrlParam } from "obsidian";
 import { createSHA256 } from "hash-wasm";
 import { base64UrlEncode, sha256Hex } from "./crypto";
 import { mimeFromPath } from "./mime";
-import { S3Transport, type ChunkUploadSource } from "./s3";
-import { putWebDavStream } from "./webdav-stream";
+import { S3Transport } from "./s3";
+import { readRanges, type ChunkUploadSource } from "./transfer-range";
+import { WebDavTransport } from "./webdav";
 import type { Logger, PrivateSyncEntry, PrivateSyncState, TeamCoreSettings } from "./types";
 import { mergeProgress, type PersonalState, type ReadingState } from "./reading-state";
-import { normalizeVaultPath, readVaultInChunks, VAULT_TRANSFER_CHUNK_SIZE, type BinaryVault } from "./vault";
+import { normalizeVaultPath, readVaultInChunks, sha256VaultFile, VAULT_TRANSFER_CHUNK_SIZE, type BinaryVault } from "./vault";
+import { runWithConcurrency } from "./concurrency";
 import { PRIVATE_FOLDER } from "./constants";
 import { assertPrivateRootCanBeCreated, assertPrivateS3Binding, assertPrivateStateAvailable, parsePrivateEntries, privateS3Prefix } from "./config";
 
@@ -181,24 +182,6 @@ function manifestData(entries: Record<string, PrivateSyncEntry>, personalState?:
 
 const PRIVATE_FILE_CONCURRENCY = 4;
 
-// Stop claiming work on the first failure, but never leave a worker writing
-// to staging or the remote after this synchronization attempt returns.
-async function runPool<T>(items: readonly T[], work: (item: T) => Promise<void>): Promise<void> {
-  let next = 0;
-  let failure: { error: unknown } | undefined;
-  const worker = async (): Promise<void> => {
-    while (!failure && next < items.length) {
-      try {
-        await work(items[next++]);
-      } catch (error) {
-        failure ??= { error };
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(items.length, PRIVATE_FILE_CONCURRENCY) }, worker));
-  if (failure) throw failure.error;
-}
-
 // Large files have exclusive use of the transfer buffers, even on desktop.
 async function transferFiles<T extends { entry: PrivateSyncEntry }>(items: readonly T[], work: (item: T) => Promise<void>): Promise<void> {
   const small: T[] = [], large: T[] = [];
@@ -206,7 +189,7 @@ async function transferFiles<T extends { entry: PrivateSyncEntry }>(items: reado
     if ((item.entry.size ?? 0) > VAULT_TRANSFER_CHUNK_SIZE) large.push(item);
     else small.push(item);
   }
-  await runPool(small, work);
+  await runWithConcurrency(small, PRIVATE_FILE_CONCURRENCY, work);
   for (const item of large) await work(item);
 }
 
@@ -214,13 +197,13 @@ async function scanPaths(vault: BinaryVault, paths: readonly string[]): Promise<
   // Missing pending paths must remain explicit so reconciliation sees deletions.
   const files = new Map<string, LocalSnapshot | undefined>();
   const large: string[] = [];
-  await runPool(paths, async path => {
+  await runWithConcurrency(paths, PRIVATE_FILE_CONCURRENCY, async path => {
     const fullPath = `${PRIVATE_FOLDER}/${privateRelativePath(path)}`;
     const stat = await vault.stat(fullPath);
     if (stat && stat.type !== "file") throw new Error(`私人笔记文件路径已被文件夹占用：${path}`);
     if (!stat) files.set(path, undefined);
     else if (stat.size > VAULT_TRANSFER_CHUNK_SIZE) large.push(path);
-    else files.set(path, { path, sha256: await hashPrivateFile(vault, fullPath, stat.size), size: stat.size, updatedAt: stat.mtime });
+    else files.set(path, { path, sha256: await sha256VaultFile(vault, fullPath, stat.size), size: stat.size, updatedAt: stat.mtime });
   });
   for (const path of large) files.set(path, await readPrivateFile(vault, path));
   return files;
@@ -249,16 +232,7 @@ async function readPrivateFile(vault: BinaryVault, path: string): Promise<LocalS
   const stat = await vault.stat(fullPath);
   if (stat && stat.type !== "file") throw new Error(`私人笔记文件路径已被文件夹占用：${relative}`);
   if (!stat) return undefined;
-  return { path: relative, sha256: await hashPrivateFile(vault, fullPath, stat.size), size: stat.size, updatedAt: stat.mtime };
-}
-
-async function hashPrivateFile(vault: BinaryVault, path: string, size: number): Promise<string> {
-  const hasher = await createSHA256();
-  hasher.init();
-  await readVaultInChunks(vault, path, size, async (chunk) => {
-    hasher.update(new Uint8Array(chunk));
-  });
-  return hasher.digest();
+  return { path: relative, sha256: await sha256VaultFile(vault, fullPath, stat.size), size: stat.size, updatedAt: stat.mtime };
 }
 
 function sameLocalSnapshot(left: LocalSnapshot | undefined, right: LocalSnapshot | undefined): boolean {
@@ -415,7 +389,7 @@ export class PrivateNotesSynchronizer {
     // deletion from an incomplete listing if the file still exists on disk.
     if (useFullScan) {
       const missing = Object.keys(previous).filter(path => isLive(previous[path]) && !local.has(path));
-      await runPool(missing, async path => {
+      await runWithConcurrency(missing, PRIVATE_FILE_CONCURRENCY, async path => {
         if (await vault.exists(`${PRIVATE_FOLDER}/${privateRelativePath(path)}`)) throw new Error(`私人笔记目录扫描不完整，已停止同步：${path}`);
       });
     }
@@ -446,7 +420,7 @@ export class PrivateNotesSynchronizer {
       }
       if (current.size > VAULT_TRANSFER_CHUNK_SIZE) {
         if (!this.remote.writeFromChunks) throw new Error(`当前私人同步服务不支持大文件上传：${upload.path}`);
-        if (await hashPrivateFile(vault, fullPath, stat.size) !== current.sha256) throw new Error(`私人笔记在上传期间已被修改：${upload.path}`);
+        if (await sha256VaultFile(vault, fullPath, stat.size) !== current.sha256) throw new Error(`私人笔记在上传期间已被修改：${upload.path}`);
         await this.remote.writeFromChunks(upload.objectKey, current.sha256, current.size, mimeFromPath(upload.path), (onChunk) =>
           readVaultInChunks(vault, fullPath, current.size, onChunk)
         );
@@ -673,7 +647,7 @@ export class PrivateNotesSynchronizer {
       if (!matches(current, operation.before) && !interruptedReplacement) throw new Error(`私人笔记事务恢复发现新的本地编辑：${operation.path}；已停止同步以保护数据`);
       if (operation.kind === "download") {
         if (!operation.target) throw new Error(`私人笔记事务缺少下载目标：${operation.path}`);
-        if (await hashPrivateFile(vault, operation.target.path, operation.target.size) !== operation.target.sha256) {
+        if (await sha256VaultFile(vault, operation.target.path, operation.target.size) !== operation.target.sha256) {
           throw new Error(`私人笔记事务暂存内容校验失败：${operation.path}`);
         }
         await this.replaceFromStage(vault, operation.target, `${PRIVATE_FOLDER}/${operation.path}`);
@@ -787,29 +761,13 @@ export class PrivateNotesSynchronizer {
   }
 }
 
-class WebDavPrivateRemote implements PrivateSyncRemote {
-  private readonly root: string;
-  private readonly authorization: string | undefined;
-
-  constructor(settings: TeamCoreSettings, private readonly logger: Logger) {
-    const address = settings.privateWebdavUrl.trim();
-    if (!address) throw new Error("私人笔记 WebDAV 地址未配置");
-    try { this.root = new URL(address.endsWith("/") ? address : `${address}/`).toString(); }
-    catch { throw new Error("私人笔记 WebDAV 地址无效"); }
-    if (settings.privateWebdavUsername || settings.privateWebdavPassword) {
-      const bytes = new TextEncoder().encode(`${settings.privateWebdavUsername}:${settings.privateWebdavPassword}`);
-      let binary = "";
-      for (const byte of bytes) binary += String.fromCharCode(byte);
-      this.authorization = `Basic ${btoa(binary)}`;
-    }
+class WebDavPrivateRemote extends WebDavTransport implements PrivateSyncRemote {
+  constructor(settings: TeamCoreSettings, logger: Logger) {
+    super(settings.privateWebdavUrl, settings.privateWebdavUsername, settings.privateWebdavPassword, "私人笔记", logger);
   }
 
-  async initialize(): Promise<void> {
-    let collection = "";
-    for (const segment of [...REMOTE_ROOT.split("/"), "files"]) {
-      collection = collection ? `${collection}/${segment}` : segment;
-      await this.mkcol(collection);
-    }
+  initialize(): Promise<void> {
+    return this.createCollections(`${REMOTE_ROOT}/files`);
   }
 
   async read(path: string): Promise<ArrayBuffer | undefined> {
@@ -820,21 +778,15 @@ class WebDavPrivateRemote implements PrivateSyncRemote {
   }
 
   async readInChunks(path: string, expectedSize: number, onChunk: PrivateRemoteChunkTarget): Promise<void> {
-    let offset = 0;
-    while (offset < expectedSize) {
-      const end = Math.min(offset + VAULT_TRANSFER_CHUNK_SIZE, expectedSize) - 1;
-      const response = await this.request("GET", path, undefined, undefined, { range: `bytes=${offset}-${end}` });
-      if (response.status === 404) throw new Error(`私人笔记远端文件不存在：${path}`);
-      if (response.status !== 206) throw new Error(`WebDAV 未支持私人笔记安全分片下载（HTTP ${response.status}）：${path}`);
-      const length = end - offset + 1;
-      const contentRange = response.headers["content-range"] ?? "";
-      const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(contentRange);
-      if (!range || Number(range[1]) !== offset || Number(range[2]) !== end || Number(range[3]) !== expectedSize || response.arrayBuffer.byteLength !== length) {
-        throw new Error(`WebDAV 私人笔记分片响应无效：${path}`);
+    await readRanges({ size: expectedSize, onChunk,
+      invalid: () => new Error(`WebDAV 私人笔记分片响应无效：${path}`),
+      get: async headers => {
+        const response = await this.request("GET", path, undefined, undefined, headers);
+        if (response.status === 404) throw new Error(`私人笔记远端文件不存在：${path}`);
+        if (response.status !== 206) throw new Error(`WebDAV 未支持私人笔记安全分片下载（HTTP ${response.status}）：${path}`);
+        return response;
       }
-      await onChunk(response.arrayBuffer, offset, expectedSize);
-      offset = end + 1;
-    }
+    });
   }
 
   async readIndex(): Promise<PrivateRemoteIndex> {
@@ -853,11 +805,7 @@ class WebDavPrivateRemote implements PrivateSyncRemote {
   }
 
   async writeFromChunks(path: string, sha256: string, size: number, contentType: string, source: ChunkUploadSource): Promise<void> {
-    const url = new URL(path.split("/").map(encodeURIComponent).join("/"), this.root).toString();
-    const headers: Record<string, string> = { "cache-control": "no-cache", "content-type": contentType };
-    if (this.authorization) headers.authorization = this.authorization;
-    this.logger.debug("Private WebDAV streamed upload", { path, size });
-    await putWebDavStream(url, headers, path, sha256, size, source);
+    await this.stream(path, sha256, size, contentType, source);
   }
 
   async writeIndex(data: ArrayBuffer, version: string | undefined): Promise<PrivateIndexWriteResult> {
@@ -868,20 +816,6 @@ class WebDavPrivateRemote implements PrivateSyncRemote {
     return "written";
   }
 
-  private async mkcol(path: string): Promise<void> {
-    const response = await this.request("MKCOL", path);
-    if (![200, 201, 204, 405].includes(response.status)) throw new Error(`WebDAV 无法创建私人同步目录（HTTP ${response.status}）`);
-  }
-
-  private async request(method: string, path: string, body?: ArrayBuffer, contentType?: string, extraHeaders: Record<string, string> = {}) {
-    const url = new URL(path.split("/").map(encodeURIComponent).join("/"), this.root).toString();
-    const headers: Record<string, string> = { "cache-control": "no-cache" };
-    if (this.authorization) headers.authorization = this.authorization;
-    if (contentType) headers["content-type"] = contentType;
-    Object.assign(headers, extraHeaders);
-    this.logger.debug("Private WebDAV request", { method, path, size: body?.byteLength });
-    return requestUrl({ url, method, headers, body, throw: false } satisfies RequestUrlParam);
-  }
 }
 
 class S3PrivateRemote implements PrivateSyncRemote {

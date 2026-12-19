@@ -126,7 +126,8 @@ export class BookLibrary {
     return () => this.moveListeners.delete(listener);
   }
   constructor(private readonly app: App, private readonly username: () => string,
-    readonly ensureAsset: (path: string) => Promise<void>, private staged: () => Promise<void>, readonly reading: ReadingState) {
+    readonly ensureAsset: (path: string, signal?: AbortSignal, cover?: boolean) => Promise<void>, private staged: () => Promise<void>, readonly reading: ReadingState,
+    readonly manageAsset?: (path: string) => void) {
     this.annotations = new BookAnnotations(app, username, staged);
     this.recent=new RecentBooks(app.vault.adapter);
   }

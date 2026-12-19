@@ -1,6 +1,6 @@
 import { Platform } from "obsidian";
 import { createSHA256 } from "hash-wasm";
-import type { ChunkUploadSource } from "./s3";
+import type { ChunkUploadSource } from "./transfer-range";
 
 type WriteChunk = (bytes: Uint8Array) => Promise<void>;
 type Produce = (write: WriteChunk) => Promise<void>;

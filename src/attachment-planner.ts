@@ -1,7 +1,6 @@
-import { createSHA256 } from "hash-wasm";
 import { PRIVATE_FOLDER } from "./constants";
 import { sha256Hex } from "./crypto";
-import { assetPathForHash, collectMarkdownReferences, collectPrivateAttachmentReferences, PRIVATE_CLIPS, readVaultInChunks, rewriteAssetReferences, type BinaryVault } from "./vault";
+import { assetPathForHash, collectMarkdownReferences, collectPrivateAttachmentReferences, PRIVATE_CLIPS, rewriteAssetReferences, type BinaryVault } from "./vault";
 
 export interface MarkdownSnapshot {
   path: string;
@@ -22,15 +21,6 @@ export interface PrivateDraftPublicationPlan {
 }
 
 type AttachmentReferenceCollector = (markdown: string, sourcePath: string) => string[];
-
-export async function sha256VaultFile(vault: BinaryVault, path: string, size: number): Promise<string> {
-  const hasher = await createSHA256();
-  hasher.init();
-  await readVaultInChunks(vault, path, size, async (chunk) => {
-    hasher.update(new Uint8Array(chunk));
-  });
-  return hasher.digest();
-}
 
 async function planAttachmentTransfer(
   vault: BinaryVault,

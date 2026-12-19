@@ -1,7 +1,8 @@
 import { FileSystemAdapter, Platform, type DataAdapter, type TFile, type Vault } from "obsidian";
-import { AGENTS_GUIDE_PATH, ASSETS_PREFIX, PRIVATE_FOLDER, PRIVATE_PREFIX, TRASH_FOLDER, TRASH_PREFIX } from "./constants";
+import { AGENTS_GUIDE_PATH, ASSETS_PREFIX, PRIVATE_FOLDER, PRIVATE_PREFIX, TRANSFER_CHUNK_SIZE, TRASH_FOLDER, TRASH_PREFIX } from "./constants";
 import { maskMarkdownCode } from "./markdown-code";
 import { capacitorFile } from "./capacitor-resource";
+import { createSHA256 } from "hash-wasm";
 import type { ReferenceInfo } from "./types";
 
 export interface BinaryVault {
@@ -15,6 +16,10 @@ export interface BinaryVault {
   remove(path: string): Promise<void>;
   rmdir(path: string, recursive?: boolean): Promise<void>;
   rename(path: string, newPath: string): Promise<void>;
+  /** Create a private download without queuing its bytes behind other Vault writes. */
+  stageDownload?(temporary: string, data: ArrayBuffer): Promise<void>;
+  /** Atomically publish a complete, private staging file without replacing a racing writer. */
+  publishNew?(temporary: string, path: string): Promise<void>;
   /** Reads a file as bounded chunks without materializing its full body. */
   readInChunks?(path: string, expectedSize: number, onChunk: VaultChunkTarget): Promise<void>;
 }
@@ -23,7 +28,7 @@ export interface VaultChunkTarget {
   (chunk: ArrayBuffer, offset: number, total: number): Promise<void>;
 }
 
-export const VAULT_TRANSFER_CHUNK_SIZE = 8 * 1024 * 1024;
+export const VAULT_TRANSFER_CHUNK_SIZE = TRANSFER_CHUNK_SIZE;
 
 export async function readVaultInChunks(
   vault: BinaryVault,
@@ -40,11 +45,21 @@ export async function readVaultInChunks(
   await onChunk(data, 0, expectedSize);
 }
 
+export async function sha256VaultFile(vault: BinaryVault, path: string, size: number): Promise<string> {
+  const hasher = await createSHA256();
+  hasher.init();
+  await readVaultInChunks(vault, path, size, async chunk => { hasher.update(new Uint8Array(chunk)); });
+  return hasher.digest();
+}
+
 type DesktopFs = {
   promises: {
+    link(existing: string, path: string): Promise<void>;
+    unlink(path: string): Promise<void>;
     rmdir(path: string): Promise<void>;
     open(path: string, flags: string): Promise<{
       read(buffer: Uint8Array, offset: number, length: number, position: number): Promise<{ bytesRead: number }>;
+      writeFile(data: Uint8Array): Promise<void>;
       close(): Promise<void>;
     }>;
   };
@@ -158,6 +173,10 @@ export function isConfigPath(path: string, configDir: string): boolean {
 
 export function isAssetPath(path: string): boolean {
   return normalizeVaultPath(path).startsWith(ASSETS_PREFIX);
+}
+
+export function isCanonicalAssetPath(path: string): boolean {
+  return path.startsWith(ASSETS_PREFIX) && normalizeVaultPath(path) === path;
 }
 
 export const PRIVATE_ASSETS_PREFIX = `${PRIVATE_FOLDER}/${ASSETS_PREFIX}`;
@@ -342,8 +361,10 @@ export async function planFastRemoteReset(vault: BinaryVault, configDir: string)
 }
 
 export function createVaultAdapter(adapter: DataAdapter): BinaryVault {
+  const fs = adapter instanceof FileSystemAdapter ? desktopFs() : undefined;
   const ensureParent = async (path: string): Promise<void> => {
     const parts = normalizeVaultPath(path).split("/").slice(0, -1);
+    if (parts.length > 1 && await adapter.exists(parts.join("/"))) return;
     let current = "";
     for (const part of parts) {
       current = current ? `${current}/${part}` : part;
@@ -390,6 +411,22 @@ export function createVaultAdapter(adapter: DataAdapter): BinaryVault {
       return adapter.rmdir(normalized, recursive);
     },
     rename: (path, newPath) => adapter.rename(normalizeVaultPath(path), normalizeVaultPath(newPath)),
+    stageDownload: fs && adapter instanceof FileSystemAdapter ? async (temporary, data) => {
+      const path = adapter.getFullPath(normalizeVaultPath(temporary));
+      const handle = await fs.promises.open(path, "wx");
+      try {
+        try { await handle.writeFile(new Uint8Array(data)); }
+        finally { await handle.close(); }
+      } catch (error) {
+        await fs.promises.unlink(path);
+        throw error;
+      }
+    } : undefined,
+    publishNew: fs && adapter instanceof FileSystemAdapter ? async (temporary, path) => {
+      const source = adapter.getFullPath(normalizeVaultPath(temporary));
+      await fs.promises.link(source, adapter.getFullPath(normalizeVaultPath(path)));
+      await fs.promises.unlink(source);
+    } : undefined,
     readInChunks: (path, expectedSize, onChunk) => readAdapterInChunks(adapter, path, expectedSize, onChunk)
   };
 }

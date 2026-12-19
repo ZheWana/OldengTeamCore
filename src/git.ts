@@ -7,7 +7,7 @@ import { DEFAULT_BRANCH, FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER, UNCLA
 import { ensureAgentsGuide } from "./agents-guide";
 import { ensureGitCliGuardHooks } from "./git-guard";
 import { formatSyncGuardError, validatePublicChangesBeforeCommit } from "./sync-guard";
-import { mergeAssetManifests, serializeManifest, validateManifest } from "./manifest";
+import { assetObjectId, mergeAssetManifests, parseAssetManifest, serializeManifest } from "./manifest";
 import { isPotentialPluginPath, isSharedPluginPath, mergeSharedPluginIds, mergeSharedPluginState, parseSharedPluginState, pluginIdFromPath, readSharedPluginIds, readSharedPluginIdsFromGitignore, readSharedPluginState, SHARED_PLUGIN_STATE_PATH, serializeSharedPluginState, stripSharedPluginsFromGitignore, updateSharedPluginsInGitignore, writeSharedPluginIds } from "./shared-plugins";
 import { mergeFileAuthorRegistries, parseFileAuthorRegistry, serializeFileAuthorRegistry } from "./file-authors";
 import { copyToArrayBuffer } from "./crypto";
@@ -167,7 +167,7 @@ function textMerge({ branches, contents }: MergeDriverParams): { cleanMerge: boo
 
 function parseManifestContent(value: string): AssetManifest | undefined {
   try {
-    return validateManifest(JSON.parse(value));
+    return parseAssetManifest(value);
   } catch {
     return undefined;
   }
@@ -877,7 +877,7 @@ export class GitRepository {
       if (resolution.path === MANIFEST_PATH) {
         if (resolution.content === undefined) throw new Error("附件清单不能删除，请选择或编辑一个有效版本");
         try {
-          return { path: resolution.path, content: serializeManifest(validateManifest(JSON.parse(resolution.content))) };
+          return { path: resolution.path, content: serializeManifest(parseAssetManifest(resolution.content)) };
         } catch (error) {
           throw new Error(`附件清单格式无效：${error instanceof Error ? error.message : String(error)}`);
         }
@@ -1941,8 +1941,8 @@ export class GitRepository {
       const text = await this.readBlobText(commit.oid, MANIFEST_PATH);
       if (!text) continue;
       try {
-        const manifest = validateManifest(JSON.parse(text));
-        for (const entry of Object.values(manifest.files)) referenced.add(`${entry.sha256}:${entry.size}`);
+        const manifest = parseAssetManifest(text);
+        for (const entry of Object.values(manifest.files)) referenced.add(assetObjectId(entry));
       } catch {
         // Invalid historical manifests are not a reason to delete an object.
         return new Set([...referenced, "*"]);

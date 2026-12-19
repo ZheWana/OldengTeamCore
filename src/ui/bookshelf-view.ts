@@ -464,6 +464,8 @@ export class BookshelfView extends ItemView {
     const openMenu = (event: MouseEvent) => {
       const menu = new Menu();
       if (book.ebook) menu.addItem(i => i.setTitle("开始阅读").setIcon("book-open").onClick(read));
+      const asset = book.ebook;
+      if (asset && isAssetPath(asset) && this.library.manageAsset) menu.addItem(i => i.setTitle("离线保留与缓存").setIcon("hard-drive").onClick(() => this.library.manageAsset?.(asset)));
       menu.addItem(i => i.setTitle("查看书卡").setIcon("file-text").onClick(open));
       menu.addItem(i => i.setTitle("写关联长文").setIcon("pen-line").onClick(() => new BookArticleModal(this.app, this.library, book).open()));
       menu.addSeparator();
@@ -577,7 +579,7 @@ export class BookshelfView extends ItemView {
 
   private async loadCover(cover: HTMLElement, path: string): Promise<void> {
     try {
-      if (isAssetPath(path) && !this.app.vault.getFileByPath(path)) await this.library.ensureAsset(path);
+      if (isAssetPath(path) && !this.app.vault.getFileByPath(path)) await this.library.ensureAsset(path, undefined, true);
       if (!cover.isConnected) return;
       const file = this.app.vault.getFileByPath(path);
       const url = file ? this.app.vault.getResourcePath(file) : /^https?:\/\//i.test(path) ? path : undefined;

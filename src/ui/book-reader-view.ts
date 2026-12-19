@@ -99,6 +99,7 @@ export class BookReaderView extends ItemView {
   private saveTimer?: number;
   private dirty = false;
   private closed = false;
+  private download?: AbortController;
   private compact = false;
   private search?: ReaderSearch;
   private progress!: HTMLElement;
@@ -156,6 +157,7 @@ export class BookReaderView extends ItemView {
     if (!paper && (!card || typeof card !== "string")) return;
     if (!paper && isPrivatePath(path) && (typeof card!=="string" || !isPrivatePath(card) || (!fromBinding && this.library.annotations.book(card)?.ebook!==path))) return;
     if (path === this.path && card === this.card && (this.current || this.pdfReady)) return;
+    this.download?.abort();
     // Overlap the native bridge round-trip with reader setup, still checking
     // the actual file's size and mtime before using any cached data.
     const adapter=this.app.vault.adapter;
@@ -210,7 +212,8 @@ export class BookReaderView extends ItemView {
       if (generation !== this.generation) return;
       if (!stat && !isPrivatePath(path)) {
         this.viewport.setText("正在下载电子书…");
-        await this.library.ensureAsset(path);
+        this.download = new AbortController();
+        await this.library.ensureAsset(path, this.download.signal);
         if (generation !== this.generation) return;
         this.viewport.setText("正在打开电子书…");
         stat=await adapter.stat(path);
@@ -1081,6 +1084,7 @@ export class BookReaderView extends ItemView {
 
   async onClose(): Promise<void> {
     this.closed = true;
+    this.download?.abort();
     this.ai?.closeBook(this.contentEl);
     this.tick(false,true);
     this.search?.cancel();

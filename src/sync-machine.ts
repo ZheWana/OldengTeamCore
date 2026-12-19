@@ -36,22 +36,7 @@ export interface SyncStatus {
 
 export const INVALID_CHECKPOINT = "公共同步事务记录损坏，已暂停公共写入。请检查或从备份恢复 data.json 后重新加载插件。";
 
-/** Reserve the slot before invoking any callbacks (including synchronous Vault events).
- * A rejected job rejects only its own caller; the next job always gets its own turn. */
-export class SyncQueue {
-  private tail: Promise<void> = Promise.resolve();
-  private count = 0;
-
-  get busy(): boolean { return this.count !== 0; }
-  get idle(): Promise<void> { return this.tail; }
-
-  enqueue<T>(operation: () => Promise<T>): Promise<T> {
-    this.count++;
-    const result = this.tail.then(operation).finally(() => { this.count--; });
-    this.tail = result.then(() => undefined, () => undefined);
-    return result;
-  }
-}
+export { SyncQueue } from "./concurrency";
 
 /** Volatile execution state only. Git and the two durable journals remain the authority on restart. */
 export class SyncMachine {
