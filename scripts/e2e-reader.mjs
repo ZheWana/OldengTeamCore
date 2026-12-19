@@ -40,7 +40,7 @@ try {
   desktop.put('书.md',card(path));
   desktop.put('大书.md',card(largePath));
   desktop.put('群岛.md',card('assets/islands.epub'));
-  desktop.put('assets/islands.epub',fixtureEpub({extraChapters:4}));
+  desktop.put('assets/islands.epub',fixtureEpub({extraChapters:4,characterErrors:true,illustrations:true}));
   desktop.put(largePath,large);
   desktop.json('.team/assets-manifest.json', { version:1, files: { [path]: {sha256:hash(data), size:data.length, mime:'application/epub+zip',uploadedAt:new Date().toISOString(),uploadedBy:'fixture'} }, retired:{} });
   desktop.json(`${pluginDir}/ai-bridge-seq.json`,{sequence:41});
@@ -332,16 +332,57 @@ try {
   });
   await run('six-chapter-scroll-window-releases-distant-content',async()=>{
     await open('群岛');await chapter('海岸');await button('连续滚动');
+    assert.equal(await evaluate(`app.workspace.activeLeaf.view.book.title`),'航海 & 日志 ©');
+    assert.equal(await evaluate(`app.workspace.activeLeaf.view.book.toc[0].label`),'A & B — 海岸');
     const article=index=>`${v}.querySelector('article[data-spine="${index}"]')`;
     for(const i of [1,2,3,4,5,4,3,2,1,0]){
       const forward=await evaluate(`Number(${q('.tc-reader-bottom span')}.textContent.match(/\\d+/)[0])<=${i}`);
       await evaluate(`${v}.scrollTop=${forward?`${v}.scrollHeight`:'0'}`);
       await wait(`!!${article(i)}`,`preload ${i}`);
+      if(i===5){
+        await wait(`${article(i)}.querySelectorAll('img[alt*="图片不可用"]').length===5 && [...${article(i)}.querySelectorAll('img[src]')].every(im=>im.naturalWidth>0)`,'image decode and local fallback');
+        const images=await evaluate(`(async()=>{
+          const list=[...${article(i)}.querySelectorAll('img[src]')];
+          if(!list.every(im=>im.src.startsWith('blob:')))throw Error('external image');
+          const diagram=await (await fetch(list[4].src)).text();
+          return {sizes:list.map(im=>[im.naturalWidth,im.naturalHeight]),shared:list[0].src===list[1].src,unsafe:/onload|script|foreignObject|iframe|https:|url\\(/i.test(diagram)};
+        })()`);
+        assert.deepEqual(images,{sizes:[[1,1],[1,1],[1,1],[1,1],[30,20],[24,12]],shared:true,unsafe:false});
+        report.data.illustrations=images;
+        assert.equal(await evaluate(`${article(i)}.textContent.includes('<a distant island]航线<继续向前。]')`),true);
+        assert.equal(await evaluate(`${article(i)}.querySelector('script,[onclick]')===null`),true);
+        assert.equal(await evaluate(`app.workspace.activeLeaf.view.chapters.get(5).anchors.get('A&B').textContent`),'A & B < 5 — © 🚀 � &unknown; &lt;');
+        assert.equal(await evaluate(`${article(i)}.textContent.includes('<code>&nbsp;') && ${article(i)}.textContent.includes('<script>')`),true);
+        assert.equal(await evaluate(`app.workspace.activeLeaf.view.chapters.get(5).links.get(${article(i)}.querySelector('a')).anchor`),'A&B');
+      }
       await evaluate(`${v}.scrollTop=${article(i)}.offsetTop+70`);
       await wait(`${q('.tc-reader-bottom span')}.textContent.startsWith('第 ${i+1} / 6') && Math.abs(${v}.scrollTop-${article(i)}.offsetTop-70)<2`,`anchor ${i}`);
       assert.ok(await evaluate(`[...${v}.querySelectorAll('article')].every(a=>Math.abs(Number(a.dataset.spine)-${i})<=1)`));
     }
     await close();
+  });
+  await run('failed-preload-stops-until-manual-retry',async()=>{
+    await open('群岛');await chapter('海岸');
+    const attempts=await evaluate(`(async()=>{
+      const view=app.workspace.activeLeaf.view, book=view.book, original=book.chapter, viewport=view.viewport;
+      let calls=0;
+      book.chapter=async function(index,doc){
+        if(index===1){calls++;throw new Error('fixture unavailable');}
+        return original.call(this,index,doc);
+      };
+      try {
+        viewport.scrollTop=viewport.scrollHeight;
+        for(let i=0;i<20;i++){
+          viewport.dispatchEvent(new Event('scroll'));
+          await new Promise(resolve=>setTimeout(resolve,10));
+        }
+        return {calls,notices:[...document.querySelectorAll('.notice')].filter(n=>n.textContent.includes('第 2 章预载失败')).length};
+      } finally {book.chapter=original;}
+    })()`);
+    report.data.preloadFailure=attempts;
+    assert.deepEqual(attempts,{calls:1,notices:1});
+    await button('目录');await click('.tc-reader-toc ol ol button');await chapter('远航');
+    await button('上一章');await chapter('海岸');await close();
   });
   await run('desktop-paper-contrast-and-footer-coverage',async()=>{
     await open('群岛');await chapter('海岸');

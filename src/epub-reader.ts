@@ -2,6 +2,8 @@ import { inflateSync } from "fflate/browser";
 import { capacitorFile } from "./capacitor-resource";
 import { cleanEbookFilename } from "./book-title";
 import { pdfMetadata } from "./pdf-reader";
+import { parseEpubXml } from "./epub-xml";
+import { epubImage, staticSvg } from "./epub-image";
 
 const MiB = 1024 * 1024;
 const decoder = new TextDecoder();
@@ -98,6 +100,8 @@ class Archive {
     }
   }
 
+  sizeOf(path: string): number | undefined { return this.entries.get(path)?.size; }
+
   async extract(path: string, limit = 4 * MiB): Promise<Uint8Array<ArrayBuffer>> {
     const entry = this.entries.get(path);
     if (!entry) throw new Error(`电子书缺少文件：${path}`);
@@ -115,12 +119,7 @@ class Archive {
   }
 
   async xml(path: string): Promise<Document> {
-    const text = decoder.decode(await this.extract(path));
-    if (/<!ENTITY\s/i.test(text)) throw new Error("不支持包含自定义实体的电子书");
-    // XML parsing avoids loading untrusted image or iframe URLs during parsing.
-    const doc = new DOMParser().parseFromString(text.replace(/&nbsp;/g, "&#160;"), "application/xml");
-    if (!doc.documentElement || doc.getElementsByTagName("parsererror").length) throw new Error(`电子书文档格式错误：${path}`);
-    return doc;
+    return parseEpubXml(decoder.decode(await this.extract(path)), path);
   }
 }
 
@@ -154,12 +153,18 @@ const allowed = new Set("p div article aside section header footer main h1 h2 h3
 const ignored = new Set("script iframe frame style link meta base object embed audio video form input button textarea select template noscript canvas math".split(" "));
 const imageTypes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"]);
 
+function unavailable(image: HTMLImageElement): void {
+  image.onerror = null;
+  image.removeAttribute("src");
+  image.alt = image.alt ? `［图片不可用：${image.alt}］` : "［图片不可用］";
+}
+
 export class EpubChapter {
   readonly anchors = new Map<string, HTMLElement>();
   readonly links = new WeakMap<HTMLElement, ReadingTarget>();
-  private urls = new Map<string, string>();
+  private urls = new Set<string>();
   private disposed = false;
-  private images: { element: HTMLImageElement; path: string }[] = [];
+  private images: { element: HTMLImageElement; source: string | Element }[] = [];
   readonly root: HTMLElement;
 
   constructor(readonly spineIndex: number, doc: Document, body: Element, path: string,
@@ -169,17 +174,18 @@ export class EpubChapter {
     this.root = elementFor("article");
     const copy = (node: Node, parent: HTMLElement, depth: number) => {
       if (depth > 128) return;
-      if (node.nodeType === 3) { parent.appendChild(doc.createTextNode(node.textContent ?? "")); return; }
+      if (node.nodeType === 3 || node.nodeType === 4) { parent.appendChild(doc.createTextNode(node.textContent ?? "")); return; }
       if (node.nodeType !== 1) return;
       const source = node as Element;
       const tag = source.localName.toLowerCase().split(":").pop() ?? "";
       if (ignored.has(tag)) return;
-      if (tag === "img" || tag === "image") {
-        const image = ref(path, source.getAttribute("src") ?? source.getAttribute("href") ?? source.getAttribute("xlink:href"));
-        if (!image || !book.imageType(image.path)) return;
+      // SVG wrappers around an archive image still use the normal bitmap path.
+      if (tag === "img" || tag === "image" || (tag === "svg" && !source.getElementsByTagNameNS("*", "image").length)) {
+        const image = tag === "svg" ? source : book.imagePath(path, source.getAttribute("src") ?? source.getAttribute("href") ?? source.getAttribute("xlink:href"));
         const element = elementFor("img") as HTMLImageElement;
         element.alt = source.getAttribute("alt") ?? "";
-        this.images.push({ element, path: image.path });
+        if (image) this.images.push({ element, source: image });
+        else unavailable(element);
         parent.appendChild(element);
         return;
       }
@@ -204,29 +210,41 @@ export class EpubChapter {
   async loadImages(): Promise<void> {
     let remaining = 32 * MiB;
     const viewport=this.root.parentElement?.getBoundingClientRect();
-    const groups=new Map<string,{distance:number;elements:HTMLImageElement[]}>();
-    for (const {element,path} of this.images) {
+    const groups=new Map<string | Element,{distance:number;elements:HTMLImageElement[]}>();
+    for (const {element,source} of this.images) {
       const rect=viewport && element.getBoundingClientRect();
       const distance=viewport && rect ? Math.max(0,rect.left-viewport.right,viewport.left-rect.right,rect.top-viewport.bottom,viewport.top-rect.bottom) : 0;
-      const group=groups.get(path) ?? {distance,elements:[]};
+      const group=groups.get(source) ?? {distance,elements:[]};
       group.distance=Math.min(group.distance,distance);
       group.elements.push(element);
-      groups.set(path,group);
+      groups.set(source,group);
     }
+    this.images = [];
     const queue=[...groups].sort((a,b)=>a[1].distance-b[1].distance);
     let index=0;
     const worker=async()=>{
-      while (!this.disposed && remaining && index<queue.length) {
-        const [path,{elements}]=queue[index++];
+      while (!this.disposed && index<queue.length) {
+        const [source,{elements}]=queue[index++];
         try {
-          const blob = await this.book.image(path, Math.min(remaining, 12 * MiB));
+          let blob: Blob;
+          if (typeof source === "string") {
+            const size = this.book.imageSize(source);
+            // Reserve before awaiting extraction so workers share a single budget.
+            if (!size || size > Math.min(remaining, 12 * MiB)) throw new Error("图片缺失或过大");
+            remaining -= size;
+            try { blob = await this.book.image(source, size); }
+            finally { remaining += size; }
+          } else blob = staticSvg(source);
           if (this.disposed) return;
-          if (blob.size>remaining) continue;
+          if (blob.size > Math.min(remaining, 12 * MiB)) throw new Error("图片过大");
           remaining -= blob.size;
           const url = URL.createObjectURL(blob);
-          this.urls.set(path, url);
-          for (const element of elements) element.src=url;
-        } catch { continue; } // An unavailable illustration must not hide the chapter text.
+          this.urls.add(url);
+          for (const element of elements) {
+            element.onerror = () => { if (!this.disposed) unavailable(element); };
+            element.src=url;
+          }
+        } catch { if (!this.disposed) elements.forEach(unavailable); }
       }
     };
     await Promise.all(Array.from({length:Math.min(4,queue.length)},worker));
@@ -264,7 +282,6 @@ export class EpubBook {
   readonly spine: string[] = [];
   toc: TocEntry[] = [];
   title = "";
-  private media = new Map<string, string>();
   private constructor(private archive: Archive) {}
 
   static async open(source: EpubSource): Promise<EpubBook> {
@@ -284,7 +301,6 @@ export class EpubBook {
       if (!id || !path) continue;
       items.set(id, path);
       const mime = item.getAttribute("media-type") ?? "";
-      book.media.set(path, mime);
       if (item.getAttribute("properties")?.split(/\s+/).includes("nav")) nav = path;
       if (mime === "application/x-dtbncx+xml") ncx = path;
     }
@@ -333,15 +349,23 @@ export class EpubBook {
     return root ? walk(root, 0) : [];
   }
 
-  imageType(path: string): string | undefined {
-    const type = this.media.get(path);
-    return type && imageTypes.has(type) ? type : undefined;
+  imagePath(base: string, href: string | null): string | undefined {
+    const raw = href?.trim().split(/[?#]/, 1)[0];
+    if (!raw) return;
+    const decoded = ref(base, raw)?.path;
+    if (decoded && this.archive.sizeOf(decoded)) return decoded;
+    // Some exporters store literal percent escapes in the ZIP filename.
+    if (raw.includes("%")) {
+      const literal = ref(base, raw.replace(/%/g, "%25"))?.path;
+      if (literal && this.archive.sizeOf(literal)) return literal;
+    }
+    return decoded;
   }
 
+  imageSize(path: string): number | undefined { return this.archive.sizeOf(path); }
+
   async image(path: string, limit: number): Promise<Blob> {
-    const type = this.imageType(path);
-    if (!type) throw new Error("不支持的图片格式");
-    return new Blob([await this.archive.extract(path, limit)], { type });
+    return epubImage(await this.archive.extract(path, limit), path);
   }
 
   async chapter(spineIndex: number, doc: Document): Promise<EpubChapter> {

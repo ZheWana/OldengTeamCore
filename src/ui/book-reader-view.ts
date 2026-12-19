@@ -83,6 +83,7 @@ export class BookReaderView extends ItemView {
   private current?: EpubChapter;
   private chapters = new Map<number,EpubChapter>();
   private pending = new Set<number>();
+  private failedPreloads = new Set<number>();
   private viewport!: HTMLElement;
   private toc!: HTMLElement;
   private heading!: HTMLElement;
@@ -165,6 +166,7 @@ export class BookReaderView extends ItemView {
     this.clock = new ActiveReading();
     this.jumps = new ReaderJumps();
     this.labels.clear();
+    this.failedPreloads.clear();
     this.closeTools();
     this.pill.hidden = this.back.hidden = true;
     this.contentEl.toggleClass("is-immersive", immersive(this.compact,"open"));
@@ -867,6 +869,7 @@ export class BookReaderView extends ItemView {
     try {
       const chapter = await book.chapter(target.spineIndex, this.contentEl.ownerDocument);
       if (generation !== this.generation) { chapter.dispose(); return; }
+      this.failedPreloads.delete(target.spineIndex);
       this.current = chapter;
       this.chapters.set(chapter.spineIndex,chapter);
       chapter.root.dataset.spine = String(chapter.spineIndex);
@@ -916,7 +919,7 @@ export class BookReaderView extends ItemView {
 
   private async adjacent(index:number):Promise<void> {
     const book = this.book, generation=this.generation, pending=this.pending;
-    if (!book?.spine[index] || pending.has(index) || this.chapters.has(index)) return;
+    if (!book?.spine[index] || pending.has(index) || this.chapters.has(index) || this.failedPreloads.has(index)) return;
     pending.add(index);
     try {
       const next = await book.chapter(index,this.contentEl.ownerDocument);
@@ -933,7 +936,13 @@ export class BookReaderView extends ItemView {
         if (generation===this.generation && this.current && index<=this.current.spineIndex) this.position(this.ratio);
       };
       void next.loadImages();
-    } catch { if (generation===this.generation) new Notice(`第 ${index+1} 章预载失败，可从目录重试`); }
+    } catch {
+      if (generation !== this.generation || this.paged || !this.current || Math.abs(index-this.current.spineIndex)!==1) return;
+      // Scroll events can fire every frame. Only explicit navigation or reopening
+      // the book should retry an unreadable chapter.
+      this.failedPreloads.add(index);
+      new Notice(`第 ${index+1} 章预载失败，可从目录重试`);
+    }
     finally {pending.delete(index);}
   }
 

@@ -69,6 +69,32 @@ describe("EPUB", () => {
     await loading;
     expect(create).not.toHaveBeenCalled();
   });
+  it("reads unlisted illustrations by signature and refuses non-images and external paths", async () => {
+    const book = await open(fixtureEpub({ illustrations: true }));
+    const base = book.spine[0];
+    const path = book.imagePath(base, "../art/%E6%B5%B7%20%E5%9B%BE.bin?x=1#fig");
+    expect(path).toBe("OPS/art/海 图.bin");
+    expect(book.imagePath(base, "../art/literal%20name.png")).toBe("OPS/art/literal%20name.png");
+    for (const url of ["https://example.org/a.png", "//example.org/a.png", "data:image/png,test", "../../../cover.jpg", "file:/a.png"]) {
+      expect(book.imagePath(base, url)).toBeUndefined();
+    }
+    for (const file of [path!, "OPS/art/pixel.png"]) {
+      expect((await book.image(file, 4096)).type).toBe("image/png");
+    }
+    await expect(book.image("OPS/art/fake.jpg", 4096)).rejects.toThrow("图片格式");
+    await expect(book.image(path!, 16)).rejects.toThrow("过大");
+  });
+  it("keeps unreadable images visible as alt text without changing annotation offsets", async () => {
+    const book = await open();
+    const chapter = await book.chapter(0, doc);
+    const before = chapter.root.textContent;
+    const read = vi.spyOn(book, "image").mockRejectedValue(new Error("CRC"));
+    await chapter.loadImages();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(Array.from(chapter.root.querySelectorAll("img"), im => im.alt)).toEqual(["［图片不可用：海面］", "［图片不可用：同图］"]);
+    expect(chapter.root.textContent).toBe(before);
+    chapter.dispose();
+  });
   it("rejects invalid archives, missing OPF and truncated data", async () => {
     await expect(open(new Uint8Array(60))).rejects.toThrow("压缩包");
     await expect(open(fixtureEpub({ opf: false }))).rejects.toThrow("content.opf");
