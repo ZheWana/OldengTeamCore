@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.3.3 - 2026-12-20
+
+- Restore missing EPUB illustrations, tolerate malformed chapter XML and avoid repeated preload notices.
+- Share concurrent requests for the same public attachment and resume verified large downloads after interruption. Recheck the manifest, storage target and local edits before installing files.
+- Add pause, resume and cancel controls for bulk downloads, plus offline pinning, integrity checks and verified local cache cleanup for public attachments.
+- Reuse file hashing, transfer queues, WebDAV requests and range validation across sync paths. Reject queued public migrations after an S3 region change.
+
 ## 0.3.2 - 2026-12-19
 
 - Fix a data-loss bug in 0.3.1: public initialization, import and reset no longer touch private files, history or storage, even with joint sync enabled. Private reset requires separate confirmation and a usable remote index.
