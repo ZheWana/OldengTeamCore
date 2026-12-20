@@ -33,6 +33,27 @@ function createMemoryVault(entries: Record<string, string | Uint8Array>): Binary
 }
 
 describe("Pre-Sync hard guardrails", () => {
+  it.each(["---\ntype: reading-ledger\n---\n","<!-- team-core:reading-ledger-data:v1\n{}\n-->"])("blocks even incomplete ledger markers across public roots: %#",async text=>{
+    const paths=["普通.md",".team/阅读记录.md",".obsidian/plugins/calendar/ledger.MD","assets/阅读记录.md"];
+    const vault=createMemoryVault(Object.fromEntries(paths.map(path=>[path,text])));
+    expect((await validatePublicChangesBeforeCommit(vault,paths,DEFAULT_SETTINGS,".obsidian")).map(i=>[i.path,i.kind])).toEqual(paths.map(path=>[path,"private-reading"]));
+  });
+  it("reports both a reading record and a configured secret in the same note",async()=>{
+    const vault=createMemoryVault({"book.md":"---\ntype: book\nreading_minutes: 5\n---\nexample-secret-value"});
+    const issues=await validatePublicChangesBeforeCommit(vault,["book.md"],{...DEFAULT_SETTINGS,gitPassword:"example-secret-value"},".obsidian");
+    expect(issues.map(v=>v.kind)).toEqual(["private-reading","leaked-secret"]);
+  });
+  it("blocks reading records and private progress in public frontmatter, not Markdown examples",async()=>{
+    const files={
+      "record.md":"---\ntype: reading-record\nreading_source: assets/book.pdf\n---\n",
+      "card.md":"---\ntype: book\nreading_position: 7\n---\n"+"x".repeat(600*1024),
+      "inline.md":"---\n{type: book, reading_minutes: 5}\n---\n",
+      "empty.md":"---\n---\nreading_position: 4\n---\n",
+      "article.md":"---\ntitle: Reading\n---\n```yaml\nreading_minutes: 20\n```"
+    };
+    const result=await validatePublicChangesBeforeCommit(createMemoryVault(files),Object.keys(files),DEFAULT_SETTINGS,".obsidian");
+    expect(result.map(v=>v.path)).toEqual(["record.md","card.md","inline.md"]);
+  });
   it("blocks corrupted .team/*.json metadata files", async () => {
     const vault = createMemoryVault({
       [MANIFEST_PATH]: "{ invalid json",

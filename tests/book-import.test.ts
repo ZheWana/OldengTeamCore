@@ -21,6 +21,7 @@ describe("ebook import guards", () => {
     const adapter={
       exists:async(path:string)=>files.has(path),mkdir:async()=>{},
       stat:async(path:string)=>files.has(path) ? {type:"file",size:files.get(path)!.length,mtime:1,ctime:1} : null,
+      writeBinary:async(path:string,chunk:ArrayBuffer)=>{files.set(path,Buffer.from(chunk));},
       appendBinary:async(path:string,chunk:ArrayBuffer)=>{files.set(path,Buffer.concat([files.get(path)??Buffer.alloc(0),Buffer.from(chunk)]));},
       rename:async(from:string,to:string)=>{files.set(to,files.get(from)!);files.delete(from);},
       remove:async(path:string)=>{files.delete(path);}

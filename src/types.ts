@@ -19,6 +19,13 @@ export interface PrivateSyncEntry {
   objectKey?: string;
 }
 
+export interface ReadingRetirement {
+  path:string;
+  ebook:string;
+  minutes:number;
+  updatedAt:number;
+}
+
 export interface PrivateSyncState {
   version: 1;
   entries: Record<string, PrivateSyncEntry>;
@@ -38,6 +45,10 @@ export interface PrivateSyncState {
    * only changed files instead of hashing the whole private workspace.
    */
   pendingPaths?: string[];
+  /** Retirements may only publish together with the verified reading ledger. */
+  readingRetirements?: ReadingRetirement[];
+  /** A migration may have no file source (local-state only). */
+  readingMigrationPending?: true;
 }
 
 export interface TeamCoreSettings {

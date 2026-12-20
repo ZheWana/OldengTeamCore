@@ -1,6 +1,6 @@
 {
   "name": "team-core",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Cross-platform Oldeng Team Core collaboration plugin for Obsidian",
   "main": "main.js",
   "type": "module",
@@ -9,6 +9,7 @@
     "dev": "node esbuild.config.mjs development",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
+    "test:nightly": "vitest run --mode nightly tests/sync-",
     "e2e:move": "node scripts/e2e-move-attachments.mjs",
     "e2e:inbox": "node scripts/e2e-inbox.mjs",
     "e2e:remote-config": "node scripts/e2e-remote-config.mjs",
@@ -50,7 +51,8 @@
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.72.1",
     "vitepress": "^1.6.4",
-    "vitest": "^4.1.12"
+    "vitest": "^4.1.12",
+    "yaml": "^2.9.0"
   },
   "license": "MIT",
   "repository": {

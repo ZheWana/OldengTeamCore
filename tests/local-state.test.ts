@@ -16,6 +16,7 @@ function fixture() {
   const adapter = {
     exists:async (path:string)=>files.has(path), read:async (path:string)=>files.get(path)!,
     remove:async (path:string)=>{files.delete(path);},
+    rename:async (path:string,target:string)=>{files.set(target,files.get(path)!);files.delete(path);},
     write:vi.fn(async (path:string,text:string)=>{files.set(path,text);})
   };
   const get = (name:string)=>JSON.parse(files.get(root+name)!);
@@ -57,6 +58,14 @@ it.each(["{", "null", JSON.stringify({version:1,entries:{"lost.md":{sha256:"bad"
     expect(get("data.json")).toMatchObject({gitUsername:"Bob",privateSyncEnabled:true});
     expect(files.get(root+"private-sync-state.json")).toBe(raw);
   });
+
+it.each(['zero','short','flip'])('preserves unrelated local fields when retiring progress suffers a %s write',async fault=>{
+  const {open,get,adapter,files}=fixture(),stores=await open(old);
+  const state=new ReadingState(stores.local,stores.state),before=get('local-state.json');
+  adapter.write.mockImplementationOnce(async(path,text)=>{files.set(path,fault==='zero'?'':fault==='short'?text.slice(0,-1):text.replace('seen','seem'));});
+  await expect(state.retireLegacy('甲.epub',100)).rejects.toThrow(/校验/);
+  expect((await open(get('data.json'))).local).toEqual(before);
+});
 
 it("keeps temporary PDF history and positions out of config and remote personalState",async()=>{
   const {open,get}=fixture();

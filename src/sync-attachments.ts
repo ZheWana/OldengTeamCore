@@ -3,6 +3,7 @@ import { MANIFEST_PATH } from "./constants";
 import { sha256Hex } from "./crypto";
 import { type SyncStep } from "./sync-progress";
 import { metadataOnlyEbook } from "./book-index";
+import { hasPersonalReading } from "./reading-markdown";
 import { GitRepository } from "./git";
 import { assetObjectId, createEmptyManifest, readManifest, removeManifestEntry, updateManifestEntry, writeManifest, type ManifestCache } from "./manifest";
 import { createAttachmentStore, type AttachmentStore } from "./attachment-store";
@@ -12,7 +13,7 @@ import type { AssetManifest, AssetManifestEntry, Logger, SyncProgress, TeamCoreS
 import { assetPathForHash, collectManifestAttachmentReferences, collectMarkdownReferences, hashFromAssetPath, isAssetPath, isCanonicalAssetPath, isPrivatePath, legacyHashFromAssetPath, normalizeVaultPath, readVaultInChunks, sha256VaultFile, VAULT_TRANSFER_CHUNK_SIZE, type BinaryVault } from "./vault";
 import { ATTACHMENT_UPLOAD_CONCURRENCY, runWithConcurrency, shouldMaterializeRemoteAttachment, shouldProtectMismatchedLocalAttachment } from "./sync-policy";
 import { AttachmentTransfers, publicStoreId } from "./attachment-transfers";
-import { downloadRoot, publishNew, replaceOrEvict } from "./attachment-install";
+import { downloadRoot, matchesFile, publicationHolds, publishNew, replaceOrEvict } from "./attachment-install";
 import { TransferCancelled, type DemandPhase, type Priority } from "./attachment-transfer-machine";
 
 /** Initial full imports should survive a short-lived object-store refusal. */
@@ -26,6 +27,18 @@ const FULL_IMPORT_MAX_DISTINCT_403 = 3;
  */
 const SETTLED_REMOTE_ATTACHMENT_EVENT_TTL_MS = 10_000;
 
+/** Inspect the exact bytes being hashed, regardless of file extension. A
+ * renamed ledger can have a long handwritten prefix or a split marker. */
+function readingGuard(path:string) {
+  const decoder=new TextDecoder();
+  let tail="";
+  return (chunk:ArrayBuffer)=>{
+    const text=tail+decoder.decode(chunk);
+    if (hasPersonalReading(text)) throw new Error(`公共附件包含个人阅读记录：${path}`);
+    tail=text.slice(-64);
+  };
+}
+
 function isVaultFile(value: unknown): value is TFile {
   return typeof TFile === "function" && value instanceof TFile;
 }
@@ -33,6 +46,7 @@ function isVaultFile(value: unknown): value is TFile {
 interface UploadSource extends Pick<AssetManifestEntry, "sha256" | "size" | "mime"> {
   sourcePath: string;
   data?: ArrayBuffer;
+  chunkHashes?: string[];
 }
 
 interface AttachmentPlan extends UploadSource {
@@ -53,6 +67,7 @@ export interface AttachmentMaterializationOptions {
 }
 
 interface DownloadBatch {
+  epoch: number;
   phase: DemandPhase;
   controller: AbortController;
   current: number;
@@ -159,11 +174,37 @@ export class SyncAttachments {
     }
   }
 
+  private async heldPublications(vault: BinaryVault): Promise<Set<string>> {
+    const root = publicationHolds(this.host.app.vault.configDir);
+    if (!await vault.exists(root)) return new Set();
+    return new Set((await vault.list(root)).files.map(path => path.slice(path.lastIndexOf("/") + 1)));
+  }
+
+  async publicHash(vault:BinaryVault,path:string,size:number,chunkHashes:string[]):Promise<string> {
+    if (size>VAULT_TRANSFER_CHUNK_SIZE && /\.md$/i.test(path)) throw new Error(`公共 Markdown 附件过大，无法核对个人阅读记录：${path}`);
+    const inspect=readingGuard(path);
+    return sha256VaultFile(vault,path,size,async chunk=>{
+      inspect(chunk);
+      if (size>VAULT_TRANSFER_CHUNK_SIZE) chunkHashes.push(await sha256Hex(chunk));
+    });
+  }
+
   async uploadSource(vault: BinaryVault, store: AttachmentStore, source: UploadSource, epoch: number, target: TeamCoreSettings): Promise<void> {
     const { sourcePath: path, sha256, size, mime } = source;
     this.transfers.assert(epoch, target);
+    if (await vault.exists(`${publicationHolds(this.host.app.vault.configDir)}/${sha256}`)) throw new Error(`附件迁移未完成，请核对：${path}`);
     if (size > VAULT_TRANSFER_CHUNK_SIZE) {
-      return this.transfers.upload(sha256, size, () => store.ensureUploadedFromChunks(sha256, size, mime, onChunk => readVaultInChunks(vault, path, size, onChunk)));
+      const hashes=source.chunkHashes;
+      if (!hashes?.length) throw new Error(`公共附件缺少分片校验记录：${path}`);
+      // A final digest/abort cannot retract bytes already sent to the server.
+      return this.transfers.upload(epoch, sha256, size, () => store.ensureUploadedFromChunks(sha256, size, mime, async onChunk => {
+        let index=0;
+        await readVaultInChunks(vault,path,size,async(chunk,start,total)=>{
+          if (await sha256Hex(chunk)!==hashes[index++]) throw new Error(`附件在同步时发生变化：${path}`);
+          await onChunk(chunk,start,total);
+        });
+        if (index!==hashes.length) throw new Error(`附件分片数量不一致：${path}`);
+      }));
     }
     const data = source.data ?? await vault.read(path);
     source.data = undefined;
@@ -172,7 +213,8 @@ export class SyncAttachments {
       throw new Error(`附件在同步时发生变化：${path}`);
     }
     this.transfers.assert(epoch, target);
-    return this.transfers.upload(sha256, size, () => store.ensureUploaded(sha256, data, mime));
+    readingGuard(path)(data);
+    return this.transfers.upload(epoch, sha256, size, () => store.ensureUploaded(sha256, data, mime));
   }
 
   async prepareAttachments(pendingNotes: ReadonlySet<string>, pendingAssets: ReadonlySet<string>, forceFullScan = false, approvedRemovals: readonly string[] = []): Promise<boolean> {
@@ -205,20 +247,30 @@ export class SyncAttachments {
     }
 
     const plans: AttachmentPlan[] = [];
+    const held = await this.heldPublications(vault);
     // Keep at most one chunk of small-file snapshots across the entire scan.
     // Anything else is re-read and revalidated by a bounded upload worker.
     let remainingCacheBytes = VAULT_TRANSFER_CHUNK_SIZE;
     const knownObjects = new Set(Object.values(next.files).map(assetObjectId));
     this.host.startProgress(forceFullScan ? "筛选待规范附件" : "检查改动附件", candidates.size, "assets");
     for (const sourcePath of candidates) {
-      const file = this.host.app.vault.getAbstractFileByPath(sourcePath);
-      if (!(file instanceof TFile) || isPrivatePath(file.path) || (!isAssetPath(file.path) && !pendingAssets.has(normalizeVaultPath(file.path)))) {
+      const indexed = this.host.app.vault.getAbstractFileByPath(sourcePath);
+      // A verified migration may reach the disk before the Vault's create event.
+      // Never reinterpret a missing index entry for an existing manifest file
+      // as a new upload, especially while reviewing a pending deletion.
+      const unindexedHash = !indexed && !manifest.files[sourcePath] && pendingAssets.has(sourcePath) && isCanonicalAssetPath(sourcePath)
+        ? hashFromAssetPath(sourcePath) : undefined;
+      const stat = unindexedHash ? await vault.stat(sourcePath) : null;
+      const file = indexed instanceof TFile ? indexed : stat?.type === "file"
+        ? { path: sourcePath, stat, extension: sourcePath.split(".").pop() } : undefined;
+      if (!file || isPrivatePath(file.path) || (!isAssetPath(file.path) && !pendingAssets.has(normalizeVaultPath(file.path)))) {
         this.host.advanceProgress(sourcePath);
         continue;
       }
       const normalizedSource = normalizeVaultPath(file.path);
       const current = next.files[normalizedSource];
       const namedHash = hashFromAssetPath(normalizedSource) ?? legacyHashFromAssetPath(normalizedSource);
+      if (namedHash && held.has(namedHash)) throw new Error(`附件迁移未完成，请核对：${normalizedSource}`);
       const isExplicitlyDirty = pendingAssets.has(normalizedSource);
       const trustedNamedHash = !forceFullScan && !isExplicitlyDirty
         && namedHash
@@ -227,26 +279,30 @@ export class SyncAttachments {
       let hash: string | undefined = trustedNamedHash ? namedHash : undefined;
       let size = current?.size;
       let data: ArrayBuffer | undefined;
+      const chunkHashes:string[]=[];
       if (!hash || size === undefined) {
         const readStartedAt = Date.now();
         size = file.stat.size;
         this.host.logger.debug("Attachment hash started", { path: normalizedSource, expectedSize: size, chunked: size > VAULT_TRANSFER_CHUNK_SIZE });
         if (size > VAULT_TRANSFER_CHUNK_SIZE) {
-          hash = await sha256VaultFile(vault, normalizedSource, size);
+          hash = await this.publicHash(vault, normalizedSource, size,chunkHashes);
         } else {
           data = await vault.read(normalizedSource);
+          readingGuard(normalizedSource)(data);
           hash = await sha256Hex(data);
           size = data.byteLength;
         }
         this.host.logger.debug("Attachment hash completed", { path: normalizedSource, size, durationMs: Date.now() - readStartedAt, hash });
       }
+      if (unindexedHash && unindexedHash !== hash) throw new Error(`待索引附件内容已变化：${normalizedSource}`);
+      if (held.has(hash)) throw new Error(`附件迁移未完成，请核对：${normalizedSource}`);
       const targetPath = assetPathForHash(hash, file.extension);
       const objectId = assetObjectId({ sha256: hash, size });
       const requiresUpload = !knownObjects.has(objectId);
       if (requiresUpload) knownObjects.add(objectId);
       if (!requiresUpload || size > remainingCacheBytes) data = undefined;
       else if (data) remainingCacheBytes -= size;
-      plans.push({ sourcePath: normalizedSource, targetPath, sha256: hash, size, mime: mimeFromPath(targetPath), data, requiresUpload });
+      plans.push({ sourcePath: normalizedSource, targetPath, sha256: hash, size, mime: mimeFromPath(targetPath), data, chunkHashes, requiresUpload });
       this.host.advanceProgress(normalizedSource);
     }
 
@@ -451,20 +507,32 @@ export class SyncAttachments {
     }
   }
 
+  refreshTarget(): number {
+    const epoch = this.transfers.refresh();
+    if (this.batchTask && this.batch?.epoch !== epoch) {
+      // A sleeping/paused batch has no pool lease left to cancel. Wake it
+      // explicitly so new credentials can start a fresh batch immediately.
+      this.control("cancel");
+      this.batchTask = undefined;
+    }
+    return epoch;
+  }
+
   downloadAll(): Promise<void> {
+    const epoch = this.refreshTarget();
     if (this.batchTask) return this.batchTask;
-    const batch: DownloadBatch = { controller: new AbortController(), phase: "checking", total: 0, current: 0 };
+    const batch: DownloadBatch = { epoch, controller: new AbortController(), phase: "checking", total: 0, current: 0 };
     this.batch = batch;
     this.batchTask = this.runBatch(batch).catch((error: unknown) => {
       batch.phase = error instanceof TransferCancelled ? "cancelled" : "failed";
       batch.message = error instanceof Error ? error.message : String(error);
       throw error;
-    }).finally(() => { this.batchTask = undefined; });
+    }).finally(() => { if (this.batch === batch) this.batchTask = undefined; });
     return this.batchTask;
   }
 
   private async runBatch(batch: DownloadBatch): Promise<void> {
-    const epoch = this.transfers.refresh();
+    const { epoch } = batch;
     for (;;) {
       if (batch.phase === "paused") await new Promise<void>(resolve => { batch.wake = resolve; });
       if (batch.phase === "cancelled") throw new TransferCancelled();
@@ -597,7 +665,7 @@ export class SyncAttachments {
       }
       const original = localStat && await this.hashLocalAttachment(vault, path, localStat.size);
       check();
-      await this.transfers.download(vault, root, attachmentStore, entry, external?.priority ?? 0, external?.signal, async payload => {
+      await this.transfers.download(epoch, vault, root, attachmentStore, entry, external?.priority ?? 0, external?.signal, async payload => {
         const sole = payload.claim?.() ?? false;
         const temporary = sole && payload.temporary ? payload.temporary : `${root}/${crypto.randomUUID()}.part`;
         let staged = false;
@@ -635,6 +703,8 @@ export class SyncAttachments {
           guard();
           try {
             if (!staged) await stage();
+            // The network digest does not cover a silently corrupted adapter write.
+            if (!await matchesFile(vault, temporary, entry)) throw new Error(`附件暂存校验失败：${path}`);
             guard();
             this.host.internalAssetWrites.add(path);
             if (original && localStat) {
@@ -642,7 +712,7 @@ export class SyncAttachments {
                 guard();
                 this.host.internalAssetWrites.add(path);
               }, { temporary, sha256: entry.sha256, size: entry.size });
-            } else await publishNew(vault, temporary, path);
+            } else await publishNew(vault, temporary, path, entry);
             staged = false;
             this.rememberSettledRemoteAttachmentWrite(path, entry);
             await this.host.materialized?.(path);
@@ -730,10 +800,11 @@ export class SyncAttachments {
       const delayMs = deferred.reduce((delay, { error }) => {
         if (!(error instanceof S3HttpError)) return delay;
         const ms = error.retryDelayMs();
-        if (ms > 60_000) throw error;
+        // Do not hold the sync queue for a long server cooldown. Interactive
+        // downloads wait outside that queue and may tolerate a longer delay.
+        if (ms > (external ? 60_000 : 10_000)) throw error;
         return Math.max(delay, ms);
       }, retryDelays[retryRound]);
-      if (!external && delayMs > 0) throw deferred[0].error;
       retryRound += 1;
       if (!external) this.host.updateProgress("等待重试远端附件", this.host.progress?.current ?? 0, entries.length, `${deferred.length} 个附件将在 ${Math.ceil(delayMs / 1000)} 秒后重试`);
       this.host.logger.debug("Attachment retry round scheduled", { round: retryRound, delayMs, deferred: deferred.length });

@@ -32,11 +32,13 @@ import { AGENTS_MD_PATH, CLAUDE_MD_PATH, PROJECT_MCP_CONFIG_PATH, copyExternalAi
 import { encodeClipperPairingCode, generateClipperToken } from "./clipper-bridge";
 import { InboxReceipts, pullRemoteInboxToPrivateNote } from "./inbox-pull";
 import { createDefaultKanbanMarkdown, isKanbanBoardFrontmatter } from "./kanban-parser";
+import { boardOpenMode, setBoardOpenMode, type OpenMode } from "./kanban-settings";
 import { trackMobileKeyboard } from "./ui/mobile-keyboard";
 import { tryExpandWikiLinkToFolderOnTab, WikiLinkCreateSuggest } from "./wikilink-create-suggest";
 import { BookLibrary } from "./book-library";
 import { annotationPreview } from "./ui/annotation-preview";
 import { ReadingState } from "./reading-state";
+import { ReadingStore } from "./reading-store";
 import { BookCardBanners } from "./ui/book-card-banner";
 import { blurAndroidEditor, BookReaderView, READER_VIEW_TYPE, openBookReader } from "./ui/book-reader-view";
 import { BOOKSHELF_VIEW_TYPE, BookNoteModal, BookshelfView } from "./ui/bookshelf-view";
@@ -96,6 +98,15 @@ export default class TeamCorePlugin extends Plugin {
     this.registerEvent(this.app.workspace.on("window-open", (_, win) => this.trackNoteWindow(win)));
     this.registerEvent(this.app.workspace.on("window-close", (_, win) => { this.noteWindows.delete(win); }));
     const reading = new ReadingState({ ...local, readingPreferences: storedData.readingPreferences }, state, this.persistentData);
+    const records = reading.markdown = new ReadingStore(this.app,reading,()=>this.ensurePrivateFolder());
+    this.registerEvent(this.app.metadataCache.on("changed",(file,text)=>records.index(file,true,text)));
+    this.registerEvent(records.watchResolution());
+    this.registerEvent(this.app.metadataCache.on("deleted",file=>records.remove(file.path)));
+    this.registerEvent(this.app.vault.on("rename",(file,oldPath)=>{
+      records.remove(oldPath);
+      if (file instanceof TFile) records.index(file);
+    }));
+    records.reindex(false);
     // Attachment retirement is shared through .team/assets-manifest.json.
     // Discard the former local-only queue rather than letting a device-specific
     // timestamp continue to influence shared object cleanup.
@@ -367,7 +378,7 @@ export default class TeamCorePlugin extends Plugin {
     this.registerEvent(this.app.vault.on("modify", (file) => {
       if (!(file instanceof TFile)) return;
       if (file.path === FILE_AUTHORS_PATH) this.invalidateFileAuthors();
-      this.coordinator.markFileChanged(file);
+      this.coordinator.markFileChanged(file,records.isWriting(file.path));
     }));
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
       if (file instanceof TFile) {
@@ -405,7 +416,7 @@ export default class TeamCorePlugin extends Plugin {
     this.registerEvent(this.app.workspace.on("layout-change", () => void this.refreshNoteAuthors()));
     this.app.workspace.onLayoutReady(() => {
       this.registerEvent(this.app.vault.on("create", (file) => {
-        if (file instanceof TFile) this.coordinator.markFileChanged(file);
+        if (file instanceof TFile) this.coordinator.markFileChanged(file,records.isWriting(file.path));
       }));
       void this.coordinator.prepareLocalVault()
         .then(() => this.coordinator.recoverPublicSyncTransaction())
@@ -870,7 +881,7 @@ export default class TeamCorePlugin extends Plugin {
     const target = { ...this.teamCoreSettings };
     if (!await requestConfirmation(this.app, {
       title: "重置本地私人笔记",
-      message: "本机「私人笔记/」将以个人网盘为准。仅本机有的文件会被删除，同名文件的未同步改动会被覆盖。不会先上传，也不会修改网盘。请先备份到知识库外。",
+      message: `本机「私人笔记/」将以个人网盘为准。删除或覆盖前，未同步文件会按原目录备份到本机 ${this.app.vault.configDir}/plugins/team-core/private-reset-backups/。备份校验失败会停止重置。不会上传或修改网盘。`,
       confirmText: "清空并从远端恢复",
       destructive: true
     })) return;
@@ -896,7 +907,7 @@ export default class TeamCorePlugin extends Plugin {
       { category: "附件", label: "迁移已有公共附件到当前存储", description: "换了新图片存储后，把旧存储里的全部图片复制过来", keywords: "migrate s3 webdav", run: () => void this.migratePublicAttachments() },
       { category: "私人笔记", label: "仅同步私人笔记", description: "只通过你的个人网盘同步「私人笔记/」，不影响团队知识库", keywords: "private sync", run: () => void this.syncPrivateNotes() },
       { category: "私人笔记", label: "从远端导入私人笔记", description: "应用个人网盘的更新和删除，保留本机未同步的改动，不改动云端", keywords: "private pull", run: () => void this.pullPrivateNotes() },
-      { category: "私人笔记", label: "重置私人笔记并重新同步", description: "清空本机「私人笔记/」并从个人网盘完整恢复", keywords: "private reset", run: () => void this.confirmPrivateRemoteOverwrite() },
+      { category: "私人笔记", label: "重置私人笔记并重新同步", description: "先备份本机未同步文件，再从个人网盘恢复私人笔记", keywords: "private reset", run: () => void this.confirmPrivateRemoteOverwrite() },
       ...(desktopTools(Platform) ? [{ category: "AI 与诊断", label: "生成知识库 AI 规范与目录级配置", description: "手动重新生成本机 AI 规范与接入配置文件", keywords: "ai agents", run: () => void this.generateAiWorkspaceConfig() }] : []),
       { category: "AI 与诊断", label: "导出诊断日志", description: "导出不含密码和正文的排查日志，方便发给管理员定位问题", keywords: "diagnostics log export", run: () => void this.exportDiagnosticsFile() },
       { category: "AI 与诊断", label: "复制诊断信息", description: "复制脱敏诊断摘要到剪贴板发给管理员", keywords: "diagnostics copy", run: () => void this.copyDiagnostics() },
@@ -1135,13 +1146,17 @@ export default class TeamCorePlugin extends Plugin {
     new Notice("请先打开一篇 Markdown 笔记");
   }
 
-  private async setKanbanPreferredMode(path: string, mode: "kanban" | "markdown"): Promise<void> {
-    if (this.teamCoreSettings.kanbanPreferredModes[path] === mode) return;
-    this.teamCoreSettings.kanbanPreferredModes = {
-      ...this.teamCoreSettings.kanbanPreferredModes,
-      [path]: mode
-    };
-    await this.saveSettings();
+  private async setKanbanPreferredMode(file:TFile, mode:OpenMode): Promise<void> {
+    const current = boardOpenMode(await this.app.vault.cachedRead(file));
+    const legacy = this.teamCoreSettings.kanbanPreferredModes[file.path];
+    if (!current && !legacy && mode === "kanban" && !this.isLegacyKanbanPluginEnabled()) return;
+    if (current !== mode) {
+      await this.app.vault.process(file,text=>setBoardOpenMode(text,mode));
+    }
+    if (this.teamCoreSettings.kanbanPreferredModes[file.path]) {
+      delete this.teamCoreSettings.kanbanPreferredModes[file.path];
+      await this.saveSettings();
+    }
   }
 
   private async ensureKanbanFrontmatter(file: TFile): Promise<void> {
@@ -1154,12 +1169,16 @@ export default class TeamCorePlugin extends Plugin {
     });
   }
 
+  private readonly markdownFallback = new WeakMap<WorkspaceLeaf,TFile>();
+
   private async openFileInKanban(file: TFile, targetLeaf?: WorkspaceLeaf): Promise<void> {
     await this.ensureKanbanFrontmatter(file);
-    await this.setKanbanPreferredMode(file.path, "kanban");
+    try { await this.setKanbanPreferredMode(file, "kanban"); }
+    catch { new Notice("无法保存看板打开方式，请检查文末的看板设置。"); }
     const existingLeaf = targetLeaf ?? this.app.workspace.getLeavesOfType(KANBAN_VIEW_TYPE)
       .find((leaf) => leaf.view instanceof TeamCoreKanbanView && leaf.view.file?.path === file.path);
     const leaf = existingLeaf ?? this.app.workspace.getLeaf(false);
+    this.markdownFallback.delete(leaf);
     await leaf.setViewState({ type: KANBAN_VIEW_TYPE, active: true, state: { file: file.path } });
     await this.app.workspace.revealLeaf(leaf);
   }
@@ -1167,7 +1186,13 @@ export default class TeamCorePlugin extends Plugin {
   private async openKanbanLeafAsMarkdown(leaf: WorkspaceLeaf): Promise<void> {
     const file = leaf.view instanceof TeamCoreKanbanView ? leaf.view.file : null;
     if (!file) return;
-    await this.setKanbanPreferredMode(file.path, "markdown");
+    try {
+      if (leaf.view instanceof TeamCoreKanbanView) await leaf.view.openAsMarkdown();
+      await this.setKanbanPreferredMode(file, "markdown");
+    } catch {
+      this.markdownFallback.set(leaf,file);
+      new Notice("无法保存看板打开方式，已临时打开原文。请检查文末的看板设置。");
+    }
     await leaf.setViewState({ type: "markdown", active: true, state: { file: file.path } });
     this.refreshKanbanHeaderButtons();
   }
@@ -1179,9 +1204,6 @@ export default class TeamCorePlugin extends Plugin {
 
   private async maybeOpenFileAsKanban(file: TFile, explicitLeaf?: WorkspaceLeaf): Promise<void> {
     if (file.extension !== "md") return;
-    const preferred = this.teamCoreSettings.kanbanPreferredModes[file.path];
-    if (preferred === "markdown") return;
-    if (!preferred && this.isLegacyKanbanPluginEnabled()) return;
 
     const candidateLeaves = explicitLeaf
       ? [explicitLeaf]
@@ -1189,12 +1211,13 @@ export default class TeamCorePlugin extends Plugin {
     const targetLeaf = candidateLeaves.find(
       (leaf) => leaf.view instanceof MarkdownView && leaf.view.file?.path === file.path
     );
-    if (!targetLeaf) return;
+    if (!targetLeaf || this.markdownFallback.get(targetLeaf) === file) return;
 
     const content = await this.app.vault.cachedRead(file);
     if (!isKanbanBoardFrontmatter(content)) return;
-    // Re-check preference after async read in case user switched to markdown in the meantime
-    if (this.teamCoreSettings.kanbanPreferredModes[file.path] === "markdown") return;
+    const preferred = boardOpenMode(content) ?? this.teamCoreSettings.kanbanPreferredModes[file.path];
+    if (preferred === "markdown" || (!preferred && this.isLegacyKanbanPluginEnabled())) return;
+    if (!(targetLeaf.view instanceof MarkdownView) || targetLeaf.view.file !== file) return;
     await targetLeaf.setViewState({ type: KANBAN_VIEW_TYPE, active: true, state: { file: file.path } });
   }
 

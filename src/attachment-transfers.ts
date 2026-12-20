@@ -98,23 +98,26 @@ export class AttachmentTransfers {
     }
   }
 
-  async upload(hash: string, size: number, send: () => Promise<void>): Promise<void> {
-    const epoch = this.refresh();
+  async upload(epoch: number, hash: string, size: number, send: () => Promise<void>): Promise<void> {
+    if (epoch !== this.refresh()) throw new TransferCancelled();
     await this.pool.use({ key: `put:${assetObjectId({ sha256: hash, size })}`, direction: "upload", size, large: size > S3_CHUNKED_DOWNLOAD_THRESHOLD, priority: 0, required: true,
       run: async attempt => { await this.request(epoch, send); attempt.verifying(); return {}; }
     }, async () => undefined);
   }
 
-  async download(vault: BinaryVault, root: string, store: AttachmentStore, entry: AssetManifestEntry,
+  async download(epoch: number, vault: BinaryVault, root: string, store: AttachmentStore, entry: AssetManifestEntry,
     priority: Priority, signal: AbortSignal | undefined, deliver: (payload: Payload) => Promise<void>, required = false): Promise<void> {
     const large = entry.size > S3_CHUNKED_DOWNLOAD_THRESHOLD;
-    const epoch = this.refresh();
+    if (epoch !== this.refresh()) throw new TransferCancelled();
     return this.pool.use({ key: `get:${assetObjectId(entry)}`, direction: "download", size: entry.size, priority, large, signal, required,
       run: attempt => this.request(epoch, async () => {
         if (large) {
           const target = this.current();
           const scope = `${publicStoreId(target)}:${target.installationId ?? ""}`;
-          return this.checkpointWriter.enqueue(() => resumeDownload(vault, root, scope, entry, store, attempt));
+          return this.checkpointWriter.enqueue(() => {
+            this.assert(epoch, target);
+            return resumeDownload(vault, root, scope, entry, store, attempt);
+          });
         }
         const data = await store.download(entry.sha256);
         attempt.verifying();

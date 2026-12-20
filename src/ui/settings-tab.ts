@@ -799,7 +799,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     });
     definitions.push({
       name: "重置私人笔记并重新同步",
-      desc: "清空本机「私人笔记/」，从你自己的网盘完整恢复一份（不影响云端）。",
+      desc: "先在本机备份未同步文件，再从个人网盘恢复私人笔记（不影响云端）。",
       render: (setting) => this.addPrivateOverwriteAction(setting)
     });
     return definitions;
@@ -825,7 +825,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     this.addPrivateTransferControl(new Setting(container).setName("私人笔记配置字符串"));
     this.addPrivateSyncAction(new Setting(container).setName("立即同步私人笔记").setDesc("只同步「私人笔记/」，不会动团队公共笔记。"));
     this.addPrivatePullAction(new Setting(container).setName("从远端导入私人笔记").setDesc(privateImportDescription));
-    this.addPrivateOverwriteAction(new Setting(container).setName("重置私人笔记并重新同步").setDesc("清空本机「私人笔记/」，从你自己的网盘完整恢复一份（不影响云端）。"));
+    this.addPrivateOverwriteAction(new Setting(container).setName("重置私人笔记并重新同步").setDesc("先在本机备份未同步文件，再从个人网盘恢复私人笔记（不影响云端）。"));
   }
 
   private privateTransferDefinition(): SettingDefinition {

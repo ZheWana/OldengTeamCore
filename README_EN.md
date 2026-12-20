@@ -89,7 +89,7 @@ Ships with a zero-dependency Chrome/Edge Manifest V3 extension **OldengClipper**
 
 ### Bookshelves and reading
 
-- Read EPUBs and PDFs on desktop and mobile. Keep books and annotations private or share them with the team. Private sync merges reading progress separately for each book.
+- Read EPUBs and PDFs on desktop and mobile. `私人笔记/阅读记录.md` gathers your progress and reading time, including older records. Private sync merges each book separately. Sharing a book card keeps your progress private.
 - On desktop, open a local book for temporary reading without importing it. Progress stays on this device. **Add to bookshelf** copies an external file to your private shelf and keeps the original. Windows users can also register a File Explorer context menu.
 
 ### Encrypted remote config and inbox pull

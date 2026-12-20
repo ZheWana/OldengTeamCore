@@ -35,7 +35,7 @@ export function webUrl(value: unknown): string | undefined {
   try { return new URL(url).href; } catch { return; }
 }
 
-function linkPath(value: string): string {
+export function linkPath(value: string): string {
   const target = value.replace(/^!?\[\[(.*)\]\]$/, "$1").split(/[|#]/, 1)[0].trim();
   try { return decodeURIComponent(target); } catch { return target; }
 }
@@ -102,6 +102,7 @@ export function buildBookIndex(app: Pick<App, "vault" | "metadataCache">): BookC
   for (const file of vault.getMarkdownFiles()) {
     if (!isPrivatePath(file.path) && !isManagedPath(file.path, vault.configDir)) continue;
     const fm = cache.getFileCache(file)?.frontmatter;
+    if (fm?.type === "reading-ledger" || file.path === "私人笔记/阅读记录.md") continue;
     const card = parseBookCard(file.path, fm, resolve);
     if (card) cards.set(file.path, card);
     else notes.push({ file, annotation: text(fm?.type) === "book-annotation", links: list(fm?.book) });

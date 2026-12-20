@@ -127,7 +127,7 @@ export class AttachmentCache {
     guard();
     const store = createAttachmentStore(target, this.host.logger());
     if (!store.enabled()) throw new Error("公共存储配置不完整");
-    await transfers.download(vault, this.host.root(), store, entry, 4, undefined, async () => undefined);
+    await transfers.download(epoch, vault, this.host.root(), store, entry, 4, undefined, async () => undefined);
     return this.host.exclusive(async () => {
       const published = await git.readHeadFile(MANIFEST_PATH);
       const remote = published && parseAssetManifest(published).files[path];

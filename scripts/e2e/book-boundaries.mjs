@@ -75,6 +75,8 @@ async function exercise({pdf,locked,zip,epub,id},run) {
   const privateRoot='私人笔记/';
   let book=await create(input);
   const base=book.path.slice(privateRoot.length),asset=book.ebook.slice(privateRoot.length);
+  const recordPath='私人笔记/阅读记录.md';
+  track(recordPath);
   const coverHash=await hash(await cover.arrayBuffer()),pdfHash=await hash(await input.ebook.arrayBuffer());
   const coverPath=`assets/tc-sha256-${coverHash}.png`;
   track(base);
@@ -120,6 +122,11 @@ async function exercise({pdf,locked,zip,epub,id},run) {
     check(!cache.has(old.ebook) && !cache.has(book.ebook),'stale LRU');
     check(lib.reading.get(book.ebook)?.page===page && !lib.reading.get(old.ebook),'progress transfer');
     check(lib.readingMinutes(dest)===minutes,'minutes transfer');
+    const record=await adapter.read(recordPath);
+    const rows=JSON.parse(record.split('reading-ledger-data:v1\n')[1].split('\n-->')[0]);
+    check(rows[book.ebook]?.page===page && rows[book.ebook].minutes===minutes && rows[book.ebook].card===dest,'Markdown progress and minutes');
+    check(!/^reading_/m.test(await adapter.read(dest)),'card contains personal reading');
+    check(!rows[old.ebook],'redundant private record');
     for(const path of [old.path,old.ebook,(root?'':privateRoot)+coverPath])check(!await adapter.exists(path),'orphan '+path);
     check(fm(dest).cover===`[[${root+coverPath}]]` && fm(dest).ebook===`[[${book.ebook}]]`,'attachment links');
     check(await digest(root+coverPath)===coverHash && await digest(book.ebook)===pdfHash,'attachment hashes');

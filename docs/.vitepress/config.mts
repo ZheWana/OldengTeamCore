@@ -1,6 +1,7 @@
 import { defineConfig } from "vitepress";
 
 export default defineConfig({
+  base: process.env.VITEPRESS_BASE || "/",
   lang: "zh-CN",
   title: "Oldeng Team Core",
   description: "面向小型团队的 Obsidian 协作同步、共读书房与三件套工具使用指南",

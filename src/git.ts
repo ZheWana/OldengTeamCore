@@ -1,5 +1,6 @@
 import git, { STAGE, TREE, walk, type GitProgressEvent, type MergeDriverParams, type TreeEntry } from "isomorphic-git";
 import diff3Merge from "diff3";
+import { mergeBoard } from "./kanban-settings";
 import { requestUrl, type RequestUrlParam } from "obsidian";
 import type { AssetManifest, CommitChangeDetails, CommitDocumentChange, CommitPluginChange, Logger, CommitSummary, PendingPublicMove, PublicSyncTransaction, TeamCoreSettings } from "./types";
 import { collectMarkdownReferences, isAssetPath, isManagedPath, isPrivatePath, normalizeVaultPath, type BinaryVault } from "./vault";
@@ -7,11 +8,12 @@ import { DEFAULT_BRANCH, FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER, UNCLA
 import { ensureAgentsGuide } from "./agents-guide";
 import { ensureGitCliGuardHooks } from "./git-guard";
 import { formatSyncGuardError, validatePublicChangesBeforeCommit } from "./sync-guard";
+import { hasPersonalReading } from "./reading-markdown";
 import { assetObjectId, mergeAssetManifests, parseAssetManifest, serializeManifest } from "./manifest";
 import { isPotentialPluginPath, isSharedPluginPath, mergeSharedPluginIds, mergeSharedPluginState, parseSharedPluginState, pluginIdFromPath, readSharedPluginIds, readSharedPluginIdsFromGitignore, readSharedPluginState, SHARED_PLUGIN_STATE_PATH, serializeSharedPluginState, stripSharedPluginsFromGitignore, updateSharedPluginsInGitignore, writeSharedPluginIds } from "./shared-plugins";
 import { mergeFileAuthorRegistries, parseFileAuthorRegistry, serializeFileAuthorRegistry } from "./file-authors";
 import { copyToArrayBuffer } from "./crypto";
-import { buildIndex, CONFLICT_STATE_PATH, corruptIndex, INDEX_PATH, isControlFile, isIndexParseError, isMetadataScratch, removeControlFile, restoreControlFile, writeControlFile, type IndexEntry } from "./git-metadata";
+import { buildIndex, CONFLICT_STATE_PATH, corruptIndex, INDEX_PATH, installIndexDelta, isControlFile, isIndexParseError, isMetadataScratch, removeControlFile, restoreControlFile, writeControlFile, type IndexEntry } from "./git-metadata";
 
 // Multiple repository instances can observe the same incident during startup.
 // Serialize only the exceptional repair path, then recheck the on-disk index.
@@ -181,6 +183,11 @@ function countTextLines(text: string): number {
 }
 
 function teamCoreMergeDriver(params: MergeDriverParams, configDir: string): { cleanMerge: boolean; mergedText: string } {
+  if (/\.md$/i.test(params.path)) {
+    const [base,ours,theirs] = params.contents;
+    const mergedText = mergeBoard(base,ours,theirs);
+    if (mergedText !== undefined) return {cleanMerge:true,mergedText};
+  }
   if (params.path === MANIFEST_PATH || params.path === "assets-manifest.json") {
     const [base, ours, theirs] = params.contents.map(parseManifestContent);
     if (base && ours && theirs) {
@@ -315,6 +322,14 @@ class GitFsError extends Error {
     super(message);
     this.name = "GitFsError";
   }
+}
+
+function treeParents(paths: Iterable<string>): Set<string> {
+  const parents = new Set(["."]);
+  for (const path of paths) {
+    for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) parents.add(path.slice(0, slash));
+  }
+  return parents;
 }
 
 function cleanPath(path: string): string {
@@ -458,6 +473,13 @@ export class GitRepository {
       await repair;
       return operation();
     }
+  }
+
+  private async indexSnapshot(): Promise<ArrayBuffer> {
+    await restoreControlFile(this.vault, INDEX_PATH);
+    // A repair may replace the file. Capture the CAS baseline only afterwards.
+    await this.withHealthyIndex(() => git.listFiles({ fs: this.fs, dir: "" }));
+    return this.vault.read(INDEX_PATH);
   }
 
   private async repairCorruptIndexIfNeeded(): Promise<void> {
@@ -1003,6 +1025,7 @@ export class GitRepository {
       (typeof excludedPaths === "function" ? excludedPaths() : excludedPaths).map(normalizeVaultPath)
     );
     const matrix = await this.publicStatusMatrix();
+    const preserveDivergent = matrix.some(([, , , stage]) => stage === 3) && Boolean(await this.headOid());
     const changed: string[] = [];
     for (const [filepath, head, workdir, stage] of matrix) {
       if (currentExcluded().has(normalizeVaultPath(filepath))) {
@@ -1011,6 +1034,9 @@ export class GitRepository {
       }
       if (isManagedPath(filepath, this.configDir, sharedPluginIds) && (head !== workdir || workdir !== stage)) {
         changed.push(filepath);
+        // Stage 3 differs from both HEAD and disk, including when disk is
+        // missing. Only history-aware reconciliation can discard these bytes.
+        if (stage === 3 && (workdir === 0 || preserveDivergent)) continue;
         if (workdir === 0) await git.remove({ fs: this.fs, dir: "", filepath });
         // An index-only change is already Git's authoritative desired state.
         // In particular, this preserves a staged executable-bit change instead
@@ -1110,7 +1136,12 @@ export class GitRepository {
       if (await this.vault.exists(path)) {
         if (indexed.has(path) && (await git.hashBlob({ object: new Uint8Array(await this.vault.read(path)) })).oid === indexed.get(path)) continue;
         await git.add({ fs: this.fs, dir: "", filepath: path });
-      } else if (indexed.has(path)) await git.remove({ fs: this.fs, dir: "", filepath: path });
+      } else if (indexed.has(path)) {
+        const original = await this.readHeadFile(path);
+        if (original && (await git.hashBlob({ object: new Uint8Array(original) })).oid === indexed.get(path)) {
+          await git.remove({ fs: this.fs, dir: "", filepath: path });
+        }
+      }
     }
     return this.changedIndexPaths(candidates);
   }
@@ -1152,9 +1183,88 @@ export class GitRepository {
     return [...candidates].sort();
   }
 
-  /** Lists public changes in HEAD ↔ index only, without traversing the Vault. */
-  async listPublicStagedChanges(): Promise<PublicWorktreeChange[]> {
-    return this.withHealthyIndex(() => this.readPublicStagedChanges());
+  /** A raw journal read must stay available during conflict/checkpoint recovery.
+   * At stable boundaries, verify just the outgoing paths against actual bytes. */
+  async listPublicStagedChanges(reconcile = false, committing = false): Promise<PublicWorktreeChange[]> {
+    const changes = await this.withHealthyIndex(() => this.readPublicStagedChanges());
+    if (!reconcile || !changes.length) return changes;
+    const candidates = new Set(changes.map(c => c.path));
+    const head = await this.headOid();
+    if (!head || await this.readConflictState()) return changes;
+    const original = await this.vault.read(INDEX_PATH);
+    const delta = new Map<string, IndexEntry | undefined>();
+    const stale = new Map<string, { head?: IndexEntry; staged: string; mode: number }>();
+    const proven = new Map<string, number>();
+    const missing = new Set<string>();
+    const parents = treeParents(candidates);
+    await walk({ fs: this.fs, dir: "", trees: [TREE({ ref: head }), STAGE()], map: async (path, [base, staged]) => {
+      if (!candidates.has(path)) return parents.has(path) ? undefined : null;
+      if (!base && staged && await staged.type() === "blob") {
+        // An old index can also *add back* a file deleted or moved by a peer.
+        // Only a previous blob at this exact path proves it is recoverable.
+        const oid = await staged.oid();
+        if (await this.localBlobOid(path) !== oid) stale.set(path, { staged: oid, mode: await staged.mode() });
+        return;
+      }
+      if (!base || await base.type() !== "blob") return;
+      const entry = { filepath: path, oid: await base.oid(), mode: await base.mode() };
+      if (!staged) { delta.set(path, entry); missing.add(path); }
+      else if (await staged.oid() !== entry.oid && await this.localBlobOid(path) !== await staged.oid()) {
+        stale.set(path, { head: entry, staged: await staged.oid(), mode: entry.mode });
+      }
+      return undefined;
+    } });
+    // Never remove a unique staged edit just because the file was reverted.
+    // A former HEAD blob is recoverable from history, unlike a third version.
+    if (stale.size) {
+      const cache = {};
+      for (const { oid } of await git.log({ fs: this.fs, dir: "", ref: head, depth: 32, cache })) {
+        if (!stale.size) break;
+        if (oid === head) continue;
+        await walk({ fs: this.fs, dir: "", trees: [TREE({ ref: oid })], cache, map: async (path, [entry]) => {
+          const candidate = stale.get(path);
+          if (!candidate) return parents.has(path) ? undefined : null;
+          if (entry && await entry.oid() === candidate.staged) {
+            delta.set(path, candidate.head);
+            proven.set(path, candidate.mode);
+            stale.delete(path);
+          }
+          return undefined;
+        } });
+      }
+    }
+    for (const [path, candidate] of stale) {
+      if (!candidate.head || !await this.vault.exists(path)) {
+        throw new Error(`暂存内容与本地不一致，已停止同步并保留暂存内容：${path}`);
+      }
+    }
+    for (const [path, target] of delta) {
+      const local = await this.localBlobOid(path);
+      if (!local) {
+        if (target && !missing.has(path)) throw new Error(`暂存记录与本地文件不一致，已停止同步：${path}`);
+        if (target) delta.delete(path);
+        continue;
+      }
+      if (!committing && local !== target?.oid) {
+        // Restage a missed edit only over a missing or proven historical entry.
+        const blob = new Uint8Array(await this.vault.read(path));
+        const oid = await git.writeBlob({ fs: this.fs, dir: "", blob });
+        if (oid === local) { delta.set(path, { filepath: path, mode: target?.mode ?? proven.get(path)!, oid }); continue; }
+      }
+      if (local !== target?.oid) {
+        throw new Error(`暂存记录与本地文件不一致，已停止同步以保护新修改：${path}`);
+      }
+    }
+    if (!delta.size) return changes;
+    if (await this.headOid() !== head) throw new Error("核对暂存记录期间 HEAD 已变化，请重试");
+    await installIndexDelta(this.vault, original, delta);
+    this.logger.warn("Reconciled stale public index entries against HEAD and local bytes", { count: delta.size });
+    return this.readPublicStagedChanges();
+  }
+
+  private async localBlobOid(path: string): Promise<string | undefined> {
+    if (!await this.vault.exists(path)) return undefined;
+    return (await git.hashBlob({ object: new Uint8Array(await this.vault.read(path)) })).oid;
   }
 
   private async readPublicStagedChanges(): Promise<PublicWorktreeChange[]> {
@@ -1215,6 +1325,17 @@ export class GitRepository {
     return this.changedTreePaths(local, remote);
   }
 
+  private async writeRefOnce(ref: string, value: string, force = false): Promise<void> {
+    // isomorphic-git retries *any* failed write after mkdir. Our adapter
+    // already creates parents. Don't replay a failed ref update against a
+    // branch that may have changed since we checked it.
+    const { promises } = this.fs;
+    let attempt: Promise<void> | undefined;
+    const writeFile: typeof promises.writeFile = (...args) => attempt ??= promises.writeFile(...args);
+    const fs = { promises: { ...promises, writeFile } };
+    await git.writeRef({ fs, dir: "", ref, value, force });
+  }
+
   /** Create a single-use Team Core checkpoint without touching refs/stash or its reflog. */
   async createTeamCoreStash(transactionId: string): Promise<string> {
     if (!/^[a-f0-9]{24}$/i.test(transactionId)) throw new Error("同步暂存事务标识无效");
@@ -1228,10 +1349,13 @@ export class GitRepository {
       message: `Team Core sync ${transactionId}: index`, author: { name: username, email } });
     await this.validateManagedTree(oid);
     if (await this.headOid() !== base) throw new Error("创建同步暂存期间 HEAD 已变化，已停止写入");
-    await git.writeRef({ fs: this.fs, dir: "", ref: this.teamCoreStashRef(transactionId), value: oid });
     const paths = await this.changedTreePaths(base, oid);
+    await this.writeRefOnce(this.teamCoreStashRef(transactionId), oid);
+    // Until the checkpoint can be located by a cold start, the worktree and
+    // index may be the only recoverable copies of these edits.
+    if (!await this.findTeamCoreStash(transactionId, oid, base)) throw new Error("同步暂存引用未落盘，已保留本地修改");
     await this.materializeIndexTreePaths(base, paths, oid);
-    const verified = await this.findTeamCoreStash(transactionId, oid);
+    const verified = await this.findTeamCoreStash(transactionId, oid, base);
     if (!verified) throw new Error("创建同步暂存后无法验证临时引用，已停止继续同步");
     return verified;
   }
@@ -1336,8 +1460,16 @@ export class GitRepository {
     }
     await this.validateManagedTree(mergedOid);
     const paths = await this.changedTreePaths(head, mergedOid);
+    // A replay can have an empty delta even when the pull added files. An
+    // interrupted older installation may have advanced HEAD with a partial
+    // index. Check those paths before releasing the only recovery point.
+    if (expectedStash) {
+      const base = await this.stashBaseOid(expectedStash);
+      const replayed = new Set(paths);
+      const incoming = (await this.changedTreePaths(base, head)).filter(path => !replayed.has(path));
+      await this.verifyIntegratedIndex(base, head, incoming);
+    }
     await this.materializeIndexTreePaths(mergedOid, paths, head);
-    if (!await this.indexMatchesTreePaths(mergedOid, paths)) throw new Error("三方合并结果只恢复了一部分文件，已保留事务以便重新恢复");
     return paths;
   }
 
@@ -1391,7 +1523,7 @@ export class GitRepository {
    */
   async commitStaged(message: string | ((changes: readonly PublicWorktreeChange[]) => string)): Promise<string | undefined> {
     await this.repairIndexBoundary();
-    const changed = await this.listPublicStagedChanges();
+    const changed = await this.listPublicStagedChanges(true, true);
     if (!changed.length) return undefined;
     return this.commitIndex(typeof message === "function" ? message(changed) : message, changed.map(change => change.path));
   }
@@ -1407,16 +1539,35 @@ export class GitRepository {
     if (commit.parent[0] !== head) throw new Error("提交期间 HEAD 已变化，请重新同步");
     await this.validateManagedTree(oid);
     const blobs = new Map<string, string>();
+    const deletions: string[] = [];
     await walk({ fs: this.fs, dir: "", trees: [TREE({ ref: oid }), TREE({ ref: head ?? "HEAD" })], map: async (path, [next, previous]) => {
-      if (!next || (previous && await next.oid() === await previous.oid())) return null;
+      if (!next) {
+        if (previous && await previous.type() === "blob") deletions.push(path);
+        return undefined;
+      }
+      if (previous && await next.oid() === await previous.oid()) return null;
       if (await next.type() === "blob") blobs.set(path, await next.oid());
       return undefined;
     } });
     await this.guardPublicBlobs(blobs);
+    // The immutable candidate can differ from the index we reviewed if an
+    // edit raced commit creation. Never publish an older or vanished file.
+    for (const [path, staged] of blobs) {
+      if (await this.localBlobOid(path) !== staged) throw new Error(`暂存内容与本地不一致，已阻止提交：${path}`);
+    }
+    const shared = await this.currentSharedPluginIds();
+    for (const path of deletions) {
+      if (isManagedPath(path, this.configDir, shared) && await this.vault.exists(path)) {
+        throw new Error(`提交前发现文件仍在本地，已阻止删除：${path}`);
+      }
+    }
     if (await this.headOid() !== head || await git.currentBranch({ fs: this.fs, dir: "", fullname: true }) !== ref) {
       throw new Error("提交期间本地分支已变化，请重新同步");
     }
-    await git.writeRef({ fs: this.fs, dir: "", ref, value: oid, force: true });
+    await this.writeRefOnce(ref, oid, true);
+    if (await this.headOid() !== oid || await git.currentBranch({ fs: this.fs, dir: "", fullname: true }) !== ref) {
+      throw new Error("提交后本地分支校验失败，已停止发布");
+    }
     this.logger.debug("Created Git commit from staged public changes", { oid, files });
     return oid;
   }
@@ -1512,7 +1663,10 @@ export class GitRepository {
    * to the next run and must not be rematerialized from the result tree. */
   async integrateCommit(before: string, after: string): Promise<void> {
     const head = await this.headOid();
-    if (head === after) return;
+    if (head === after) {
+      await this.verifyIntegratedIndex(before, after, await this.changedTreePaths(before, after));
+      return;
+    }
     if (head !== before || !await git.isDescendent({ fs: this.fs, dir: "", oid: after, ancestor: before })) {
       throw new Error("恢复期间 HEAD 已变化或合并目标不匹配，已停止写入");
     }
@@ -1523,7 +1677,26 @@ export class GitRepository {
     if (await this.headOid() !== before || await git.currentBranch({ fs: this.fs, dir: "", fullname: true }) !== ref) {
       throw new Error("合并期间本地分支已变化，已停止更新 HEAD");
     }
-    await git.writeRef({ fs: this.fs, dir: "", ref, value: after, force: true });
+    await this.writeRefOnce(ref, after, true);
+    if (await this.headOid() !== after) throw new Error("合并后 HEAD 校验失败，已保留同步恢复点");
+  }
+
+  private async verifyIntegratedIndex(before: string, head: string, paths: readonly string[]): Promise<void> {
+    if (!paths.length) return;
+    const original = await this.indexSnapshot();
+    const delta = new Map<string, IndexEntry | undefined>();
+    if (!await this.indexMatchesTreePaths(head, paths, before, delta)) {
+      throw new Error("远端合并后暂存内容已变化，已保留同步恢复点");
+    }
+    if (!delta.size) return;
+    const { sharedPluginIds } = await this.validateManagedTree(head);
+    for (const [path, target] of delta) {
+      if (isManagedPath(path, this.configDir, sharedPluginIds) && await this.localBlobOid(path) !== target?.oid) {
+        throw new Error(`合并后本地文件已变化，已保留同步恢复点：${path}`);
+      }
+    }
+    if (await this.headOid() !== head) throw new Error("恢复期间 HEAD 已变化，已停止写入");
+    await installIndexDelta(this.vault, original, delta);
   }
 
   /** Walk only differing Git trees; equal directory OIDs prune whole subtrees. */
@@ -1548,13 +1721,10 @@ export class GitRepository {
   }
 
   /** On restart each path may be at either checkpoint, never a third staged version. */
-  private async indexMatchesTreePaths(treeOid: string, paths: readonly string[], sourceOid?: string): Promise<boolean> {
+  private async indexMatchesTreePaths(treeOid: string, paths: readonly string[], sourceOid?: string, delta?: Map<string, IndexEntry | undefined>): Promise<boolean> {
     if (!paths.length) return true;
     const wanted = new Set(paths);
-    const parents = new Set(["."]);
-    for (const path of wanted) {
-      for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) parents.add(path.slice(0, slash));
-    }
+    const parents = treeParents(wanted);
     const trees = [STAGE(), TREE({ ref: treeOid })];
     if (sourceOid) trees.push(TREE({ ref: sourceOid }));
     // A deleted path is absent from both walkers, so map will not visit it.
@@ -1567,7 +1737,10 @@ export class GitRepository {
         if (!wanted.has(path)) return parents.has(path) ? undefined : null;
         const same = async (entry: typeof tree) => !entry || !stage ? !entry && !stage
           : await stage.oid() === await entry.oid() && await stage.mode() === await entry.mode();
-        if (!await same(tree) && !(sourceOid && await same(source))) matches = false;
+        if (!await same(tree)) {
+          if (!sourceOid || !await same(source)) matches = false;
+          else if (delta) delta.set(path, tree ? { filepath: path, oid: await tree.oid(), mode: await tree.mode() } : undefined);
+        }
         return undefined;
       }
     }));
@@ -1591,11 +1764,14 @@ export class GitRepository {
    * replay, so worktree-derived plugin IDs are not authoritative here.
    */
   private async materializeIndexTreePaths(treeOid: string, paths: readonly string[], sourceTreeOid: string, integrating = false): Promise<void> {
+    if (!paths.length) return;
     const targetTree = await this.validateManagedTree(treeOid);
     const sourceTree = await this.validateManagedTree(sourceTreeOid);
     const source = new Set(sourceTree.files);
     const tracked = new Set(targetTree.files);
-    if (!await this.indexMatchesTreePaths(treeOid, paths, sourceTreeOid)) {
+    const original = await this.indexSnapshot();
+    const delta = new Map<string, IndexEntry | undefined>();
+    if (!await this.indexMatchesTreePaths(treeOid, paths, sourceTreeOid, delta)) {
       throw new Error("同步期间 Git 索引已变化，已保留暂存修改和恢复点");
     }
     for (const path of [...new Set(paths.map(normalizeVaultPath).filter(Boolean))].sort()) {
@@ -1606,7 +1782,6 @@ export class GitRepository {
       }
       if (integrating && !targetManaged) {
         // A plugin removed from the whitelist is now personal. Untrack only.
-        await git.remove({ fs: this.fs, dir: "", filepath: path });
         continue;
       }
       // A restart may find a partially written tree, or newer user edits. Only
@@ -1614,19 +1789,22 @@ export class GitRepository {
       const read = async (oid: string) => (await git.readBlob({ fs: this.fs, dir: "", oid, filepath: path })).blob;
       const before = source.has(path) ? await read(sourceTreeOid) : undefined;
       const after = tracked.has(path) ? await read(treeOid) : undefined;
-      const local = await this.vault.exists(path) ? new Uint8Array(await this.vault.read(path)) : undefined;
+      const readLocal = async () => await this.vault.exists(path) ? new Uint8Array(await this.vault.read(path)) : undefined;
+      let local = await readLocal();
       const matches = (blob?: Uint8Array) => local === undefined ? blob === undefined
         : blob?.length === local.length && local.every((byte, i) => byte === blob[i]);
       const applied = matches(after);
       if (!applied && !matches(before)) throw new Error(`同步暂存期间文件已变化，已保留本地修改和恢复点：${path}`);
-      if (after) {
-        if (!applied) await this.vault.write(path, copyToArrayBuffer(after));
-        await git.resetIndex({ fs: this.fs, dir: "", filepath: path, ref: treeOid });
-      } else {
-        if (!applied) await this.vault.remove(path);
-        await git.remove({ fs: this.fs, dir: "", filepath: path });
-      }
+      if (applied) continue;
+      if (after) await this.vault.write(path, copyToArrayBuffer(after));
+      else await this.vault.remove(path);
+      local = await readLocal();
+      if (!matches(after)) throw new Error(`文件写入后校验失败，已保留同步恢复点：${path}`);
     }
+    // The journal still owns the whole transition here. Only advance HEAD or
+    // release the stash after every changed entry is visible in a fresh read.
+    await installIndexDelta(this.vault, original, delta);
+    if (!await this.indexMatchesTreePaths(treeOid, paths)) throw new Error("Git 索引与目标快照不一致，已保留同步恢复点");
   }
 
   private async hasUnstagedPublicChanges(): Promise<boolean> {
@@ -1712,9 +1890,53 @@ export class GitRepository {
     }
   }
 
-  async push(): Promise<void> {
+  /** A previous version may already have committed private fields offline.
+   * Inspect every new parent, even when a later commit cleaned up the tip.
+   * Prune inherited subtrees, including unchanged files from the remote. */
+  async guardOutgoingReading(remote:string|undefined):Promise<string|undefined> {
+    const options={fs:this.fs,dir:"",cache:{}};
+    const head=await git.resolveRef({...options,ref:`refs/heads/${DEFAULT_BRANCH}`}).catch((error:unknown)=>{
+      if (error instanceof git.Errors.NotFoundError) return undefined;
+      throw error;
+    });
+    if (!head || head===remote) return head;
+    const pending=[head],seen=new Set<string>(),checked=new Set<string>();
+    // The normal one-commit fast path stops directly at remote. For divergent
+    // branches build the exclusion set once, never scan already public blobs.
+    let published:Set<string>|undefined;
+    const decoder=new TextDecoder();
+    while (pending.length) {
+      const oid=pending.pop()!;
+      if (oid===remote || seen.has(oid) || published?.has(oid)) continue;
+      seen.add(oid);
+      const {commit:{parent}}=await git.readCommit({...options,oid});
+      if (remote && !published && oid===head && (parent.length!==1 || parent[0]!==remote)) {
+        published=new Set((await git.log({...options,ref:remote})).map(entry=>entry.oid));
+        if (published.has(oid)) return head;
+      }
+      pending.push(...parent);
+      await walk({...options,trees:[oid,...parent].map(ref=>TREE({ref})),map:async(path,[entry,...parents])=>{
+        if (!entry) return null;
+        const id=await entry.oid();
+        for (const prior of parents) if (prior && await prior.oid()===id) return null;
+        if (await entry.type()!=="blob" || checked.has(id)) return undefined;
+        checked.add(id);
+        const {blob}=await git.readBlob({...options,oid:id});
+        if (hasPersonalReading(decoder.decode(blob))) {
+          throw new Error(`本机未推送的提交 ${oid.slice(0,8)} 含个人阅读记录：${path}。已停止公共同步，请先备份并核对本机历史。`);
+        }
+        return undefined;
+      }});
+    }
+    return head;
+  }
+
+  async push(observedRemote?:string|null): Promise<void> {
     await this.ensureOrigin();
-    await git.push({ ...(await this.gitOptions()), remote: "origin", ref: DEFAULT_BRANCH, onAuth: this.auth() ? () => this.auth() : undefined });
+    const remote=observedRemote===undefined ? (await this.remoteInfo()).heads[DEFAULT_BRANCH] : observedRemote ?? undefined;
+    const ref=await this.guardOutgoingReading(remote);
+    if (!ref) throw new Error("找不到本地主分支，已停止推送");
+    await git.push({ ...(await this.gitOptions()), remote: "origin", ref, remoteRef:`refs/heads/${DEFAULT_BRANCH}`, onAuth: this.auth() ? () => this.auth() : undefined });
   }
 
   async deleteRemoteBranch(remoteOid: string): Promise<void> {
@@ -1722,7 +1944,7 @@ export class GitRepository {
     if (!(await this.exists())) await this.init();
     await this.ensureRemote();
     const resetRef = "refs/team-core/reset-main";
-    await git.writeRef({ fs: this.fs, dir: "", ref: resetRef, value: remoteOid, force: true });
+    await this.writeRefOnce(resetRef, remoteOid, true);
     try {
       await git.push({
         ...(await this.gitOptions()),

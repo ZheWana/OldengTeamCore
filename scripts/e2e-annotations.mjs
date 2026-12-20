@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { createDesktop, createReport, desktopOptions, pluginDir, until } from './e2e/desktop.mjs';
+import { createDesktop, createReport, desktopOptions, until } from './e2e/desktop.mjs';
+import { readingRecord } from './e2e/reading-record.mjs';
 import { fixtureEpub } from './e2e/epub-fixture.mjs';
 
 const { values: options } = parseArgs({ options: desktopOptions });
@@ -259,7 +260,8 @@ try {
     await select(1,1);await btn('蓝色划线');
     await until(()=>read(shared).match(/team-core-loc:/g)?.length===2,'continue annotating published book');
     await btn('关闭阅读');
-    await until(()=>JSON.parse(read(`${pluginDir}/local-state.json`)).readingProgress?.[asset]?.spineIndex===1,'published progress');
+    await until(()=>readingRecord(desktop,asset)?.spineIndex===1,'published progress');
+    assert.doesNotMatch(read(island),/^reading_/m);
     assert.doesNotMatch(read(shared),/私人笔记\//);
   });
   assert.deepEqual(desktop.consoleMessages,[]);

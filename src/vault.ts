@@ -45,10 +45,13 @@ export async function readVaultInChunks(
   await onChunk(data, 0, expectedSize);
 }
 
-export async function sha256VaultFile(vault: BinaryVault, path: string, size: number): Promise<string> {
+export async function sha256VaultFile(vault: BinaryVault, path: string, size: number, inspect?:(chunk:ArrayBuffer)=>Promise<void>): Promise<string> {
   const hasher = await createSHA256();
   hasher.init();
-  await readVaultInChunks(vault, path, size, async chunk => { hasher.update(new Uint8Array(chunk)); });
+  await readVaultInChunks(vault, path, size, async chunk => {
+    if (inspect) await inspect(chunk);
+    hasher.update(new Uint8Array(chunk));
+  });
   return hasher.digest();
 }
 
@@ -381,6 +384,12 @@ export function createVaultAdapter(adapter: DataAdapter): BinaryVault {
     append: async (path, data) => {
       const normalized = normalizeVaultPath(path);
       await ensureParent(normalized);
+      // Android CapacitorAdapter.appendBinary can intermittently create a 0-byte
+      // file when the destination does not exist yet; create it with writeBinary.
+      if (!(await adapter.exists(normalized))) {
+        await adapter.writeBinary(normalized, data);
+        return;
+      }
       await adapter.appendBinary(normalized, data);
     },
     exists: (path) => adapter.exists(normalizeVaultPath(path)),

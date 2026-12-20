@@ -23,6 +23,8 @@ export interface KanbanLane {
 }
 
 export interface KanbanBoard {
+  bom?: boolean;
+  invalidSettings?: boolean;
   frontmatterKey: "kanban-plugin" | "team-core-board";
   viewMode: KanbanViewMode;
   extraFrontmatter: string[];
@@ -47,9 +49,35 @@ function laneColor(value: unknown): string | undefined {
   return typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value) ? value : undefined;
 }
 
+const boardHeader = /^\uFEFF?---\n((?:[^\n]*\n)*?)---[ \t]*(?:\n|$)/;
+
+/** Only a standalone trailing block is metadata. Examples in prose and
+ * fenced code must not swallow cards that follow them. */
+export function kanbanFooter(text: string) {
+  let at = -1;
+  for (const match of text.matchAll(/^%% kanban:settings[ \t]*\r?$/gm)) at = match.index;
+  const empty = { body: text, fields: {} as Record<string, unknown>, invalid: false };
+  if (at < 0) return empty;
+  const tail = text.slice(at + KANBAN_SETTINGS_START.length);
+  // A closed example followed by text, or a bare marker followed by more
+  // lanes/cards, is part of the body. Never treat it as a broken footer.
+  if (/^%%[ \t]*\r?\n\s*\S/m.test(tail)) return empty;
+  if (!/^%%[ \t]*\r?$/m.test(tail) && /^(?:##\s|[-*] )/m.test(tail)) return empty;
+  const match = /^\s*```(?:json)?\s*([\s\S]*?)\s*```\s*%%\s*$/.exec(tail);
+  if (match) {
+    try {
+      const parsed: unknown = JSON.parse(match[1]);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return { body: text.slice(0,at), fields: parsed as Record<string,unknown>, invalid: false };
+      }
+    } catch { /* Preserve a broken footer until it is repaired in source mode. */ }
+  }
+  return { body: text.slice(0,at), fields: empty.fields, invalid: true };
+}
+
 export function isKanbanBoardFrontmatter(content: string): boolean {
   const normalized = content.replace(/\r\n?/g, "\n");
-  const fmMatch = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(normalized);
+  const fmMatch = boardHeader.exec(normalized);
   if (!fmMatch) return false;
   return /^\s*(?:kanban-plugin|team-core-board)\s*:/m.test(fmMatch[1]);
 }
@@ -113,7 +141,7 @@ export function parseKanbanMarkdown(content: string): KanbanBoard {
   const extraFrontmatter: string[] = [];
   let rest = normalized;
 
-  const fmMatch = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(normalized);
+  const fmMatch = boardHeader.exec(normalized);
   if (fmMatch) {
     rest = normalized.slice(fmMatch[0].length);
     for (const line of fmMatch[1].split("\n")) {
@@ -129,22 +157,7 @@ export function parseKanbanMarkdown(content: string): KanbanBoard {
     }
   }
 
-  let settingsJson: Record<string, unknown> = {};
-  const settingsIdx = rest.indexOf(KANBAN_SETTINGS_START);
-  let body = rest;
-  if (settingsIdx >= 0) {
-    body = rest.slice(0, settingsIdx);
-    const settingsBlock = rest.slice(settingsIdx);
-    const jsonMatch = /```(?:json)?\n([\s\S]*?)\n```/.exec(settingsBlock);
-    if (jsonMatch) {
-      try {
-        const parsed = JSON.parse(jsonMatch[1]) as unknown;
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          settingsJson = parsed as Record<string, unknown>;
-        }
-      } catch { /* keep empty */ }
-    }
-  }
+  const { body, fields: settingsJson, invalid } = kanbanFooter(rest);
 
   const collapseFlags = Array.isArray(settingsJson["list-collapse"])
     ? settingsJson["list-collapse"].map((v) => Boolean(v))
@@ -268,6 +281,8 @@ export function parseKanbanMarkdown(content: string): KanbanBoard {
   while (archiveLines.length && archiveLines[archiveLines.length - 1].trim() === "") archiveLines.pop();
 
   return {
+    ...(content.startsWith("\uFEFF") ? { bom: true } : {}),
+    ...(invalid ? { invalidSettings: true } : {}),
     frontmatterKey,
     viewMode,
     extraFrontmatter,
@@ -307,8 +322,9 @@ function laneSettings(board: KanbanBoard): Record<string, unknown> {
 }
 
 export function serializeKanbanMarkdown(board: KanbanBoard): string {
+  if (board.invalidSettings) throw new Error("看板设置块格式异常，请检查原文");
   const fmLines = [
-    "---",
+    board.bom ? "\uFEFF---" : "---",
     `${board.frontmatterKey}: ${board.viewMode}`,
     ...board.extraFrontmatter,
     "---"
@@ -338,6 +354,19 @@ export function serializeKanbanMarkdown(board: KanbanBoard): string {
     parts.push("***\n\n## Archive\n", board.archiveLines.join("\n"), "");
   }
 
+  parts.push(
+    "",
+    KANBAN_SETTINGS_START,
+    "```",
+    JSON.stringify(boardSettings(board)),
+    "```",
+    "%%"
+  );
+
+  return `${parts.join("\n").replace(/\n{4,}/g, "\n\n\n").trimEnd()}\n`;
+}
+
+export function boardSettings(board: KanbanBoard): Record<string, unknown> {
   const laneWidths: Record<string, number> = {};
   for (const lane of board.lanes) {
     if (typeof lane.width === "number" && Number.isFinite(lane.width)) {
@@ -352,16 +381,7 @@ export function serializeKanbanMarkdown(board: KanbanBoard): string {
     delete nextSettings["lane-widths"];
   }
 
-  parts.push(
-    "",
-    KANBAN_SETTINGS_START,
-    "```",
-    JSON.stringify(nextSettings),
-    "```",
-    "%%"
-  );
-
-  return `${parts.join("\n").replace(/\n{4,}/g, "\n\n\n").trimEnd()}\n`;
+  return nextSettings;
 }
 
 export function moveKanbanCard(

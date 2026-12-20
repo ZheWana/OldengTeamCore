@@ -217,8 +217,9 @@ export class SyncConflict {
       const recovery = await git.recoverManagedWorktree();
       if (recovery.hasChanges) {
         await git.stageManagedChanges();
-        for (const path of recovery.changedManagedPaths) if (path.endsWith(".md")) this.host.pendingFiles.add(path);
-        this.host.hasPublicStagedChanges = await git.hasStagedPublicChanges();
+        const staged = await git.listPublicStagedChanges(true);
+        for (const { path } of staged) if (path.endsWith(".md")) this.host.pendingFiles.add(path);
+        this.host.hasPublicStagedChanges = staged.length > 0;
       }
       recoveredPublicChanges = recovery.hasChanges;
       this.host.publicRecoveryCheckComplete = true;

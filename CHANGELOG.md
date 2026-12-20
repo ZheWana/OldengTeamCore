@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.3.4 - 2026-12-20
+
+- See all library books in `私人笔记/阅读记录.md`, sorted by last read. Progress and time migrate automatically and sync book by book. Turning pages no longer changes book cards.
+- Keep layout and opening preferences in each board. If the settings are damaged, open the original Markdown to repair them.
+- Keep both versions of conflicting private books, annotations and boards while other notes sync. Reading or layout changes alone no longer bring back deleted notes.
+- Retry incomplete mobile writes, save progress in batches, and back up unsynced private files locally before a reset.
+- Fix false deletion alerts after interrupted updates. Check that the team library is available before clearing local files for a reset.
+- Prevent a stale Git index from bringing back deleted or renamed notes or rolling back edits. Pause sync if a missing file has a unique staged draft.
+- Verify local checkpoints before moving drafts and check that Git recorded the commit before reporting a successful sync.
+- Retry brief attachment download failures, recover interrupted replacements, and protect files open in background tabs during cache cleanup.
 
 ## 0.3.3 - 2026-12-20
 

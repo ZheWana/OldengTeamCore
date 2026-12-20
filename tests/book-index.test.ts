@@ -68,6 +68,11 @@ describe("book metadata and relationships", () => {
     expect(bookAsset("[[a.jpg]]", source, "cover", () => "私人笔记/a.jpg")).toBeUndefined();
   });
 
+  it("excludes generated reading table backlinks from private articles",()=>{
+    const card="私人笔记/书库/书.md",ledger="私人笔记/阅读记录.md";
+    const app=fixture({[card]:{type:"book"},[ledger]:{type:"reading-ledger"},"私人笔记/正文.md":{}},{[ledger]:{[card]:1},"私人笔记/正文.md":{[card]:1}});
+    expect(buildBookIndex(app)[0].articles).toBe(1);
+  });
   it("counts a note once per book, separates private annotations and updates from the next cache snapshot", () => {
     const path = "别处/书.md";
     const notes: Record<string, unknown> = {

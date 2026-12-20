@@ -1,11 +1,15 @@
+import { NodeVault, coordinatorTestApp, MemoryPrivateRemote, ChunkingPrivateRemote, runGit, startGitHttpServer, settings, logger, encode, decode } from "./sync-fixtures";
 import { describe, expect, it, vi } from "vitest";
-import { Platform, TFile, TFolder, type App, type Vault } from "obsidian";
+import { localFetch } from "./sync-lab/resources";
+import { Platform, TFile, TFolder, type Vault } from "obsidian";
+import * as obsidian from "obsidian";
+import { TRANSFER_CHUNK_SIZE } from "../src/constants";
 import * as desktopHttp from "node:http";
-import { mkdtemp, mkdir, open, readdir, readFile, rm, rmdir, stat, rename, writeFile } from "node:fs/promises";
-import { execFile, spawn } from "node:child_process";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { applyFetchedTeamSettings, exportPrivateSettings, exportSettings, importPrivateSettings, importSettings, mergeSettings } from "../src/config";
 import type { SyncAttachments } from "../src/sync-attachments";
@@ -16,13 +20,12 @@ import { S3_CHUNKED_DOWNLOAD_THRESHOLD, S3_DOWNLOAD_CHUNK_SIZE, S3Transport } fr
 import { createAttachmentStore } from "../src/attachment-store";
 import { resumeDownload } from "../src/attachment-checkpoint";
 import { recoverInstalls, replaceOrEvict } from "../src/attachment-install";
-import { createPrivateRemote, PrivateNotesSynchronizer, type PrivateSyncRemote } from "../src/private-sync";
+import { createPrivateRemote, PrivateNotesSynchronizer } from "../src/private-sync";
 import { ReadingState } from "../src/reading-state";
 import { classifyPrivateLocalChange, classifyPublicFolderDeletionPaths, classifyPublicLocalChange, groupRemoteDeletionPaths, isPublicPluginConfigurationPath, mergePendingPublicMove, planPrivateDraftPublication, planPublicNotePrivatization, pushWithNonFastForwardRetry, shouldCommitManagedChanges, shouldMaterializeRemoteAttachment, shouldNormalizeMovedAttachment, shouldProtectMismatchedLocalAttachment, shouldPublishPrivateDraftRename, shouldTrackPrivateSyncEvent, shouldTrackVaultEvent, SyncCoordinator, takePendingPaths, type RemoteDeletionGroups } from "../src/sync";
 import { assetPathForHash, collectMarkdownReferences, collectPrivateAttachmentReferences, ensureAssetsExcluded, hashFromAssetPath, isAssetPath, isConfigPath, isHiddenAssetsFolderPath, isImageAttachmentPath, isManagedPath, isPrivateAssetPath, isPrivatePath, isRootAssetsPath, isTrashPath, legacyHashFromAssetPath, listRemoteOverwriteFiles, normalizeVaultPath, pastedImageExtension, pastedImageTargetPath, planFastRemoteReset, pruneEmptyManagedFolders, repairMovedAttachmentLinks, rewriteAssetReferences } from "../src/vault";
 import { applySharedPluginState, mergeSharedPluginIds, mergeSharedPluginState, parseSharedPluginState, readSharedPluginIdsFromGitignore, readSharedPluginState, serializeSharedPluginState, updateSharedPluginsInGitignore, writeSharedPluginState } from "../src/shared-plugins";
-import { DEFAULT_SETTINGS, type Logger, type TeamCoreSettings } from "../src/types";
-import type { BinaryVault } from "../src/vault";
+import type { TeamCoreSettings } from "../src/types";
 import git from "isomorphic-git";
 import { assignedOrHistoricalAuthors, clearFileAuthors, countResolvedDocumentAuthors, createEmptyFileAuthorRegistry, FileAuthorService, mergeFileAuthorRegistries, parseFileAuthorRegistry, serializeFileAuthorRegistry, setFileAuthors, validateFileAuthorRegistry, writeFileAuthorRegistry } from "../src/file-authors";
 import { Buffer as BrowserBuffer } from "../src/browser-shims";
@@ -37,57 +40,6 @@ import { DOMParser } from "linkedom";
 Object.defineProperty(globalThis, "window", { configurable: true, value: globalThis });
 
 const execFileAsync = promisify(execFile);
-
-const settings = (overrides: Partial<TeamCoreSettings> = {}): TeamCoreSettings => ({
-  ...DEFAULT_SETTINGS,
-  gitUrl: "https://git.example.test/knowledge.git",
-  gitUsername: "Alice.Example",
-  gitPassword: "team-secret",
-  s3Endpoint: "https://s3.example.test",
-  s3Region: "z0",
-  s3Bucket: "team-kb",
-  s3Prefix: "vault",
-  s3AccessKey: "access",
-  s3SecretKey: "secret",
-  ...overrides
-});
-
-const logger: Logger = { debug() {}, warn() {}, error() {} };
-
-class MemoryPrivateRemote implements PrivateSyncRemote {
-  readonly objects = new Map<string, ArrayBuffer>();
-  protected indexRevision = 0;
-
-  async initialize(): Promise<void> {}
-  async read(path: string): Promise<ArrayBuffer | undefined> { return this.objects.get(path)?.slice(0); }
-  async write(path: string, data: ArrayBuffer): Promise<void> { this.objects.set(path, data.slice(0)); }
-  async writeFromChunks(path: string, sha256: string, size: number, _contentType: string, source: (onChunk: (chunk: ArrayBuffer, offset: number, total: number) => Promise<void>) => Promise<void>): Promise<void> {
-    const chunks: Uint8Array[] = [];
-    let offset = 0;
-    await source(async (chunk, chunkOffset, total) => {
-      if (total !== size || chunkOffset !== offset) throw new Error("invalid test upload chunk");
-      chunks.push(new Uint8Array(chunk));
-      offset += chunk.byteLength;
-    });
-    const data = new Uint8Array(size);
-    let cursor = 0;
-    for (const chunk of chunks) { data.set(chunk, cursor); cursor += chunk.byteLength; }
-    if (cursor !== size || await sha256Hex(data) !== sha256) throw new Error("invalid test upload hash");
-    this.objects.set(path, data.buffer);
-  }
-  async remove(path: string): Promise<void> { this.objects.delete(path); }
-  async readIndex() {
-    const data = await this.read("oldeng-team-core-private/v1/index.json");
-    return { data, version: data ? String(this.indexRevision) : undefined };
-  }
-  async writeIndex(data: ArrayBuffer, version: string | undefined) {
-    const current = this.objects.has("oldeng-team-core-private/v1/index.json") ? String(this.indexRevision) : undefined;
-    if (version !== current) return "conflict" as const;
-    this.objects.set("oldeng-team-core-private/v1/index.json", data.slice(0));
-    this.indexRevision += 1;
-    return "written" as const;
-  }
-}
 
 class ConcurrentIndexRemote extends MemoryPrivateRemote {
   private injectOnNextIndexWrite: ArrayBuffer | undefined;
@@ -184,104 +136,6 @@ it("keeps a new page turn while committing the private index and publishes it on
   } finally { await rm(root,{recursive:true,force:true}); }
 });
 
-class ChunkingPrivateRemote extends MemoryPrivateRemote {
-  readonly chunkSizes: number[] = [];
-
-  override async readInChunks(path: string, expectedSize: number, onChunk: (chunk: ArrayBuffer, offset: number, total: number) => Promise<void>): Promise<void> {
-    const data = await this.read(path);
-    if (!data || data.byteLength !== expectedSize) throw new Error("missing test object");
-    const bytes = new Uint8Array(data);
-    const chunkSize = 1024 * 1024;
-    for (let offset = 0; offset < bytes.byteLength; offset += chunkSize) {
-      const chunk = bytes.slice(offset, Math.min(offset + chunkSize, bytes.byteLength));
-      this.chunkSizes.push(chunk.byteLength);
-      await onChunk(chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength), offset, bytes.byteLength);
-    }
-  }
-}
-
-class NodeVault implements BinaryVault {
-  constructor(private readonly root: string) {}
-
-  private resolve(path: string): string { return join(this.root, path); }
-  async read(path: string): Promise<ArrayBuffer> {
-    const bytes = new Uint8Array(await readFile(this.resolve(path)));
-    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-  }
-  async write(path: string, data: ArrayBuffer): Promise<void> {
-    await mkdir(dirname(this.resolve(path)), { recursive: true });
-    await writeFile(this.resolve(path), new Uint8Array(data));
-  }
-  async append(path: string, data: ArrayBuffer): Promise<void> {
-    await mkdir(dirname(this.resolve(path)), { recursive: true });
-    await writeFile(this.resolve(path), new Uint8Array(data), { flag: "a" });
-  }
-  async readInChunks(path: string, expectedSize: number, onChunk: (chunk: ArrayBuffer, offset: number, total: number) => Promise<void>): Promise<void> {
-    const handle = await open(this.resolve(path), "r");
-    try {
-      let offset = 0;
-      while (offset < expectedSize) {
-        const chunk = new Uint8Array(Math.min(8 * 1024 * 1024, expectedSize - offset));
-        const { bytesRead } = await handle.read(chunk, 0, chunk.byteLength, offset);
-        if (bytesRead !== chunk.byteLength) throw new Error("short test read");
-        await onChunk(chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + bytesRead), offset, expectedSize);
-        offset += bytesRead;
-      }
-    } finally {
-      await handle.close();
-    }
-  }
-  async exists(path: string): Promise<boolean> {
-    try { await stat(this.resolve(path)); return true; } catch { return false; }
-  }
-  async stat(path: string): Promise<{ type: "file" | "folder"; size: number; mtime: number } | null> {
-    try {
-      const value = await stat(this.resolve(path));
-      return { type: value.isDirectory() ? "folder" : "file", size: value.size, mtime: value.mtimeMs };
-    } catch { return null; }
-  }
-  async list(path: string): Promise<{ files: string[]; folders: string[] }> {
-    const entries = await readdir(this.resolve(path), { withFileTypes: true });
-    return {
-      files: entries.filter((entry) => entry.isFile()).map((entry) => join(path, entry.name)),
-      folders: entries.filter((entry) => entry.isDirectory()).map((entry) => join(path, entry.name))
-    };
-  }
-  mkdir(path: string): Promise<void> { return mkdir(this.resolve(path), { recursive: true }); }
-  remove(path: string): Promise<void> { return rm(this.resolve(path), { recursive: true, force: true }); }
-  rmdir(path: string, recursive = false): Promise<void> {
-    return recursive ? rm(this.resolve(path), { recursive, force: true }) : rmdir(this.resolve(path));
-  }
-  rename(path: string, newPath: string): Promise<void> {
-    return rename(this.resolve(path), this.resolve(newPath));
-  }
-}
-
-function coordinatorTestApp(vault: NodeVault): App {
-  const adapter = {
-    readBinary: (path: string) => vault.read(path),
-    writeBinary: (path: string, data: ArrayBuffer) => vault.write(path, data),
-    appendBinary: (path: string, data: ArrayBuffer) => vault.append(path, data),
-    exists: (path: string) => vault.exists(path),
-    stat: (path: string) => vault.stat(path),
-    list: (path: string) => vault.list(path),
-    mkdir: (path: string) => vault.mkdir(path),
-    remove: (path: string) => vault.remove(path),
-    rmdir: (path: string, recursive?: boolean) => vault.rmdir(path, recursive),
-    rename: (path: string, newPath: string) => vault.rename(path, newPath),
-    getResourcePath: () => ""
-  };
-  return {
-    vault: {
-      adapter,
-      configDir: ".obsidian",
-      read: async (file: TFile) => decode(await vault.read(file.path)),
-      getAbstractFileByPath: () => null,
-      getFiles: () => []
-    }
-  } as unknown as App;
-}
-
 class CountingVault extends NodeVault {
   readonly reads: string[] = [];
 
@@ -300,8 +154,6 @@ class ListCountingVault extends NodeVault {
   }
 }
 
-const encode = (value: string): ArrayBuffer => new TextEncoder().encode(value).buffer;
-const decode = (value: ArrayBuffer): string => new TextDecoder().decode(value);
 
 describe("browser runtime shims", () => {
   it("provides the Buffer operations required by isomorphic-git", () => {
@@ -387,81 +239,6 @@ async function createDivergence(root: string, base: Record<string, string>, loca
   if (!localCommit) throw new Error("Expected a local commit");
   await git.writeRef({ fs: repo.fs, dir: "", ref: "refs/remotes/origin/main", value: remoteCommit, force: true });
   return { vault, repo, localCommit, remoteCommit };
-}
-
-async function runGit(args: string[], cwd?: string): Promise<string> {
-  const result = await execFileAsync("git", args, { cwd });
-  return result.stdout.trim();
-}
-
-async function startGitHttpServer(projectRoot: string, beforeFirstPush: () => Promise<void>) {
-  let pushHookPending = true;
-  const requests: string[] = [];
-  const server = createServer(async (request, response) => {
-    try {
-      const url = new URL(request.url ?? "/", "http://127.0.0.1");
-      requests.push(`${request.method} ${url.pathname}${url.search}`);
-      if (pushHookPending && url.searchParams.get("service") === "git-receive-pack") {
-        pushHookPending = false;
-        await beforeFirstPush();
-      }
-      const backend = spawn("git", ["http-backend"], {
-        env: {
-          ...process.env,
-          GIT_PROJECT_ROOT: projectRoot,
-          GIT_HTTP_EXPORT_ALL: "1",
-          PATH_INFO: decodeURIComponent(url.pathname),
-          QUERY_STRING: url.searchParams.toString(),
-          REQUEST_METHOD: request.method ?? "GET",
-          CONTENT_TYPE: request.headers["content-type"] ?? "",
-          CONTENT_LENGTH: request.headers["content-length"] ?? "0",
-          REMOTE_ADDR: request.socket.remoteAddress ?? "127.0.0.1",
-          REMOTE_USER: "vitest"
-        },
-        stdio: ["pipe", "pipe", "pipe"]
-      });
-      request.pipe(backend.stdin);
-      let pending = Buffer.alloc(0);
-      let headersSent = false;
-      backend.stdout.on("data", (chunk: Buffer) => {
-        if (headersSent) { response.write(chunk); return; }
-        pending = Buffer.concat([pending, chunk]);
-        const split = pending.indexOf("\r\n\r\n");
-        if (split < 0) return;
-        let status = 200;
-        const headers: Record<string, string> = {};
-        for (const line of pending.subarray(0, split).toString("utf8").split("\r\n")) {
-          const colon = line.indexOf(":");
-          if (colon < 0) continue;
-          const name = line.slice(0, colon).trim();
-          const value = line.slice(colon + 1).trim();
-          if (name.toLowerCase() === "status") status = Number.parseInt(value, 10);
-          else headers[name] = value;
-        }
-        response.writeHead(status, headers);
-        headersSent = true;
-        response.write(pending.subarray(split + 4));
-      });
-      backend.on("close", (code) => {
-        if (!headersSent) response.writeHead(code === 0 ? 200 : 500);
-        response.end();
-      });
-    } catch (error) {
-      response.writeHead(500, { "content-type": "text/plain" });
-      response.end(String(error));
-    }
-  });
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => resolve());
-  });
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("Unable to resolve Git test server port");
-  return {
-    url: `http://127.0.0.1:${address.port}/repo.git`,
-    requests,
-    close: () => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))
-  };
 }
 
 describe("configuration bundles", () => {
@@ -707,6 +484,30 @@ describe("private-note synchronization", () => {
     expect(applyFetchedTeamSettings(rotated, settings({ gitUrl: "new" }))).toEqual({ ...rotated, gitUrl: "new" });
     expect(importPrivateSettings(bundle({ privateWebdavUsername: "another" }), rotated).privateSyncState).toMatchObject({ entries: {}, baselineEstablished: false, pendingPaths: [] });
     expect(() => importPrivateSettings(bundle({ privateSyncWithTeam: "false" }), current)).toThrow(/字段/);
+  });
+
+  it.each(["offline","empty"])("keeps local files when public reset preflight fails: %s",async reason=>{
+    const root=await mkdtemp(join(tmpdir(),"team-core-reset-"));
+    const info=vi.spyOn(GitRepository.prototype,"remoteInfo");
+    try {
+      if(reason==="offline") info.mockRejectedValueOnce(new Error("offline"));
+      else info.mockResolvedValueOnce(normalizeRemoteInfo({heads:{other:"a".repeat(40)}}));
+      const vault=new NodeVault(root),cfg=settings();
+      await vault.write("keep.md",encode("local"));
+      await vault.write(".git/HEAD",encode("ref: refs/heads/main\n"));
+      const sync=new SyncCoordinator(coordinatorTestApp(vault),()=>cfg,{onSnapshot(){},onNotice(){},onRestartRequired(){},onPrivateSyncState(){}},logger);
+      await expect(sync.resetPublicNotes()).rejects.toThrow(reason==="offline"?/offline/:/默认分支/);
+      expect(decode(await vault.read("keep.md"))).toBe("local");
+      expect(await vault.exists(".git/HEAD")).toBe(true);
+    } finally {info.mockRestore();await rm(root,{recursive:true,force:true});}
+  });
+
+  it("accepts mixed-case WebDAV response headers without evaluating JSON getters",async()=>{
+    const request=vi.spyOn(obsidian,"requestUrl").mockResolvedValueOnce({status:200,headers:{ETag:'"abc"'},arrayBuffer:encode("{}"),text:"{}",get json(){throw new Error("unexpected parse");}});
+    try {
+      const remote=createPrivateRemote(settings({privateSyncProvider:"webdav",privateWebdavUrl:"https://example.test/"}),logger);
+      expect((await remote.readIndex()).version).toBe('"abc"');
+    } finally {request.mockRestore();}
   });
 
   it.each([true, false])("isolates public clone (reset=%s) from a live private WebDAV store and journal", async force => {
@@ -1018,6 +819,176 @@ describe("private-note synchronization", () => {
     } finally {
       window.fetch = originalFetch;
     }
+  });
+
+  it("journals page turns once without scheduling a sync or delaying the existing timer",async()=>{
+    const current=settings({autoSync:true,privateSyncEnabled:true});
+    const persisted=vi.fn();
+    const coordinator=new SyncCoordinator(coordinatorTestApp({} as NodeVault),()=>current,{
+      onSnapshot(){},onNotice(){},onRestartRequired(){},onPrivateSyncState:persisted
+    },logger);
+    const file={path:"私人笔记/阅读记录.md",stat:{size:123}} as TFile;
+    const scheduled=vi.spyOn(coordinator as unknown as {scheduleSync():void},"scheduleSync").mockImplementation(()=>{});
+    coordinator.markFileChanged(file,true);
+    coordinator.markFileChanged(file,true);
+    await (coordinator as unknown as {flushPrivateStatePersistence():Promise<void>}).flushPrivateStatePersistence();
+    expect(persisted).toHaveBeenCalledTimes(1);
+    expect(current.privateSyncState.pendingPaths).toEqual(["阅读记录.md"]);
+    expect(scheduled).not.toHaveBeenCalled();
+    coordinator.markFileChanged(file);
+    expect(scheduled).toHaveBeenCalledOnce();
+  });
+
+  it("recovers after a page turn races publication of a merged book without double counting time",async()=>{
+    const root=await mkdtemp(join(tmpdir(),"team-core-reading-race-"));
+    try {
+      const a=new NodeVault(join(root,"a")), b=new NodeVault(join(root,"b"));
+      const remote=new HookedIndexRemote(),sync=new PrivateNotesSynchronizer(settings(),logger,remote);
+      const path="私人笔记/book.md";
+      const card=(time:number,body="原文")=>encode(`---\ntype: book # metadata\nebook: '[[book.epub]]'\nreading_minutes: ${time}\n---\n${body}`);
+      await a.write(path,card(1));
+      const first=await sync.sync(a,{version:1,entries:{}});
+      const second=await sync.sync(b,{version:1,entries:{}});
+      await a.write(path,card(2,"改过的正文"));
+      await sync.sync(a,first.state,undefined,true);
+      await b.write(path,card(3));
+      remote.onBeforeIndexWrite=()=>b.write(path,card(4));
+      await expect(sync.sync(b,second.state,undefined,true)).rejects.toThrow(/期间已被修改/);
+      expect(await b.read(path)).toEqual(card(4));
+      remote.onBeforeIndexWrite=undefined;
+      const retried=await sync.sync(b,second.state,undefined,true);
+      expect(await b.read(path)).toEqual(card(4,"改过的正文"));
+      expect((await sync.sync(b,retried.state,undefined,true)).uploaded).toBe(0);
+    } finally {await rm(root,{recursive:true,force:true});}
+  });
+
+  it("finishes an interrupted board replacement from verified staging after restart",async()=>{
+    const root=await mkdtemp(join(tmpdir(),"team-core-layout-restart-"));
+    try {
+      const a=new NodeVault(join(root,"a")), b=new NodeVault(join(root,"b"));
+      const remote=new MemoryPrivateRemote(),sync=new PrivateNotesSynchronizer(settings(),logger,remote);
+      const path="私人笔记/board.md";
+      const layout=(width:number,mode:string)=>encode(`---\nkanban-plugin: board\n---\n## A\n%% kanban:settings\n\`\`\`\n${JSON.stringify({"lane-widths":{A:width},"team-core-open-mode":mode})}\n\`\`\`\n%%\n`);
+      await a.write(path,layout(240,"kanban"));
+      const first=await sync.sync(a,{version:1,entries:{}});
+      const second=await sync.sync(b,{version:1,entries:{}});
+      await a.write(path,layout(320,"kanban"));
+      await sync.sync(a,first.state,undefined,true);
+      await b.write(path,layout(240,"markdown"));
+      const rename=b.rename.bind(b);
+      b.rename=async(from,to)=>{
+        if (to===path) throw new Error("device unavailable");
+        await rename(from,to);
+      };
+      await expect(sync.sync(b,second.state,undefined,true)).rejects.toThrow(/回滚未完成/);
+      expect(await b.exists("private-sync-transaction.json")).toBe(true);
+      const restarted=new NodeVault(join(root,"b"));
+      await new PrivateNotesSynchronizer(settings(),logger,remote).sync(restarted,second.state,undefined,true);
+      expect(await restarted.read(path)).toEqual(layout(320,"markdown"));
+      expect(await restarted.exists("private-sync-transaction.json")).toBe(false);
+    } finally {await rm(root,{recursive:true,force:true});}
+  });
+
+  it("merges book progress and board settings through the private CAS and verified transaction",async()=>{
+    const root=await mkdtemp(join(tmpdir(),"team-core-md-"));
+    try {
+      const a=new NodeVault(join(root,"a")),b=new NodeVault(join(root,"b"));
+      const remote=new ConcurrentIndexRemote(), sync=new PrivateNotesSynchronizer(settings(),logger,remote);
+      const book="私人笔记/book.md",board="私人笔记/board.md";
+      const card=(pos:number,time:number,body="正文")=>`---\ntype: book\nebook: '[[a.pdf]]'\nreading_position: ${pos}\nreading_count: 80\nreading_progress: 0.5\nreading_updated: ${time}\n---\n${body}`;
+      const layout=(width:number,color:string)=>`---\nkanban-plugin: board\n---\n## A\n%% kanban:settings\n\`\`\`\n${JSON.stringify({"lane-widths":{A:width},"team-core-lane-colors":[color]})}\n\`\`\`\n%%\n`;
+      await a.write(book,encode(card(5,1)));await a.write(board,encode(layout(200,"#112233")));
+      const initial=await sync.sync(a,{version:1,entries:{}});
+      const other=await sync.sync(b,{version:1,entries:{}});
+      await a.write(book,encode(card(6,5,"新正文")));await a.write(board,encode(layout(240,"#112233")));
+      const changed=await sync.sync(a,initial.state,undefined,true);
+      await b.write(book,encode(card(3,10)));await b.write(board,encode(layout(200,"#445566")));
+      remote.injectConcurrentIndex((await remote.readIndex()).data!);
+      const merged=await sync.sync(b,other.state,undefined,true);
+      expect(merged.uploaded).toBe(2);
+      expect(decode(await b.read(book))).toContain("reading_position: 3");
+      expect(decode(await b.read(book))).toContain("新正文");
+      expect(decode(await b.read(board))).toBe(layout(240,"#445566"));
+      await sync.sync(a,changed.state);
+      expect(await a.read(book)).toEqual(await b.read(book));
+      expect(await a.read(board)).toEqual(await b.read(board));
+    } finally {await rm(root,{recursive:true,force:true});}
+  });
+
+  it.each([true,false])("keeps both board versions pending across restarts while syncing unrelated files in both directions (ancestor available: %s)",async hasAncestor=>{
+    const root=await mkdtemp(join(tmpdir(),"team-core-pending-"));
+    try {
+      const a=new NodeVault(join(root,"a")),b=new NodeVault(join(root,"b"));
+      const remote=new MemoryPrivateRemote(),sync=new PrivateNotesSynchronizer(settings(),logger,remote);
+      const file="私人笔记/board.md",board=(s:string)=>encode(`---\nkanban-plugin: board\n---\n## A\n- [ ] ${s}`);
+      await a.write(file,board("base"));
+      const first=await sync.sync(a,{version:1,entries:{}}),second=await sync.sync(b,{version:1,entries:{}});
+      await a.write(file,board("remote"));await a.write("私人笔记/from-a.md",encode("A"));
+      const changed=await sync.sync(a,first.state,undefined,true);
+      if (!hasAncestor) await remote.remove(first.state.entries["board.md"].objectKey!);
+      await b.write(file,board("local"));await b.write("私人笔记/from-b.md",encode("B"));
+      const held=await sync.sync(b,second.state,undefined,true);
+      expect(held).toMatchObject({preservedLocal:1,conflictsResolved:0,uploaded:1,downloaded:1});
+      expect(held.state.entries["board.md"]).toEqual(second.state.entries["board.md"]);
+      const restart=await new PrivateNotesSynchronizer(settings(),logger,remote).sync(b,held.state);
+      expect(restart.state.pendingPaths).toEqual(["board.md"]);
+      expect(await b.read(file)).toEqual(board("local"));
+      await sync.sync(a,changed.state);
+      expect(await a.read(file)).toEqual(board("remote"));
+      expect(decode(await a.read("私人笔记/from-b.md"))).toBe("B");
+      expect(decode(await b.read("私人笔记/from-a.md"))).toBe("A");
+      await b.write(file,board("remote"));
+      expect((await sync.sync(b,restart.state)).state.pendingPaths).toEqual([]);
+    } finally {await rm(root,{recursive:true,force:true});}
+  });
+
+  it("falls back to normal conflict handling for large and non-UTF8 Markdown",async()=>{
+    const root=await mkdtemp(join(tmpdir(),"team-core-plain-md-"));
+    try {
+      const a=new NodeVault(join(root,"a")),b=new NodeVault(join(root,"b"));
+      const remote=new ChunkingPrivateRemote(),sync=new PrivateNotesSynchronizer(settings(),logger,remote);
+      const files=["私人笔记/large.md","私人笔记/other.md"];
+      for(const path of files)await a.write(path,encode("base"));
+      const first=await sync.sync(a,{version:1,entries:{}}),second=await sync.sync(b,{version:1,entries:{}});
+      for(const path of files)await a.write(path,encode("remote"));
+      await sync.sync(a,first.state,undefined,true);
+      await b.write(files[0],new ArrayBuffer(TRANSFER_CHUNK_SIZE+1));
+      await b.write(files[1],new Uint8Array([255,254,128]).buffer);
+      const result=await sync.sync(b,second.state,undefined,true);
+      expect(result.conflictsResolved).toBe(2);
+      expect(result.uploaded+result.downloaded).toBe(2);
+      expect(result.state.pendingPaths).toEqual([]);
+    } finally {await rm(root,{recursive:true,force:true});}
+  });
+
+  it.each([true,false])("does not revive a deleted book or silently discard edited text (only reading: %s)",async onlyReading=>{
+    const root=await mkdtemp(join(tmpdir(),"team-core-delete-book-"));
+    try {
+      const a=new NodeVault(join(root,"a")),b=new NodeVault(join(root,"b"));
+      const remote=new MemoryPrivateRemote(), sync=new PrivateNotesSynchronizer(settings(),logger,remote);
+      const file="私人笔记/book.md";
+      await a.write(file,encode('---\ntype: "book"\ntitle: "标题"\nebook: "[[a.epub]]"\n---\n正文'));
+      const initial=await sync.sync(a,{version:1,entries:{}});
+      const other=await sync.sync(b,{version:1,entries:{}});
+      await a.remove(file);await sync.sync(a,initial.state,undefined,true);
+      const local=`---\ntype: book\ntitle: 标题\nebook: "[[a.epub]]"\nreading_minutes: 20\n---\n正文${onlyReading?"":"修改"}`;
+      await b.write(file,encode(local));
+      const before=await remote.readIndex();
+      const imported=await sync.pull(b,other.state);
+      expect(imported.state.entries["book.md"]).toEqual(other.state.entries["book.md"]);
+      const run=sync.sync(b,imported.state);
+      if (onlyReading) {
+        expect((await run).deletedLocal).toBe(1);
+        expect(await b.exists(file)).toBe(false);
+      } else {
+        const held=await run;
+        expect(held.preservedLocal).toBe(1);
+        expect(held.state.pendingPaths).toEqual(["book.md"]);
+        expect(held.state.entries["book.md"]).toEqual(other.state.entries["book.md"]);
+        expect(decode(await b.read(file))).toBe(local);
+      }
+      expect(await remote.readIndex()).toEqual(before);
+    } finally {await rm(root,{recursive:true,force:true});}
   });
 
   it("uploads incrementally, downloads to another vault, and propagates deletions", async () => {
@@ -1474,7 +1445,8 @@ describe("private-note synchronization", () => {
       expect(safePull.preservedLocal).toBe(1);
       expect(decode(await secondVault.read("私人笔记/shared.md"))).toBe("local unsynced version");
 
-      const forcedPull = await synchronizer.pull(secondVault, remoteState, undefined, true);
+      const forcedPull = await new PrivateNotesSynchronizer(settings({ privateSyncEnabled: true }), logger, remote, ".config/plugins/team-core/private-sync-transaction.json")
+        .pull(secondVault, remoteState, undefined, true);
       expect(forcedPull.downloaded).toBe(1);
       expect(forcedPull.preservedLocal).toBe(0);
       expect(decode(await secondVault.read("私人笔记/shared.md"))).toBe("remote version");
@@ -2773,6 +2745,21 @@ describe("remote attachment materialization", () => {
     }
   });
 
+  it("protects a background native PDF tab during public cache cleanup", async()=>{
+    const root=await mkdtemp(join(tmpdir(),"team-core-open-tab-"));
+    try {
+      const vault=new NodeVault(root),app=coordinatorTestApp(vault),cfg=settings({lazyAttachments:true});
+      const path=assetPathForHash(await sha256Hex("doc"),"pdf");
+      await vault.write(path,encode("doc"));
+      app.workspace.iterateAllLeaves=callback=>{
+        for (const file of ["active.md",path]) callback({getViewState:()=>({state:{file}}),view:{}} as never);
+      };
+      const coordinator=new SyncCoordinator(app,()=>cfg,{onSnapshot(){},onNotice(){},onRestartRequired(){},onPrivateSyncState(){}},logger);
+      await expect(coordinator.attachmentCache.release(path)).rejects.toThrow(/使用中/);
+      expect(await vault.exists(path)).toBe(true);
+    } finally {await rm(root,{recursive:true,force:true});}
+  });
+
   it("restores interrupted evictions once and preserves both copies on a concurrent edit", async () => {
     const root = await mkdtemp(join(tmpdir(), "team-core-eviction-"));
     const vault = new NodeVault(root);
@@ -2782,9 +2769,16 @@ describe("remote attachment materialization", () => {
     try {
       await vault.write(record, encode(JSON.stringify({ version: 1, path, scope: "test", original })));
       await vault.write(`${record}.backup`, encode("old"));
-      await expect(recoverInstalls(vault, "downloads", "other")).rejects.toThrow("目标已变更");
-      await recoverInstalls(vault, "downloads", "test");
-      await recoverInstalls(vault, "downloads", "test");
+      const bad = `downloads/${"0".repeat(36)}.install`;
+      await vault.write(bad,encode("{"));
+      const report = vi.fn();
+      await recoverInstalls(vault, "downloads", "other", report);
+      expect(report).toHaveBeenCalledWith(bad,expect.any(Error));
+      expect(await vault.exists(record)).toBe(false);
+      expect(decode(await vault.read(path))).toBe("old");
+      expect(await vault.exists(bad)).toBe(true);
+      await vault.remove(bad);
+      await recoverInstalls(vault, "downloads", "test", report);
       expect(decode(await vault.read(path))).toBe("old");
       const move = vault.rename.bind(vault);
       vi.spyOn(vault, "rename").mockImplementation(async (from, to) => {
@@ -2873,6 +2867,9 @@ describe("remote attachment materialization", () => {
 
   it("materializes a chunked attachment in a cold vault without an assets folder", async () => {
     const root = await mkdtemp(join(tmpdir(), "team-core-cold-attachment-"));
+    const resources: string[] = [];
+    const fetch = localFetch(root, resources);
+    const local = vi.spyOn(globalThis, "fetch").mockImplementation(fetch);
     const vault = new NodeVault(root);
     const first = new Uint8Array(8 * 1024 * 1024).fill(37);
     const last = new Uint8Array([42, 71]);
@@ -2902,9 +2899,11 @@ describe("remote attachment materialization", () => {
       expect(download).not.toHaveBeenCalled();
       await coordinator.ensureAttachmentsForFile(file);
       expect(download).toHaveBeenCalledExactlyOnceWith(hash, data.byteLength, expect.any(Function));
+      expect(resources.some(path => path.endsWith(".part"))).toBe(true);
       expect(await sha256Hex(await vault.read(attachment))).toBe(hash);
       expect(await vault.exists(`.obsidian/plugins/team-core/.downloads/${hash}.part`)).toBe(false);
     } finally {
+      local.mockRestore();
       download.mockRestore();
       await rm(root, { recursive: true, force: true });
     }
@@ -2979,8 +2978,8 @@ describe("remote attachment materialization", () => {
       manifest.files[`assets/tc-sha256-${secondHash}.bin`] = { ...entry, sha256: secondHash, size: second.byteLength, mime: "application/octet-stream" };
 
       await (coordinator as unknown as {
-        materializeRemoteAttachments(before: ReturnType<typeof createEmptyManifest>, after: ReturnType<typeof createEmptyManifest>, options: { deferRetryableFailures: boolean; retryDelaysMs: readonly number[] }): Promise<void>;
-      }).materializeRemoteAttachments(createEmptyManifest(), manifest, { deferRetryableFailures: true, retryDelaysMs: [0] });
+        materializeRemoteAttachments(before: ReturnType<typeof createEmptyManifest>, after: ReturnType<typeof createEmptyManifest>, options: { deferRetryableFailures: boolean }): Promise<void>;
+      }).materializeRemoteAttachments(createEmptyManifest(), manifest, { deferRetryableFailures: true });
 
       expect(attempts).toHaveLength(3);
       expect(new Set(attempts.slice(0, 2))).toEqual(new Set([firstHash, secondHash]));
@@ -3404,6 +3403,147 @@ describe("Git repository adapter", () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
+  it("repairs an older mobile index without publishing phantom deletions or losing genuine local edits", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-mobile-lag-"));
+    try {
+      const vault = new NodeVault(root);
+      const repo = new GitRepository(vault, settings(), logger, ".obsidian");
+      await repo.init();
+      const manifest = ".team/assets-manifest.json";
+      await vault.write(manifest, encode(serializeManifest(createEmptyManifest())));
+      await vault.write("remove.md", encode("old"));
+      await vault.write("edit.md", encode("before"));
+      await repo.commit("Phone baseline");
+      const oldIndex = await vault.read(".git/index");
+      const updated = createEmptyManifest();
+      const hash = await sha256Hex("image");
+      updated.files[assetPathForHash(hash, "png")] = { sha256: hash, mime: "image/png", size: 5, uploadedAt: new Date().toISOString(), uploadedBy: "pc" };
+      await vault.write(manifest, encode(serializeManifest(updated)));
+      await vault.write("书库/新书.md", encode("new on PC"));
+      const head = await repo.commit("PC publishes a book and its cover");
+      await vault.write(".git/index", oldIndex);
+      await vault.remove("remove.md");
+      await repo.stageManagedEventPath("remove.md");
+      await vault.write("edit.md", encode("phone"));
+      await repo.stageManagedEventPath("edit.md");
+      const reopened = new GitRepository(vault, settings(), logger, ".obsidian");
+      expect(await reopened.listPublicStagedChanges()).toHaveLength(4);
+      expect(await reopened.listPublicStagedChanges(true)).toEqual([
+        { path: "edit.md", status: "modified" }, { path: "remove.md", status: "deleted" }
+      ]);
+      expect(await reopened.headOid()).toBe(head);
+      const commit = await reopened.commitStaged("Only genuine edits");
+      expect(await reopened.readRevision(commit!, "书库/新书.md")).toBe("new on PC");
+      expect(await reopened.readRevision(commit!, manifest)).toBe(serializeManifest(updated));
+      expect(await reopened.readRevision(commit!, "edit.md")).toBe("phone");
+      expect(await reopened.readHeadFile("remove.md")).toBeUndefined();
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it.each(["index", "worktree", "concurrent stage"])("keeps HEAD and resumes a partial PC update after a failed %s write", async failure => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-index-loss-"));
+    try {
+      const vault = new NodeVault(root);
+      const repo = new GitRepository(vault, settings(), logger, ".obsidian");
+      await repo.init();
+      await vault.write("A.md", encode("base"));
+      const base = await repo.commit("Base");
+      await git.branch({ fs: repo.fs, dir: "", ref: "pc" });
+      await git.checkout({ fs: repo.fs, dir: "", ref: "pc" });
+      await vault.write("A.md", encode("newer"));
+      await vault.write("书库/B.md", encode("book"));
+      const pc = await repo.commit("PC update");
+      await git.checkout({ fs: repo.fs, dir: "", ref: "main" });
+      const rename = vault.rename.bind(vault);
+      let writes = 0;
+      const write = vault.write.bind(vault);
+      vault.write = async (path, data) => {
+        if (path === "书库/B.md") {
+          if (failure === "worktree") return;
+          if (failure === "concurrent stage") {
+            await write("local.md", encode("new local note"));
+            await repo.stageManagedEventPath("local.md");
+          }
+        }
+        await write(path, data);
+      };
+      vault.rename = async (from, to) => {
+        if (to === ".git/index" && ++writes === 1 && failure === "index") return vault.remove(from);
+        await rename(from, to);
+      };
+      await expect(repo.integrateCommit(base!, pc!)).rejects.toThrow(/索引写入后校验失败|文件写入后校验失败|索引已变化/);
+      expect(await repo.headOid()).toBe(base);
+      expect(decode(await vault.read("A.md"))).toBe("newer");
+      vault.write = write;
+      const reopened = new GitRepository(vault, settings(), logger, ".obsidian");
+      await reopened.integrateCommit(base!, pc!);
+      expect(writes).toBe(failure === "worktree" ? 1 : 2);
+      expect(await reopened.headOid()).toBe(pc);
+      expect(decode(await vault.read("书库/B.md"))).toBe("book");
+      if (failure === "concurrent stage") {
+        expect(await reopened.listPublicStagedChanges()).toEqual([{ path: "local.md", status: "added" }]);
+      } else {
+        expect(await reopened.listPublicStagedChanges()).toEqual([]);
+        expect(await reopened.commitStaged("Nothing to publish")).toBeUndefined();
+      }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it.each(["rename gap","corrupt"])("repairs the index before snapshotting a resumed integration: %s",async reason=>{
+    const root=await mkdtemp(join(tmpdir(),"team-core-index-restore-"));
+    try {
+      const vault=new NodeVault(root),repo=new GitRepository(vault,settings(),logger,".obsidian");
+      await repo.init();
+      await vault.write("A.md",encode("base"));const base=await repo.commit("base");
+      await git.branch({fs:repo.fs,dir:"",ref:"other"});
+      await git.checkout({fs:repo.fs,dir:"",ref:"other"});
+      await vault.write("B.md",encode("new"));const next=await repo.commit("next");
+      await git.checkout({fs:repo.fs,dir:"",ref:"main"});
+      for (let i=0;i<2;i++) {
+        if (reason==="rename gap") await vault.rename(".git/index",".git/.index.tc-backup.lock");
+        else await vault.write(".git/index",new ArrayBuffer(0));
+        await new GitRepository(vault,settings(),logger,".obsidian").integrateCommit(base!,next!);
+        expect(await repo.headOid()).toBe(next);
+        expect(await vault.exists(".git/.index.tc-backup.lock")).toBe(false);
+        expect(await repo.listPublicStagedChanges()).toEqual([]);
+        expect(decode(await vault.read("B.md"))).toBe("new");
+      }
+    } finally {await rm(root,{recursive:true,force:true});}
+  });
+
+  it.each([true,false])("restages a recreated file without showing a deletion (startup=%s)",async startup=>{
+    const root=await mkdtemp(join(tmpdir(),"team-core-restage-"));
+    try {
+      const vault=new NodeVault(root),cfg=settings(),repo=new GitRepository(vault,cfg,logger,".obsidian");
+      await repo.init();await repo.ensureRemote();
+      await vault.write("book.md",encode("original"));await repo.commit("base");
+      await vault.remove("book.md");await repo.stageManagedEventPath("book.md");
+      await vault.write("book.md",encode("replacement"));
+      const sync=new SyncCoordinator(coordinatorTestApp(vault),()=>cfg,{onSnapshot(){},onNotice(){},onRestartRequired(){},onPrivateSyncState(){}},logger);
+      if(startup){await sync.refreshState();expect(sync.snapshot().state).not.toBe("error");}
+      expect((await sync.getLocalChangeSnapshot()).publicChanges).toContainEqual(expect.objectContaining({path:"book.md",status:"modified"}));
+      const commit=await repo.commitStaged("replacement");
+      expect(await repo.readRevision(commit!,"book.md")).toBe("replacement");
+    } finally {await rm(root,{recursive:true,force:true});}
+  });
+
+  it("blocks a staged deletion when a different file reappears before committing", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-reappeared-"));
+    try {
+      const vault = new NodeVault(root);
+      const repo = new GitRepository(vault, settings(), logger, ".obsidian");
+      await repo.init();
+      await vault.write("book.md", encode("base"));
+      const head = await repo.commit("Base");
+      await vault.remove("book.md");
+      await repo.stageManagedEventPath("book.md");
+      await vault.write("book.md", encode("new local edit"));
+      await expect(repo.commitStaged("Stale deletion")).rejects.toThrow(/保护新修改/);
+      expect(await repo.headOid()).toBe(head);
+      expect(decode(await vault.read("book.md"))).toBe("new local edit");
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it("uses the index as a durable public-change journal", async () => {
     const root = await mkdtemp(join(tmpdir(), "team-core-index-journal-"));
     try {
@@ -3669,6 +3809,32 @@ describe("Git repository adapter", () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
+  it("merges independent layout fields on the same JSON line in a public board", async()=>{
+    const root=await mkdtemp(join(tmpdir(),"team-core-board-git-"));
+    try {
+      const vault=new NodeVault(root);
+      const repo=new GitRepository(vault,settings(),logger,".obsidian");
+      const board=(width:number,collapse:boolean)=>encode(`---\nkanban-plugin: board\n---\n## A\n- [ ] 待读\n%% kanban:settings\n\`\`\`\n${JSON.stringify({"lane-widths":{A:width},"list-collapse":[collapse]})}\n\`\`\`\n%%\n`);
+      await repo.init();
+      await vault.write("board.md",board(240,false));
+      await repo.commit("Base");
+      await git.branch({fs:repo.fs,dir:"",ref:"other"});
+      await git.checkout({fs:repo.fs,dir:"",ref:"other"});
+      await vault.write("board.md",board(320,false));
+      await repo.stageManagedEventPath("board.md");
+      const other=await repo.commitStaged("Resize");
+      if (!other) throw new Error("Expected commit");
+      await git.checkout({fs:repo.fs,dir:"",ref:"main"});
+      await vault.write("board.md",board(240,true));
+      await repo.stageManagedEventPath("board.md");
+      expect(await repo.commitStaged("Collapse")).toBeDefined();
+      await git.writeRef({fs:repo.fs,dir:"",ref:"refs/remotes/origin/main",value:other,force:true});
+      expect(await repo.mergeRemote()).toEqual({merged:true,conflicts:[]});
+      expect(await vault.read("board.md")).toEqual(board(320,true));
+      expect(await repo.listPublicStagedChanges()).toEqual([]);
+    } finally {await rm(root,{recursive:true,force:true});}
+  });
+
   it("parks a safe staged change, merges remote work, and restores the local index", async () => {
     const root = await mkdtemp(join(tmpdir(), "team-core-pull-first-stash-"));
     try {
@@ -3774,6 +3940,7 @@ describe("Git repository adapter", () => {
 
       await git.checkout({ fs: repo.fs, dir: "", ref: "remote" });
       await vault.write("notes/remote.md", encode("remote update\n"));
+      await vault.write("notes/remote-new.md", encode("PC only\n"));
       const remoteCommit = await repo.commit("Remote update");
       if (!remoteCommit) throw new Error("Expected remote commit");
 
@@ -3787,6 +3954,7 @@ describe("Git repository adapter", () => {
       const transactionId = "d123456789abcdef01234567";
       const baseOid = await repo.headOid() as string;
       const stashOid = await repo.createTeamCoreStash(transactionId);
+      const prePullIndex = await vault.read(".git/index");
       expect(await repo.mergeRemote()).toEqual({ merged: true, conflicts: [] });
       const replay = await repo.planTeamCoreStashReplay(transactionId, stashOid);
       expect(replay.conflicts).toEqual([]);
@@ -3824,6 +3992,14 @@ describe("Git repository adapter", () => {
       expect(await repo.findTeamCoreStash(transactionId)).toBe(stashOid);
       expect(decode(await vault.read("notes/remote.md"))).toBe("remote update\n");
       interrupted.publicSyncTransaction = checkpoint;
+      // Old clients could persist the new HEAD but miss remote-only entries.
+      // Refuse a third worktree version, then repair from the recorded pair.
+      await vault.write(".git/index", prePullIndex);
+      await vault.write("notes/remote-new.md", encode("later phone edit\n"));
+      await expect(coordinator.recoverPublicSyncTransaction()).rejects.toThrow(/本地文件已变化/);
+      expect(decode(await vault.read("notes/remote-new.md"))).toBe("later phone edit\n");
+      expect(await repo.findTeamCoreStash(transactionId)).toBe(stashOid);
+      await vault.write("notes/remote-new.md", encode("PC only\n"));
       await coordinator.recoverPublicSyncTransaction();
 
       expect(interrupted.publicSyncTransaction).toBeUndefined();
@@ -4157,6 +4333,8 @@ describe("Git repository adapter", () => {
       expect(gitignore).toContain("私人笔记/\n");
       expect(gitignore).toContain(".trash/\n");
       expect(gitignore).not.toContain("Private/\n");
+      expect(await repo.ensureGitignore()).toBe(false);
+      expect(decode(await vault.read(".gitignore"))).toBe(gitignore);
       await vault.write("notes/readme.md", new TextEncoder().encode("first\n").buffer);
       await vault.write("私人笔记/秘密.md", new TextEncoder().encode("never sync\n").buffer);
 
@@ -5157,10 +5335,12 @@ describe("Git repository adapter", () => {
       const currentSettings = settings({ gitUrl: server.url, autoSync: false });
       const configPrompts: PublicWorktreeChange[][] = [];
       const deletionPrompts: RemoteDeletionGroups[] = [];
+      const phases: string[] = [];
       const progress: number[] = [];
       const app = coordinatorTestApp(vault);
       const coordinator = new SyncCoordinator(app, () => currentSettings, {
         onSnapshot(snapshot) { if (snapshot.progress) progress.push(snapshot.progress.overallPercent); },
+        onPublicSyncTransaction(transaction) { phases.push(transaction?.phase ?? "cleared"); },
         onNotice() {},
         onRestartRequired() {},
         onPrivateSyncState: async (state) => { currentSettings.privateSyncState = state; },
@@ -5177,6 +5357,15 @@ describe("Git repository adapter", () => {
       await repository.clone();
       await coordinator.refreshState();
 
+      // PC publishes two notes while the phone is offline. Cancelling the
+      // phone's own configuration prompt must not undo any incoming path.
+      await writeFile(join(seed, "notes", "new-a.md"), "new A\n");
+      await writeFile(join(seed, "notes", "new-b.md"), "new B\n");
+      await runGit(["add", "notes"], seed);
+      await runGit(["commit", "-m", "PC adds two books"], seed);
+      await runGit(["push", "origin", "main"], seed);
+      const pcHead = await runGit(["rev-parse", "HEAD"], seed);
+      expect(await repository.headOid()).toBe(baseHead);
       await vault.write(".obsidian/plugins/calendar/data.json", encode("{\"version\":2}\n"));
       coordinator.markManagedPathChanged(".obsidian/plugins/calendar/data.json");
       await coordinator.runManual();
@@ -5185,7 +5374,13 @@ describe("Git repository adapter", () => {
         { path: ".obsidian/plugins/calendar/data.json", status: "modified" }
       ]]);
       expect(deletionPrompts).toEqual([]);
-      expect(await runGit(["rev-parse", "refs/heads/main"], bare)).toBe(baseHead);
+      expect(phases).toEqual(["preparing", "stashed", "integrating", "remote-merged", "restoring", "restored", "cleared"]);
+      expect(await repository.headOid()).toBe(pcHead);
+      expect(await runGit(["rev-parse", "refs/heads/main"], bare)).toBe(pcHead);
+      const reopened = new GitRepository(vault, currentSettings, logger, ".obsidian");
+      expect(await reopened.listPublicStagedChanges()).toEqual(configPrompts[0]);
+      expect(decode(await vault.read("notes/new-a.md"))).toBe("new A\n");
+      expect(decode(await vault.read("notes/new-b.md"))).toBe("new B\n");
       expect(coordinator.snapshot()).toMatchObject({ state: "local-changes", progress: undefined });
 
       await repository.discardManagedPathChange(".gitignore");
@@ -5206,7 +5401,7 @@ describe("Git repository adapter", () => {
       expect(configPrompts).toHaveLength(1);
       expect(progress.length).toBeGreaterThan(0);
       expect(Math.max(...progress)).toBeLessThan(100);
-      expect(await runGit(["rev-parse", "refs/heads/main"], bare)).toBe(baseHead);
+      expect(await runGit(["rev-parse", "refs/heads/main"], bare)).toBe(pcHead);
       expect(coordinator.snapshot()).toMatchObject({ state: "local-changes", progress: undefined });
 
       // Three note deletions alone would not prompt. The fourth file has
@@ -5222,7 +5417,7 @@ describe("Git repository adapter", () => {
       await coordinator.runManual();
       expect(deletionPrompts[1]?.knowledgePaths).toEqual([file.path, "notes/delete-1.md", "notes/delete-2.md", "notes/delete-3.md"]);
       expect(decode(await vault.read(".team/assets-manifest.json"))).toBe(serializeManifest(manifest));
-      expect(await runGit(["rev-parse", "refs/heads/main"], bare)).toBe(baseHead);
+      expect(await runGit(["rev-parse", "refs/heads/main"], bare)).toBe(pcHead);
     } finally {
       if (server) await server.close();
       await rm(root, { recursive: true, force: true });

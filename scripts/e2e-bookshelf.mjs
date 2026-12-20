@@ -71,7 +71,7 @@ try {
   const visible = selector => wait(`Boolean(${q(selector)}?.getClientRects().length)`, selector);
   const click = async selector => { await visible(selector); await evaluate(`${q(selector)}.click()`); };
   const command = id => evaluate(`app.commands.executeCommandById('team-core:${id}')`).then(result => assert.equal(result, true));
-  const shelf = async () => { await command('open-bookshelf'); await visible('.tc-books-grid'); };
+  const shelf = async () => { await command('open-bookshelf'); await visible('.workspace-leaf.mod-active .tc-books-grid'); };
   const menu = async (path,label,more=false) => {
     await visible(target(path));
     if (more) await click(`${target(path)} .tc-book-more`);
@@ -262,8 +262,11 @@ try {
     await field(`${form} [name=title]`, '阅读随笔');
     await field(`${form} [name=folder]`, '随笔');
     await click(`${form} .mod-cta`);
-    await wait(`app.workspace.getActiveFile()?.path==='${art}'`, 'new article in editor');
+    await wait(`app.workspace.activeLeaf.view.file?.path==='${art}' && ${q('.workspace-leaf.mod-active .markdown-source-view')}?.getClientRects().length`, 'new article in editor');
     assert.ok(read(art).includes('book: "[[书库/《山海》]]"'));
+    // Wait for the article to load, not just the initial empty editor container.
+    await wait(`app.workspace.activeLeaf.view.editor?.getValue().includes('[[书库/《山海》]]')`, 'new article loaded');
+    await evaluate(`new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(true))))`);
     await shelf();
     await until(async () => (await counts()).join() === '共读 1,私人 1,长文 2', 'new article linked');
     assert.equal(read(card), saved);
@@ -370,11 +373,14 @@ try {
     const pub='书库/《航海日志》.md',personal='私人笔记/'+pub, binding=asset(logbook,'epub');
     await shelf();
     await click('.tc-book-scopes [aria-label="公共书架"]');assert.ok(!(await items()).includes(personal));
-    await click('.tc-book-scopes [aria-label="私人书架"]');assert.deepEqual(await items(),[personal]);
+    await click('.tc-book-scopes [aria-label="私人书架"]');
+    await visible(target(personal)); // Closing the reader can re-index the private card.
+    assert.deepEqual(await items(),[personal]);
     await capture('v020-shelf-private');
     await click('.tc-book-scopes [aria-label="全部"]');
     await menu(personal,'共享到公共书架');await click('.modal .mod-cta');
     await until(()=>exists(pub)&&!exists(personal)&&exists(binding)&&!read(pub).includes('私人笔记/'),'public attachments');
+    assert.doesNotMatch(read(pub),/^reading_/m);
     await visible(target(pub)+' .tc-book-format');
     assert.ok(exists(journalCover) && read(pub).includes(`[[${journalCover}]]`));
     assert.equal(hash(readFileSync(desktop.path(binding))),hash(logbook));
@@ -425,12 +431,13 @@ try {
     await create(sibling,`---\ntype: book\nebook: "[[${binding}]]"\n---\n`);
     await create(article,'[[书库/《航海日志》]]\n阅读感想');
     await shelf();await click(`${target(pub)} .tc-book-title`);
-    await wait(`app.workspace.activeLeaf.view.getState().card==='${pub}'`,'reader opened');
+    await wait(`app.workspace.activeLeaf.view.getState().card==='${pub}' && app.workspace.activeLeaf.view.containerEl.querySelector('.tc-reader-viewport h1')?.textContent==='海岸'`,'reader opened');
     await shelf();await menu(pub,'删除书籍');await visible('.tc-book-cleanup input');
     assert.ok(await evaluate(`${q('.tc-book-cleanup input')}.checked`));
     assert.match(await evaluate(`${q('.team-core-confirm-description')}.textContent`),/公共书架.*航海日志/);
     await desktop.screenshot('desktop-v030-delete-book');
     await click('.team-core-confirm-actions button:first-child');assert.ok(exists(pub));
+    await wait(`!${q('.team-core-confirm-modal')}`,'delete cancelled');
     await shelf();await click('.tc-books-layout button[aria-label="表格"]');await visible('tbody '+target(pub));
     await menu(pub,'删除书籍',true);await click('.team-core-confirm-modal .mod-cta');
     await until(()=>!exists(pub)&&!exists(journalCover),'only unreferenced cover deleted');

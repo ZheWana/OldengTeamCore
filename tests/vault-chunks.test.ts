@@ -24,6 +24,18 @@ function mobile() {
 }
 
 describe("mobile vault chunk reads", () => {
+  it("creates the first Capacitor chunk with writeBinary and only appends subsequent bytes",async()=>{
+    const writeBinary=vi.fn(),appendBinary=vi.fn();
+    const exists=async (p:string)=>p!==path || writeBinary.mock.calls.length>0;
+    const vault=createVaultAdapter({exists,writeBinary,appendBinary} as unknown as DataAdapter);
+    const first=Uint8Array.of(1,2).buffer;
+    await vault.append(path,first);
+    expect(writeBinary).toHaveBeenCalledWith(path,first);
+    expect(appendBinary).not.toHaveBeenCalled();
+    await vault.append(path,tail.buffer);
+    expect(appendBinary).toHaveBeenCalledWith(path,tail.buffer);
+    expect(writeBinary).toHaveBeenCalledOnce();
+  });
   it("avoids Capacitor's overlong ranges and rejects truncated un-ranged bodies", async () => {
     const { vault, fetch, getResourcePath, receive, chunks } = mobile();
     getResourcePath.mockReturnValue("http://localhost/_capacitor_file_/storage/test.epub");

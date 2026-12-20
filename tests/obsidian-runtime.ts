@@ -1,3 +1,10 @@
+export { parse as parseYaml } from "yaml";
+
+export function getFrontMatterInfo(text:string){
+  const match=/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
+  return {exists:!!match,frontmatter:match?.[1]??'',contentStart:match?.[0].length??0};
+}
+
 interface RequestUrlInput {
   url: string;
   method?: string;

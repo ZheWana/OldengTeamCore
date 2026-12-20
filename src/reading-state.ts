@@ -94,6 +94,7 @@ export function mergeProgress(...sources: PersonalState[]): PersonalState {
 
 /** Shared by all reader leaves. Only changed positions are merged into the local file. */
 export class ReadingState {
+  markdown?: import("./reading-store").ReadingStore;
   preferences: ReadingPreferences;
   private progress: Record<string, ReadingProgress> = {};
   private deleted: Record<string, number> = {};
@@ -170,7 +171,19 @@ export class ReadingState {
     return this.storage.update({readingProgress:this.progress, readingProgressDeleted:Object.keys(this.deleted).length ? this.deleted : undefined});
   }
 
-  get(path: string): ReadingProgress | undefined { return this.progress[path]; }
+  get(path: string): ReadingProgress | undefined { return this.markdown?.position(path, this.progress[path]) ?? this.progress[path]; }
+
+  changed(path: string, remote = false): void {
+    for (const listener of this.listeners) listener(path, remote);
+  }
+
+  async retireLegacy(path: string, stamp: number): Promise<void> {
+    if (!this.progress[path] || this.progress[path].updatedAt > stamp) return;
+    this.progress = {...this.progress};
+    delete this.progress[path];
+    this.deleted = {...this.deleted, [path]:stamp + 1};
+    await this.persist();
+  }
 
   async relocate(from:string,to:string,keepSource:boolean):Promise<void> {
     const current=this.get(from);
@@ -201,15 +214,16 @@ export class ReadingState {
     return () => this.listeners.delete(listener);
   }
 
-  save(path: string, spineIndex: number, ratio: number, spineCount?: number): Promise<void> {
-    return this.store(path,{ spineIndex, ratio, spineCount, updatedAt: Date.now() });
+  save(path: string, spineIndex: number, ratio: number, spineCount?: number, card?: string): Promise<void> {
+    return this.store(path,{ spineIndex, ratio, spineCount, updatedAt: Date.now() }, card);
   }
 
-  savePdf(path: string, page: number, ratio: number, pageCount: number): Promise<void> {
-    return this.store(path,{ page, ratio, pageCount, updatedAt: Date.now() });
+  savePdf(path: string, page: number, ratio: number, pageCount: number, card?: string): Promise<void> {
+    return this.store(path,{ page, ratio, pageCount, updatedAt: Date.now() }, card);
   }
 
-  private store(path: string, progress: ReadingProgress): Promise<void> {
+  private store(path: string, progress: ReadingProgress, card?: string): Promise<void> {
+    if (this.markdown) return this.markdown.save(path, card, progress);
     if (this.deleted[path]) {
       progress.updatedAt = Math.max(progress.updatedAt, this.deleted[path]);
       this.deleted = {...this.deleted};

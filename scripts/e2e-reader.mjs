@@ -7,6 +7,7 @@ import { createServer } from 'node:http';
 import { parseArgs } from 'node:util';
 import { createDesktop, createReport, desktopOptions, listenLocal, pluginDir, until } from './e2e/desktop.mjs';
 import { fixtureEpub } from './e2e/epub-fixture.mjs';
+import { readingRecord } from './e2e/reading-record.mjs';
 import { readerDrag, withBookAi } from './e2e/book-ai.mjs';
 
 const { values: options } = parseArgs({ options: desktopOptions });
@@ -23,8 +24,7 @@ const large = fixtureEpub({padding: 9*1024*1024, nav:false});
 const largePath = `assets/tc-sha256-${hash(large)}.epub`;
 const local = () => {
   const config = JSON.parse(readFileSync(desktop.path(`${pluginDir}/data.json`), 'utf8'));
-  const path = desktop.path(`${pluginDir}/local-state.json`);
-  return {readingPreferences:config.readingPreferences,readingProgress:existsSync(path) ? JSON.parse(readFileSync(path,'utf8')).readingProgress : undefined};
+  return {readingPreferences:config.readingPreferences,readingProgress:{[path]:readingRecord(desktop,path)}};
 };
 const traffic = [];
 const server = createServer((req,res) => {
@@ -50,7 +50,7 @@ try {
   const migrated = pluginJson('local-state');
   assert.equal(migrated.aiBridgeSeq,41);
   assert.deepEqual(migrated.inboxBoard,{items:['fixture']});
-  assert.equal(migrated.readingProgress['旧书.epub'].updatedAt,12);
+  await until(()=>readingRecord(desktop,'旧书.epub')?.updatedAt===12 && !pluginJson('local-state').readingProgress?.['旧书.epub'],'legacy ledger');
   assert.equal(pluginJson('private-sync-state').version,1);
   assert.ok(existsSync(desktop.path(`${pluginDir}/diagnostic-logs.json`)));
   for(const name of ['inbox-board','ai-bridge-seq']) assert.ok(!existsSync(desktop.path(`${pluginDir}/${name}.json`)));
@@ -501,24 +501,36 @@ try {
       app.workspace.trigger('file-menu',{addItem(fn){fn(menu);return this},addSeparator(){return this},setSectionSubmenu(){return this}},app.vault.getFileByPath('独立航海.epub'),'file-explorer');
       window.openLooseBook();delete window.openLooseBook;return true})()`);
     await chapter('海岸');assert.equal(await evaluate('app.workspace.activeLeaf.getViewState().state.card'),'');
+    await evaluate(`(()=>{const view=app.workspace.activeLeaf.view;view.clock.since=Date.now()-60000;view.clock.activeUntil=Date.now();view.tick(true)})()`);
+    await until(()=>readingRecord(desktop,'独立航海.epub')?.minutes===1,'standalone EPUB minute');
     await button('收录到书架');await wait(`!!${q('.tc-reader:not(.is-standalone)')}`,'standalone EPUB collected');
     assert.ok(readFileSync(desktop.path('书库/《独立航海》.md'),'utf8').includes('[[独立航海.epub]]'));
+    assert.equal(readingRecord(desktop,'独立航海.epub').minutes,1);assert.equal(readingRecord(desktop,'独立航海.epub').card,'书库/《独立航海》.md');
     await close();
   });
-  await run('active-minute-persists-to-card-and-banner',async()=>{
+  await run('active-minute-persists-privately-and-shows-on-banner',async()=>{
     await open('群岛');await chapter('海岸');
     await wait(`!document.hidden && app.workspace.activeLeaf.getViewState().state?.card==='群岛.md'`,'active reading pane');
     const point=await evaluate(`(()=>{const b=${q('.tc-reader button[aria-label="进度"]')}.getBoundingClientRect();return {x:b.x+b.width/2,y:b.y+b.height/2}})()`);
     for(const type of ['mousePressed','mouseReleased']) await send('Input.dispatchMouseEvent',{type,...point,button:'left',clickCount:1});
     await wait(`!!${q('.tc-reader-stats')}?.getClientRects().length`,'visible reading time');
-    const minutes=()=>Number(readFileSync(desktop.path('群岛.md'),'utf8').match(/^reading_minutes:\s*(\d+)/m)?.[1]??0);
+    const minutes=()=>readingRecord(desktop,'assets/islands.epub')?.minutes??0;
     const initial=minutes();
     await until(()=>minutes()===initial+1,'first active minute persisted',71000);
+    assert.equal(readFileSync(desktop.path('群岛.md'),'utf8'),card('assets/islands.epub'));
     const label=`${initial+1} 分钟`;
     await wait(`${q('.tc-reader-stats')}.textContent.includes('${label}')`,'live elapsed time');
     await close();
     await evaluate(`app.workspace.getLeaf('tab').openFile(app.vault.getFileByPath('群岛.md'))`);
     await wait(`${q('.workspace-leaf.mod-active .tc-book-stats')}?.textContent.includes('已读 ${label}')`,'card reads elapsed time');
+  });
+  await run('ledger-reading-mode-shows-clickable-table-without-json',async()=>{
+    await evaluate(`app.workspace.getLeaf('tab').openFile(app.vault.getFileByPath('私人笔记/阅读记录.md'),{state:{mode:'preview'}})`);
+    const table='.workspace-leaf.mod-active .markdown-preview-view table';
+    await wait(`${q(table)}?.innerText.includes('累计时长') && ${q(table)}?.innerText.includes('群岛')`,'rendered reading table');
+    assert.doesNotMatch(await evaluate(`${q(table)}.closest('.markdown-preview-view').innerText`),/reading-ledger-data|spineIndex|updatedAt/);
+    await evaluate(`[...${q(table)}.querySelectorAll('a.internal-link')].find(a=>a.textContent==='群岛').click()`);
+    await wait(`app.workspace.getActiveFile()?.path==='群岛.md'`,'open linked card');
   });
   assert.deepEqual(desktop.consoleMessages,[]);
 } catch (error) { report.error(error); }

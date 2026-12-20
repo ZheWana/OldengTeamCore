@@ -2,6 +2,7 @@ import { FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER } from "./constants";
 import { parseFileAuthorRegistry } from "./file-authors";
 import { parseAssetManifest } from "./manifest";
 import { maskMarkdownCode } from "./markdown-code";
+import { hasPersonalReading } from "./reading-markdown";
 import { parseSharedPluginState, SHARED_PLUGIN_STATE_PATH } from "./shared-plugins";
 import type { TeamCoreSettings } from "./types";
 import { collectPrivateAttachmentReferences, isAssetPath, isConfigPath, isImageAttachmentPath, normalizeVaultPath, type BinaryVault } from "./vault";
@@ -19,6 +20,7 @@ const MIN_SECRET_SCAN_LENGTH = 8;
 export type SyncGuardViolationKind =
   | "corrupted-meta"
   | "private-link"
+  | "private-reading"
   | "leaked-secret"
   | "oversized-binary"
   | "junk-file"
@@ -88,6 +90,11 @@ export async function validatePublicChangesBeforeCommit(
       continue;
     }
 
+    const markdown = /\.md$/i.test(rawPath);
+    const note = decoder.decode(await vault.read(rawPath));
+    if (note && hasPersonalReading(note)) {
+      violations.push({kind:"private-reading",path:rawPath,message:`公共笔记包含个人阅读记录（${rawPath}），请将记录移回私人笔记。`});
+    }
     if (rawPath.startsWith(".team/")) continue;
 
     // 2. Reject obvious temporary/build junk & oversized binaries outside shared plugin dirs
@@ -122,8 +129,9 @@ export async function validatePublicChangesBeforeCommit(
     }
 
     // 3. Scan text files for leaked credentials & cross-zone private links
-    if (TEXT_SCAN_EXTENSIONS.test(rawPath) && info.size <= MAX_TEXT_SCAN_BYTES && !isConfigPath(rawPath, configDir)) {
-      const text = decoder.decode(await vault.read(rawPath));
+    if (TEXT_SCAN_EXTENSIONS.test(rawPath) && (markdown || info.size <= MAX_TEXT_SCAN_BYTES) && !isConfigPath(rawPath, configDir)) {
+      const text = note;
+      if (info.size > MAX_TEXT_SCAN_BYTES) continue;
       if (CONFIG_BUNDLE_PATTERN.test(text) || secrets.some((secret) => text.includes(secret))) {
         violations.push({
           kind: "leaked-secret",

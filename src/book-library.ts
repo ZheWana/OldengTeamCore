@@ -13,6 +13,7 @@ import { removeBook } from "./book-removal";
 import { requestConfirmation } from "./confirm";
 import { pastedImageTargetPath, createVaultAdapter, isImageAttachmentPath, isManagedPath, isPrivatePath, normalizeVaultPath, VAULT_TRANSFER_CHUNK_SIZE } from "./vault";
 import type { ReadingState } from "./reading-state";
+import { readingKeys } from "./reading-markdown";
 import type { ExternalBook } from "./external-pdf";
 
 export interface BookInput {
@@ -219,12 +220,16 @@ export class BookLibrary {
   async bind(path: string, file: File, expected: string | undefined): Promise<void> {
     await validateFile(file, "ebook");
     const note = this.card(path);
+    if (expected && isPrivatePath(path)) await this.reading.markdown?.migrate(expected,path);
     const asset = await importAsset(this.app.vault, file,path);
     if (this.card(path) !== note) throw new Error("书籍卡已移动，请重试");
     await this.app.fileManager.processFrontMatter(note, (fm: Record<string, unknown>) => {
       const current = bookAsset(fm.ebook, path, "ebook", (target) => this.app.metadataCache.getFirstLinkpathDest(target, path)?.path);
       if (fm.type !== "book" || current !== expected || (fm.ebook && !current)) throw new Error("书籍卡已变更，请检查电子书属性");
       fm.ebook = `[[${asset}]]`;
+      if (expected !== asset && isPrivatePath(path)) {
+        if (readingKeys.some(key=>key in fm)) throw new Error("旧阅读记录尚未迁移，请先核对书卡");
+      }
     });
     if (expected && expected!==asset) {
       this.recent.invalidate(expected);
@@ -261,6 +266,7 @@ export class BookLibrary {
     })) throw new Error(conflict);
     const dest = notePath(vault,dir,file.basename,!share);
     const original = this.annotations.book(path);
+    if (original) await this.reading.markdown?.migrate(original.ebook,path);
     const privateNotes=original ? this.annotations.privateReferences(original) : [];
     if (share) {
       const content = await vault.read(file);
@@ -281,7 +287,7 @@ export class BookLibrary {
       this.recent.invalidate(before);
       this.recent.invalidate(after);
       for (const listener of this.moveListeners) listener(original, moved);
-      if (before!==after) await this.reading.relocate(before,after,await vault.adapter.exists(before));
+      if (!this.reading.markdown && before!==after) await this.reading.relocate(before,after,await vault.adapter.exists(before));
       await this.annotations.retargetPrivate(privateNotes,path,dest);
     }
     return dest;
@@ -313,21 +319,24 @@ export class BookLibrary {
     return targetBook;
   }
 
-  readingMinutes(path: string): number {
+  readingMinutes(path: string, standalone?:string): number {
+    if (!path && standalone) return this.reading.markdown?.minutes(standalone) ?? 0;
     const file = path && this.app.vault.getFileByPath(path);
-    return file ? readMinutes(this.app.metadataCache.getFileCache(file)?.frontmatter?.reading_minutes) : 0;
+    if (!file) return 0;
+    const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
+    const ebook = parseBookCard(path,fm,(target,source)=>this.app.metadataCache.getFirstLinkpathDest(target,source)?.path)?.ebook;
+    return Math.max(isPrivatePath(path) ? readMinutes(fm?.reading_minutes) : 0, ebook ? this.reading.markdown?.minutes(ebook) ?? 0 : 0);
   }
 
   async addReadingMinutes(path: string, ebook: string, minutes: number): Promise<number> {
-    const file = this.card(path);
-    let updated = 0;
-    await this.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
-      const card = parseBookCard(path, fm, (target, source) => this.app.metadataCache.getFirstLinkpathDest(target, source)?.path);
-      if (!card || card.ebook !== ebook) throw new Error("电子书绑定已变更");
-      updated = readMinutes(fm.reading_minutes) + minutes;
-      fm.reading_minutes = updated;
-    });
-    return updated;
+    if (!this.reading.markdown || !isReaderBook(ebook,this.app.vault.configDir)) throw new Error("无效的库内电子书");
+    if (path) {
+      const file = this.card(path);
+      const card = parseBookCard(path,this.app.metadataCache.getFileCache(file)?.frontmatter,(target,source)=>this.app.metadataCache.getFirstLinkpathDest(target,source)?.path);
+      if (card?.ebook !== ebook) throw new Error("电子书绑定已变更");
+    }
+    await this.reading.markdown.save(ebook,path,undefined,minutes);
+    return this.reading.markdown.minutes(ebook);
   }
 
   private card(path: string): TFile {

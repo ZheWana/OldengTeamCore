@@ -12,6 +12,18 @@ npm run docs:check
 
 Use `npm run dev` for a development bundle with an inline source map. Install the generated `dist/main.js`, `dist/manifest.json`, and `dist/styles.css` in a test Vault.
 
+## Sync regression tests
+
+Install Git with `git http-backend` available on `PATH`. The tests create disposable Vaults, a bare repository and loopback servers. They need no personal Vault, remote account or phone.
+
+- `npm test` includes the 300-file recovery scenario, selected process kills and four 32-step chaos plans. Each fixed plan runs three times and must produce the same logical observations.
+- Before a sync release, also run `npm run test:nightly`. It expands the crash points, exercises 500 mixed changes and 562 deletions (about 55 MB), and runs 32 plans of 40 steps each.
+- To replay a failure, save the JSON following `TC_SYNC_TRACE=` to a file outside the repository. Pass its contents as `TC_SYNC_TRACE` to `npx vitest run tests/sync-chaos.test.ts`. Unset the variable before running the full suite: trace mode replaces generated cases. To repeat a fixed seed instead, use the exact test name shown by Vitest with `-t` and the original mode.
+- To shrink a failing trace, set `TC_SYNC_SHRINK=1` alongside `TC_SYNC_TRACE` and run `npx vitest run tests/sync-chaos.test.ts --reporter=verbose --silent=false` so the reporter prints the result. The reducer removes chunks and then single steps, retaining only runs that hit the original failure. Replay the JSON after `TC_SYNC_MIN=` with shrinking disabled. Keep each action's `step` intact: it determines the original timestamp and payload.
+- Each v2 plan starts with both transports available. It exercises the same paths across devices and generations, then interleaves an incident with other actions. After two joint rounds, verify both disks and indexes. The third round must leave the Git tip, DAV index and publication counts unchanged.
+
+Use `tests/sync-lab` to inject faults at I/O boundaries and verify the actual disk or remote bytes. Use an IPC cut for process death; a rejected promise exercises normal error handling and rollback instead.
+
 ## Pull requests
 
 - Keep changes focused and cross-platform. Runtime code must not depend on Node.js, Electron, or a system Git executable.

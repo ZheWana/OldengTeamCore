@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { timedBook,verifyReopen } from './e2e/book-speed.mjs';
 import { createHash } from 'node:crypto';
+import { readingRecord } from './e2e/reading-record.mjs';
 import { existsSync, readFileSync, writeFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createServer } from 'node:http';
@@ -78,7 +79,7 @@ try {
     const error=await evaluate(`(()=>{const t=${line('The tide')},r=document.createRange();r.selectNodeContents(t);const a=r.getBoundingClientRect(),b=${q('.tc-pdf-mark.tc-ink-green')}.getBoundingClientRect();return Math.max(...['left','top','right','bottom'].map(k=>Math.abs(a[k]-b[k])))})()`);
     assert.ok(error<3,`text mark offset ${error}px`);return error;
   };
-  const progress=()=>JSON.parse(read(`${pluginDir}/local-state.json`)).readingProgress?.[asset];
+  const progress=()=>readingRecord(desktop,asset);
   await run('lazy-download-range-reader-and-outline',async()=>{
     await evaluate('app.workspace.leftSplit.collapse();app.workspace.rightSplit.collapse()');
     await command('open-bookshelf');const target=`.tc-book[data-path="${card}"] .tc-book-title`;
@@ -272,6 +273,8 @@ try {
     await command('open-pdf-reader');await ready(1);
     assert.equal((await state()).card,'');assert.ok(!exists(newCard));
     assert.ok(await evaluate(`!!${q('.tc-reader.is-standalone')} && !${q('.tc-book-only')}.getClientRects().length`));
+    await evaluate(`(()=>{const view=app.workspace.activeLeaf.view;view.clock.since=Date.now()-60000;view.clock.activeUntil=Date.now();view.tick(true)})()`);
+    await until(()=>readingRecord(desktop,paper)?.minutes===1,'standalone PDF minute');
     await btn('下一页');await ready(2);
     await btn('关闭阅读');await wait(`!${v}`,'standalone closed');
     await open(paper);await command('open-pdf-reader');await ready(2);
@@ -298,6 +301,7 @@ try {
       assert.ok(!exists(newCard));
       await btn('收录到书架');await wait(`!${q('.tc-reader.is-standalone')} && !!${q('.tc-book-only')}.getClientRects().length`,'full reader');
       assert.ok(read(newCard).includes(`[[${paper}]]`));await ready(2);
+      assert.equal(readingRecord(desktop,paper).minutes,1);assert.equal(readingRecord(desktop,paper).card,newCard);
       report.data.standalone={path:question.path,link,card:(await state()).card};
       await btn('关闭阅读');
     });
@@ -369,7 +373,7 @@ try {
       await until(()=>!existsSync(crop.book.imagePath),'temporary crop removed');
     });
     assert.deepEqual(files(),before);assert.equal(requests.length,requestsBefore);
-    assert.ok(!JSON.stringify(local().readingProgress).includes('external-pdf:'));
+    assert.ok(!JSON.stringify(local().readingProgress??{}).includes('external-pdf:'));
     assert.ok(!read(`${pluginDir}/data.json`).includes(name));
     assert.ok(!await evaluate(`JSON.stringify(app.plugins.plugins['team-core'].books.reading.snapshot()).includes(${JSON.stringify(name)})`));
     await btn('收录到书架');await wait(`!!${q('.tc-reader:not(.is-standalone)')} && ${v}.dataset.source!=='external'`,'collected external PDF');
@@ -377,7 +381,7 @@ try {
     const state=await evaluate('app.workspace.activeLeaf.getViewState().state');
     assert.equal(state.path,`私人笔记/${asset}`);assert.match(state.card,/^私人笔记\/书库\/《临时潮汐/);
     assert.ok(read(state.card).includes(`[[${state.path}]]`));assert.ok(readFileSync(desktop.path(state.path)).equals(pdf));
-    assert.ok(readFileSync(path).equals(pdf));assert.equal(local().readingProgress[state.path].page,3);
+    assert.ok(readFileSync(path).equals(pdf));assert.equal(readingRecord(desktop,state.path,state.card).page,3);
     report.data.external={name,citation,addedFilesBeforeCollect:0,continuedPage:2,collectedPage:3,card:state.card};
     await btn('关闭阅读');await wait(`!${v}`,'collected closed');
     unlinkSync(path);await start();await click('.tc-pdf-resume');

@@ -58,9 +58,14 @@ function sharedSettings(settings: TeamCoreSettings): ImportBundle {
   return { version: IMPORT_VERSION, settings: general };
 }
 
+function encodeBundle(prefix: string, bundle: ImportBundle | PrivateImportBundle): string {
+  // Export strings identify the configuration, not the time it was copied.
+  const payload = compressSync(strToU8(JSON.stringify(bundle)), { mtime: 0 });
+  return `${prefix}${base64UrlEncodeBytes(payload)}`;
+}
+
 export function exportSettings(settings: TeamCoreSettings): string {
-  const payload = compressSync(strToU8(JSON.stringify(sharedSettings(settings))));
-  return `${COMPRESSED_PREFIX}${base64UrlEncodeBytes(payload)}`;
+  return encodeBundle(COMPRESSED_PREFIX, sharedSettings(settings));
 }
 
 interface PrivateImportBundle {
@@ -100,8 +105,7 @@ export function privateSettings(settings: TeamCoreSettings): PrivateImportBundle
 export function exportPrivateSettings(settings: TeamCoreSettings): string {
   assertPrivateStateAvailable(settings.privateSyncState);
   assertPrivateS3Binding(settings, settings.privateSyncState);
-  const payload = compressSync(strToU8(JSON.stringify({ version: 1, usesS3Prefix: true, settings: privateSettings(settings) } satisfies PrivateImportBundle)));
-  return `${PRIVATE_COMPRESSED_PREFIX}${base64UrlEncodeBytes(payload)}`;
+  return encodeBundle(PRIVATE_COMPRESSED_PREFIX, { version: 1, usesS3Prefix: true, settings: privateSettings(settings) });
 }
 
 export function applyFetchedTeamSettings(current: TeamCoreSettings, fetched: TeamCoreSettings): TeamCoreSettings {
@@ -341,10 +345,14 @@ function normalizePrivateSyncState(value: unknown): PrivateSyncState {
   if (input.unavailable || input.version !== 1 || (input.targetId !== undefined && (typeof input.targetId !== "string" || !input.targetId))
     || (input.s3Prefix !== undefined && typeof input.s3Prefix !== "string")
     || (input.baselineEstablished !== undefined && typeof input.baselineEstablished !== "boolean")
+    || (input.readingMigrationPending !== undefined && input.readingMigrationPending !== true)
     || (input.fullScanPending !== undefined && typeof input.fullScanPending !== "boolean")) return unavailablePrivateState();
   let entries: Record<string, PrivateSyncEntry>;
   try { entries = parsePrivateEntries(input.entries); }
   catch { return unavailablePrivateState(); }
+  if (input.readingRetirements!==undefined && (!Array.isArray(input.readingRetirements) || input.readingRetirements.some(item=>
+    !item || typeof item.path!=="string" || !item.path || normalizeVaultPath(item.path)!==item.path || typeof item.ebook!=="string" ||
+    !Number.isSafeInteger(item.minutes) || !Number.isSafeInteger(item.updatedAt)))) return unavailablePrivateState();
   const pendingPaths = Array.isArray(input.pendingPaths)
     ? [...new Set(input.pendingPaths
       .filter((path): path is string => typeof path === "string")
@@ -352,6 +360,8 @@ function normalizePrivateSyncState(value: unknown): PrivateSyncState {
       .filter((path) => path.length > 0 && normalizeVaultPath(path) === path))].sort()
     : [];
   return { version: 1, entries, baselineEstablished: input.baselineEstablished === true, pendingPaths,
+    ...(input.readingRetirements?.length ? {readingRetirements:input.readingRetirements} : {}),
+    ...(input.readingMigrationPending===true ? {readingMigrationPending:true} : {}),
     ...(typeof input.targetId === "string" ? { targetId: input.targetId } : {}),
     ...(typeof input.s3Prefix === "string" ? { s3Prefix: input.s3Prefix } : {}),
     ...(input.fullScanPending === true || (input.pendingPaths !== undefined && (!Array.isArray(input.pendingPaths) || pendingPaths.length !== input.pendingPaths.length))

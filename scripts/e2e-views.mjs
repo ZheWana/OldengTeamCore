@@ -25,6 +25,8 @@ const evidence = (...paths) => () => ({ files: Object.fromEntries(paths.map(path
 try {
   desktop.put('Start.md', '# Views Fixture\n');
   desktop.put(board, boardText);
+  const broken = boardText+'\n%% kanban:settings\n```\n{broken}\n```\n%%\n';
+  desktop.put('Broken.md',broken);
   desktop.put(outline, outlineText);
   desktop.put(emptyOutline, '正文没有标题。\n');
   desktop.put(publicPath, '# Public node\n');
@@ -77,6 +79,17 @@ try {
     await until(() => evaluate(`!document.querySelector('.modal-container')`), 'tools menu closed');
   });
 
+  await report.test('kanban-invalid-footer-reverts-layout-and-allows-source-repair',async()=>{
+    await openNote('Broken.md',null);
+    await click('.workspace-leaf.mod-active .team-core-kanban-collapse-btn');
+    assert.equal(await evaluate(`document.querySelectorAll('.team-core-kanban-lane.is-collapsed').length`),0);
+    await click('.workspace-leaf.mod-active [aria-label="以 Markdown 原文打开"]');
+    await visible('.workspace-leaf.mod-active .markdown-source-view');
+    await evaluate(`new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(null))))`);
+    assert.equal(await evaluate(`app.workspace.activeLeaf.view.getViewType()`),'markdown');
+    assert.equal(read('Broken.md'),broken);
+  },evidence('Broken.md'));
+
   await report.test('kanban-board-list-table-persist', async () => {
     // Board frontmatter can make Obsidian open the Kanban view automatically.
     await openNote(board, null);
@@ -91,6 +104,16 @@ try {
       assert.match(read(board), /## 待办\s+- \[ \] 原始卡片\s+## 完成\s+- \[x\] 保留卡片/);
     }
   }, evidence(board));
+
+  await report.test('kanban-open-mode-round-trip-in-markdown',async()=>{
+    await click('.workspace-leaf.mod-active [aria-label="以 Markdown 原文打开"]');
+    await visible('.workspace-leaf.mod-active .team-core-switch-kanban-action');
+    assert.match(read(board),/"team-core-open-mode":"markdown"/);
+    await openNote('Start.md');await openNote(board);
+    await click('.workspace-leaf.mod-active [aria-label="切换为看板视图"]');
+    await visible('.team-core-kanban-body.mode-board');
+    assert.match(read(board),/"team-core-open-mode":"kanban"/);
+  },evidence(board));
 
   await report.test('kanban-native-card-editor-and-cross-lane-drop', async () => {
     const card = '.team-core-kanban-lane:first-child .team-core-kanban-card';

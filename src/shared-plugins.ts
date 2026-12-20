@@ -205,11 +205,12 @@ export async function readSharedPluginIds(vault: BinaryVault, configDir: string)
 export async function writeSharedPluginIds(vault: BinaryVault, configDir: string, ids: readonly string[]): Promise<boolean> {
   let current = "";
   if (await vault.exists(".gitignore")) current = new TextDecoder().decode(await vault.read(".gitignore"));
-  let next = updateSharedPluginsInGitignore(current, configDir, ids);
-  const lines = next.replace(/\r\n?/g, "\n").split("\n");
+  // The shared block is always last. Appending defaults after it would move
+  // them again on the next sync and create a spurious configuration change.
+  const lines = stripSharedPluginsFromGitignore(current, configDir).split("\n");
   while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
   for (const entry of ["assets/", PRIVATE_PREFIX, TRASH_PREFIX, AGENTS_GUIDE_PATH]) if (!lines.some((line) => line.trim() === entry)) lines.push(entry);
-  next = `${lines.join("\n")}\n`;
+  const next = updateSharedPluginsInGitignore(lines.join("\n"), configDir, ids);
   if (next === current.replace(/\r\n?/g, "\n")) return false;
   const encoded = new TextEncoder().encode(next);
   await vault.write(".gitignore", encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength));

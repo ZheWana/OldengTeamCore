@@ -32,9 +32,12 @@ export abstract class WebDavTransport {
     return headers;
   }
 
-  protected request(method: string, path: string, body?: ArrayBuffer, contentType?: string, extra?: Record<string, string>) {
+  protected async request(method: string, path: string, body?: ArrayBuffer, contentType?: string, extra?: Record<string, string>) {
     this.logger.debug(`${this.label} WebDAV request`, { method, path, size: body?.byteLength });
-    return requestUrl({ url: this.url(path), method, headers: this.headers(contentType, extra), body, throw: false });
+    const response = await requestUrl({ url: this.url(path), method, headers: this.headers(contentType, extra), body, throw: false });
+    const headers = Object.fromEntries(Object.entries(response.headers).map(([name,value]) => [name.toLowerCase(), value]));
+    // Obsidian's text/json getters are lazy; spreading the response can parse binary data.
+    return { status: response.status, headers, arrayBuffer: response.arrayBuffer, get text() { return response.text; } };
   }
 
   protected stream(path: string, hash: string, size: number, mime: string, source: ChunkUploadSource): Promise<void> {

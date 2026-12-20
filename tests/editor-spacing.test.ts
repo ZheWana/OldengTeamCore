@@ -1,5 +1,5 @@
 import { parseHTML } from "linkedom";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { exportPrivateSettings, exportSettings, importPrivateSettings, importSettings, mergeSettings } from "../src/config";
 import { applyParagraphSpacing } from "../src/editor-spacing";
 
@@ -18,6 +18,17 @@ it("excludes spacing from team and private transfers and retains the receiving p
   expect(exportPrivateSettings(local)).toBe(exportPrivateSettings(other));
   expect(importSettings(exportSettings(other),local).editorParagraphSpacing).toBe("relaxed");
   expect(importPrivateSettings(exportPrivateSettings(other),local).editorParagraphSpacing).toBe("relaxed");
+});
+
+it("keeps both settings exports byte-identical across a timestamp boundary", () => {
+  const settings = mergeSettings({});
+  vi.useFakeTimers({toFake:["Date"]});
+  try {
+    vi.setSystemTime(1700000000999);
+    const before = [exportSettings(settings), exportPrivateSettings(settings)];
+    vi.setSystemTime(1700000001000);
+    expect([exportSettings(settings), exportPrivateSettings(settings)]).toEqual(before);
+  } finally { vi.useRealTimers(); }
 });
 
 it("switches spacing exclusively and restores existing body classes on unload", () => {

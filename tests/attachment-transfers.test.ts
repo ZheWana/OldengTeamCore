@@ -1,9 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import { TransferPool, TransferCancelled, YieldTransfer, type Attempt, type Priority } from "../src/attachment-transfer-machine";
-import { S3HttpError } from "../src/s3";
+import { S3HttpError,S3Transport } from "../src/s3";
 import { AttachmentTransfers } from "../src/attachment-transfers";
 import { DEFAULT_SETTINGS } from "../src/types";
 import { ObjectVersionChanged, readRanges } from "../src/transfer-range";
+import * as obsidian from "obsidian";
+import { createAttachmentStore } from "../src/attachment-store";
+import { sha256Hex } from "../src/crypto";
+import { logger,settings,encode } from "./sync-fixtures";
+import { createEmptyManifest } from "../src/manifest";
+import { pair } from "./device-pair";
 
 function gate() {
   let open!: () => void;
@@ -16,6 +22,21 @@ function get(key: string, run: (attempt: Attempt) => Promise<object>, priority: 
 }
 
 describe("shared range reader", () => {
+  it("uses mixed-case WebDAV length, range and version headers without decoding binary bodies",async()=>{
+    const bytes=encode("abc"),hash=await sha256Hex(bytes);
+    const response={status:200,headers:{"Content-Length":"3","Content-Range":"bytes 0-2/3",ETag:'"one"'},arrayBuffer:bytes,
+      get text():string {throw Error("binary text access");},get json(){throw Error("binary JSON access");}};
+    const request=vi.spyOn(obsidian,"requestUrl").mockResolvedValueOnce(response)
+      .mockResolvedValueOnce(Object.create(response,{status:{value:206}}));
+    try{
+      const store=createAttachmentStore(settings({attachmentStorageProvider:"webdav",attachmentWebdavUrl:"https://example.test/"}),logger);
+      await store.ensureUploaded(hash,bytes,"application/octet-stream");
+      const sink=vi.fn(async()=>{});
+      await store.downloadInChunks(hash,3,sink);
+      expect(sink).toHaveBeenCalledWith(bytes,0,3,'"one"');
+      expect(request.mock.calls.map(([arg])=>typeof arg==="string"?"GET":arg.method)).toEqual(["HEAD","GET"]);
+    }finally{request.mockRestore();}
+  });
   it.each([
     ["bytes 0-1/4", 2], ["bytes 2-3/5", 2], ["bytes 2-3/4", 1], ["bytes 2-3/*", 2]
   ] as const)("rejects inconsistent suffix %s (%i bytes) before delivery", async (range, length) => {
@@ -41,6 +62,40 @@ describe("shared range reader", () => {
 });
 
 describe("public attachment transfer leases", () => {
+  it.each([undefined,"10","11","120"])("uses real import backoff or exits a long server cooldown (%s)",async retryAfter=>{
+    const {a}=await pair(false);
+    const data=encode("abc"),sha256=await sha256Hex(data),path=`assets/tc-sha256-${sha256}.bin`;
+    const after=createEmptyManifest();
+    after.files[path]={sha256,size:3,mime:"application/octet-stream",uploadedBy:"other",uploadedAt:"2026-01-01T00:00:00Z"};
+    const error=new S3HttpError("GET",path,503,"Unavailable",undefined,retryAfter);
+    const times:number[]=[];
+    const download=vi.spyOn(S3Transport.prototype,"download").mockImplementation(async()=>{
+      if(times.push(Date.now())<=2)throw error;
+      return data;
+    });
+    vi.useFakeTimers({toFake:["Date","setTimeout","clearTimeout"]});
+    const timers=[gate(),gate()];
+    const schedule=window.setTimeout;
+    const spy=vi.spyOn(window as Window,"setTimeout").mockImplementation((fn,ms,...args)=>{
+      const id=schedule(fn,ms,...args);
+      timers[spy.mock.calls.length-1]?.open();
+      return id;
+    });
+    try {
+      const run=a.sync["materializeRemoteAttachments"](createEmptyManifest(),after,{deferRetryableFailures:true});
+      if(Number(retryAfter)>10){
+        await expect(run).rejects.toBe(error);expect(times).toHaveLength(1);
+      }else{
+        for(const timer of timers){
+          await timer.wait;
+          await vi.advanceTimersToNextTimerAsync();
+        }
+        await run;
+        expect(times.map(t=>t-times[0])).toEqual(retryAfter==="10"?[0,10000,20000]:[0,1000,4000]);
+        await a.check(path,"abc");
+      }
+    }finally{spy.mockRestore();vi.useRealTimers();download.mockRestore();}
+  });
   it("shares 20 requests, releases a cancelled reader and allows a transaction to install before the queue opens", async () => {
     const network = gate(), queue = gate(), pool = new TransferPool();
     const dispose = vi.fn(async () => undefined);
@@ -114,15 +169,28 @@ describe("public attachment transfer leases", () => {
     expect(deferred).toHaveBeenCalledTimes(1);
   });
 
+  it("rejects old upload and download producers before they can enter a new pool",async()=>{
+    const settings={...DEFAULT_SETTINGS,s3Bucket:"one"};
+    const transfers=new AttachmentTransfers(()=>settings);
+    const epoch=transfers.refresh();
+    const send=vi.fn(),download=vi.fn(),deliver=vi.fn();
+    settings.s3Bucket="two";
+    await expect(transfers.upload(epoch,"a",1,send)).rejects.toBeInstanceOf(TransferCancelled);
+    await expect(transfers.download(epoch,{} as never,"root",{download} as never,{sha256:"a",size:1} as never,0,undefined,deliver)).rejects.toBeInstanceOf(TransferCancelled);
+    expect(send).not.toHaveBeenCalled();
+    expect(download).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
   it("observes Retry-After across objects without sleeping in a locked transaction", async () => {
     const settings = { ...DEFAULT_SETTINGS, s3Bucket: "one" };
     const transfers = new AttachmentTransfers(() => settings);
-    await expect(transfers.upload("a", 1, async () => { throw new S3HttpError("PUT", "a", 429, undefined, undefined, "30"); })).rejects.toThrow("429");
+    await expect(transfers.upload(transfers.refresh(), "a", 1, async () => { throw new S3HttpError("PUT", "a", 429, undefined, undefined, "30"); })).rejects.toThrow("429");
     const another = vi.fn(async () => undefined);
-    await expect(transfers.upload("b", 1, another)).rejects.toThrow("RetryLater");
+    await expect(transfers.upload(transfers.refresh(), "b", 1, another)).rejects.toThrow("RetryLater");
     expect(another).not.toHaveBeenCalled();
     settings.s3Bucket = "two";
-    await transfers.upload("b", 1, another);
+    await transfers.upload(transfers.refresh(), "b", 1, another);
     expect(another).toHaveBeenCalledOnce();
   });
 
@@ -132,12 +200,12 @@ describe("public attachment transfer leases", () => {
       vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
       const transfers = new AttachmentTransfers(() => DEFAULT_SETTINGS);
       const unavailable = new S3HttpError("GET", "a", 503, undefined, undefined, "Thu, 01 Jan 2026 00:00:05 GMT");
-      await expect(transfers.upload("a", 1, async () => { throw unavailable; })).rejects.toBe(unavailable);
+      await expect(transfers.upload(transfers.refresh(), "a", 1, async () => { throw unavailable; })).rejects.toBe(unavailable);
       const send = vi.fn(async () => undefined);
       vi.advanceTimersByTime(4999);
-      await expect(transfers.upload("b", 1, send)).rejects.toThrow("RetryLater");
+      await expect(transfers.upload(transfers.refresh(), "b", 1, send)).rejects.toThrow("RetryLater");
       vi.advanceTimersByTime(1);
-      await transfers.upload("b", 1, send);
+      await transfers.upload(transfers.refresh(), "b", 1, send);
       expect(send).toHaveBeenCalledOnce();
     } finally { vi.useRealTimers(); }
   });

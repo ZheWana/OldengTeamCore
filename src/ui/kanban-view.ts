@@ -1,5 +1,6 @@
 import { FuzzySuggestModal, MarkdownRenderer, Menu, Modal, Notice, Platform, Scope, TFile, TextFileView, WorkspaceLeaf, setIcon, setTooltip, type App, type FuzzyMatch } from "obsidian";
 import { focusedLane, moveMobileCard } from "../mobile-board";
+import { setBoardLayout, setBoardOpenMode } from "../kanban-settings";
 import { PRIVATE_FOLDER } from "../constants";
 import { linkedBookProgress, parseBookCard } from "../book-index";
 import type { ReadingState } from "../reading-state";
@@ -414,7 +415,12 @@ export class TeamCoreKanbanView extends TextFileView {
   private pendingExternalData: string | null = null;
 
   getViewData(): string {
-    return serializeKanbanMarkdown(this.board);
+    return this.data;
+  }
+
+  async openAsMarkdown():Promise<void> {
+    this.data = setBoardOpenMode(this.data,"markdown");
+    await this.save();
   }
 
   setViewData(data: string, clear: boolean): void {
@@ -425,6 +431,7 @@ export class TeamCoreKanbanView extends TextFileView {
       this.pendingExternalData = data;
       return;
     }
+    this.data = data;
     this.board = parseKanbanMarkdown(data);
     this.updateModeActionIcon();
     this.renderBoard();
@@ -435,10 +442,15 @@ export class TeamCoreKanbanView extends TextFileView {
     this.board = parseKanbanMarkdown("");
   }
 
-  private commitBoardChange(): void {
+  private commitBoardChange(layoutOnly = false): void {
     if (Platform.isMobile && this.selectedLane && this.board.lanes.includes(this.selectedLane)) this.rememberLane(this.selectedLane);
-    this.data = serializeKanbanMarkdown(this.board);
-    this.requestSave();
+    try {
+      this.data = layoutOnly ? setBoardLayout(this.data,this.board) : serializeKanbanMarkdown(this.board);
+      this.requestSave();
+    } catch {
+      this.board = parseKanbanMarkdown(this.data);
+      new Notice("未保存本次修改，请打开 Markdown 原文检查文末的看板设置。");
+    }
     this.updateModeActionIcon();
     this.renderBoard();
   }
@@ -610,7 +622,7 @@ export class TeamCoreKanbanView extends TextFileView {
       setIcon(collapseBtn, lane.collapsed ? "chevron-right" : "chevron-down");
       collapseBtn.addEventListener("click", () => {
         lane.collapsed = !lane.collapsed;
-        this.commitBoardChange();
+        this.commitBoardChange(true);
       });
       if (single) collapseBtn.remove();
       if (isBoard) this.addLaneColorPicker(titleGroup, laneEl, lane, accent);
@@ -838,7 +850,7 @@ export class TeamCoreKanbanView extends TextFileView {
       else picker.hidePopover();
       if (lane.color === color) return;
       lane.color = color;
-      this.commitBoardChange();
+      this.commitBoardChange(true);
     };
     const swatches = picker.createDiv({ cls: "team-core-kanban-swatches" });
     for (const color of LANE_ACCENTS) {
@@ -882,7 +894,7 @@ export class TeamCoreKanbanView extends TextFileView {
       event.stopPropagation();
       if (lane.width === undefined) return;
       lane.width = undefined;
-      this.commitBoardChange();
+      this.commitBoardChange(true);
     });
 
     resizer.addEventListener("pointerdown", (event) => {
@@ -910,10 +922,10 @@ export class TeamCoreKanbanView extends TextFileView {
         try {
           if (resizer.hasPointerCapture(endEvent.pointerId)) resizer.releasePointerCapture(endEvent.pointerId);
         } catch { /* ignore */ }
-        if (Math.abs(latestWidth - startWidth) >= 2) {
+        if (endEvent.type !== "pointercancel" && Math.abs(latestWidth - startWidth) >= 2) {
           lane.width = latestWidth;
-          this.commitBoardChange();
-        }
+          this.commitBoardChange(true);
+        } else this.renderBoard();
       };
 
       resizer.addEventListener("pointermove", onMove);
@@ -1477,7 +1489,7 @@ export class TeamCoreKanbanView extends TextFileView {
     if (lane.width !== undefined) {
       menu.addItem((mi) => mi.setTitle("恢复自适应列宽").setIcon("maximize-2").onClick(() => {
         lane.width = undefined;
-        this.commitBoardChange();
+        this.commitBoardChange(true);
       }));
     }
     menu.addSeparator();

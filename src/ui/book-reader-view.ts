@@ -44,15 +44,15 @@ export async function openBookReader(app: App, book: AnnotationBook, note?: Anno
     const state = leaf.getViewState().state;
     return state?.path === book.ebook && state.card === book.path;
   });
+  const path=book.ebook;
+  if (path!==normalizeVaultPath(path) || path.startsWith(".") || !/\.(pdf|epub)$/i.test(path)) return;
+  const pending=existing ? undefined : {path,stat:app.vault.adapter.stat(path).catch(()=>null)};
   const leaf = existing ?? app.workspace.getLeaf("tab");
   if (existing) {
     await app.workspace.revealLeaf(leaf);
     app.workspace.setActiveLeaf(leaf,{focus:!Platform.isAndroidApp});
   }
-  else {
-    const path=book.ebook;
-    if (path!==normalizeVaultPath(path) || path.startsWith(".") || !/\.(pdf|epub)$/i.test(path)) return;
-    const pending={path,stat:app.vault.adapter.stat(path).catch(()=>null)};
+  else if (pending) {
     openingFiles.set(leaf,pending);
     try { await leaf.setViewState({type:READER_VIEW_TYPE,active:true,state:{path,title:book.title,card:book.path}}); }
     finally { if (openingFiles.get(leaf)===pending) openingFiles.delete(leaf); }
@@ -165,6 +165,8 @@ export class BookReaderView extends ItemView {
     const pendingStat=externalPath ? undefined : opening?.path===path ? opening.stat : adapter.stat(path);
     void this.flush();
     this.tick(false, true);
+    // Queue behind the previous book's flush, but overlap ledger I/O with leaf setup.
+    const migrated=externalPath ? undefined : this.local.markdown?.migrate(path,typeof card==="string" ? card : "").catch(saveError);
     this.clock = new ActiveReading();
     this.jumps = new ReaderJumps();
     this.labels.clear();
@@ -183,7 +185,7 @@ export class BookReaderView extends ItemView {
     this.contentEl.toggleClass("is-pdf",/\.pdf$/i.test(path));
     this.applyLayout();
     this.card = typeof card === "string" ? card : "";
-    this.elapsed = this.library.readingMinutes(this.card);
+    this.elapsed = 0;
     this.title = paper?.title ?? (typeof title === "string" ? title : "");
     this.contentEl.toggleClass("is-standalone", !!paper);
     this.contentEl.toggleClass("is-external", !!externalPath);
@@ -220,6 +222,9 @@ export class BookReaderView extends ItemView {
       }
       if (stat?.type !== "file") throw new Error("未找到电子书文件");
       if (generation !== this.generation) return;
+      await migrated;
+      if (generation !== this.generation) return;
+      this.elapsed = this.library.readingMinutes(this.card,path);
       const lease=this.lease=this.library.recent.acquire(path,stat);
       const {entry}=lease;
       this.viewport.dataset.cache=lease.hit ? "hit" : "miss";
@@ -277,8 +282,8 @@ export class BookReaderView extends ItemView {
         const source=this.external.source;
         const book=await this.library.collectExternalBook(this.title,source);
         if (this.closed || this.external?.source!==source) return;
-        if (this.pdf && this.pdfReady) await this.local.savePdf(book.ebook,this.pdf.page,this.pdf.ratio,this.pdf.count);
-        else if (this.current && this.book) await this.local.save(book.ebook,this.current.spineIndex,this.ratio,this.book.spine.length);
+        if (this.pdf && this.pdfReady) await this.local.savePdf(book.ebook,this.pdf.page,this.pdf.ratio,this.pdf.count,book.path);
+        else if (this.current && this.book) await this.local.save(book.ebook,this.current.spineIndex,this.ratio,this.book.spine.length,book.path);
         else return;
         if (this.closed || this.external?.source!==source) return;
         await this.loadBook({path:book.ebook,title:book.title,card:book.path},true);
@@ -287,6 +292,7 @@ export class BookReaderView extends ItemView {
         return;
       }
       const book = await this.library.collectBook(this.path);
+      await this.local.markdown?.relocate(book.ebook,book.ebook,book.path,true);
       if (this.closed || generation !== this.generation) return;
       this.card = book.path;
       this.title = book.title;
@@ -586,13 +592,13 @@ export class BookReaderView extends ItemView {
     const visible = !stop && !this.closed && !this.contentEl.ownerDocument.hidden && !!(this.current || this.pdfReady) &&
       this.app.workspace.getActiveViewOfType(BookReaderView) === this;
     const delta = this.clock.sample(Date.now(),visible,interaction);
-    if (!delta || !this.card) return;
+    if (!delta || this.external || !this.path) return;
     const clock = this.clock;
     void this.library.addReadingMinutes(this.card,this.path,delta).then(value=>{
       if (clock !== this.clock) return;
       this.elapsed = value;
       this.minutes.setText(durationLabel(value));
-    }).catch(()=>new Notice("无法更新书卡阅读时长"));
+    }).catch(()=>new Notice("无法更新阅读时长"));
   }
 
   private closeTools(): void {
@@ -610,7 +616,7 @@ export class BookReaderView extends ItemView {
     panel.hidden = false;
     if (panel === this.toc && this.search?.outline.hidden) panel.querySelector<HTMLButtonElement>(".tc-book-tabs button")?.click();
     if (panel === this.progress) {
-      this.elapsed = this.library.readingMinutes(this.card);
+      this.elapsed = this.library.readingMinutes(this.card,this.path);
       this.minutes.setText(durationLabel(this.elapsed));
       this.count.setText(`${this.annotations.noteCount} 条`);
       this.update();
@@ -1016,12 +1022,12 @@ export class BookReaderView extends ItemView {
     if (this.pdf && this.pdfReady) {
       if (!force && saved?.page === this.pdf.page && saved.pageCount === this.pdf.count && Math.abs(saved.ratio-this.pdf.ratio)<0.0001) return;
       if (this.external) return this.local.saveExternal(this.external.path,this.pdf.page,this.pdf.ratio,this.pdf.count).catch(saveError);
-      return this.local.savePdf(this.path,this.pdf.page,this.pdf.ratio,this.pdf.count).catch(saveError);
+      return this.local.savePdf(this.path,this.pdf.page,this.pdf.ratio,this.pdf.count,this.card).catch(saveError);
     }
     if (!this.current) return;
     if (!force && saved?.spineIndex === this.current.spineIndex && saved.spineCount === this.book?.spine.length && Math.abs(saved.ratio-this.ratio)<0.0001) return;
     if (this.external) return this.local.saveExternal(this.external.path,this.current.spineIndex,this.ratio,this.book!.spine.length).catch(saveError);
-    await this.local.save(this.path, this.current.spineIndex, this.ratio, this.book?.spine.length).catch(saveError);
+    await this.local.save(this.path, this.current.spineIndex, this.ratio, this.book?.spine.length,this.card).catch(saveError);
   }
 
   locate(range: ReadingRange): Range | undefined { return this.current?.locate(range); }
