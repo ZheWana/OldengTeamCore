@@ -24,6 +24,14 @@
   width: 100%;
 }
 
+@media (max-width: 768px) {
+  .vp-doc table {
+    display: block;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+}
+
 .vp-doc th,
 .vp-doc td {
   vertical-align: top;
