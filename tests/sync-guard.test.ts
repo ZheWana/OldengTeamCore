@@ -33,7 +33,7 @@ function createMemoryVault(entries: Record<string, string | Uint8Array>): Binary
 }
 
 describe("Pre-Sync hard guardrails", () => {
-  it.each(["---\ntype: reading-ledger\n---\n","<!-- team-core:reading-ledger-data:v1\n{}\n-->"])("blocks even incomplete ledger markers across public roots: %#",async text=>{
+  it.each(["---\ntype: reading-ledger\n---\n","<!-- team-core:reading-ledger-data:v1\n{}\n-->","```team-core-reading\n{", "~~~ TEAM-CORE-READING\r\n{}", "team-core-reading\n{}"])("blocks even incomplete ledger markers across public roots: %#",async text=>{
     const paths=["普通.md",".team/阅读记录.md",".obsidian/plugins/calendar/ledger.MD","assets/阅读记录.md"];
     const vault=createMemoryVault(Object.fromEntries(paths.map(path=>[path,text])));
     expect((await validatePublicChangesBeforeCommit(vault,paths,DEFAULT_SETTINGS,".obsidian")).map(i=>[i.path,i.kind])).toEqual(paths.map(path=>[path,"private-reading"]));

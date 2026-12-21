@@ -3186,6 +3186,102 @@ button.team-core-om-hud-min-btn:hover {
   background: var(--background-primary);
 }
 .tc-book-banner .tc-book-stats { color: var(--text-muted); margin-inline-end: auto; }
+
+/* Reading ledger: use the note width, including split panes and mobile embeds. */
+.tc-ledger {
+  --icon-size: 15px;
+  --icon-stroke: 1.75px;
+  color: var(--text-normal);
+  font: var(--font-ui-small)/1.5 var(--font-interface);
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+  padding-block: 8px;
+  text-align: start;
+}
+
+.tc-ledger :is(.tc-ledger-header, .tc-ledger-summary, .tc-ledger-details, .tc-ledger-actions, .tc-ledger-status, .tc-ledger-head, .tc-ledger-sort),
+.tc-ledger-summary > span, .tc-ledger-details > span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tc-ledger :is(.tc-ledger-header, .tc-ledger-details, .tc-ledger-summary, .tc-ledger-status) {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  column-gap: 12px;
+}
+
+.tc-ledger-header { margin-bottom: 14px; }
+.tc-ledger-summary { color: var(--text-muted); }
+.tc-ledger-summary > span:first-child { font-weight: var(--font-semibold); color: var(--text-normal); }
+.tc-ledger-summary svg { color: var(--text-accent); }
+.tc-ledger .tc-ledger-sort { background: var(--background-secondary); padding: 3px; border-radius: var(--radius-m); gap: 2px; }
+
+.tc-ledger button {
+  font-size: var(--font-ui-small);
+  font-weight: var(--font-medium);
+  color: var(--text-muted);
+  background: transparent;
+  box-shadow: none;
+  padding: 0 10px;
+  height: 30px;
+  cursor: var(--cursor-link);
+  border-radius: var(--radius-s);
+}
+
+.tc-ledger button:hover { background: var(--background-modifier-hover); color: var(--text-normal); }
+.tc-ledger button[aria-pressed="true"] { color: var(--text-accent); background: var(--background-primary); box-shadow: var(--shadow-s); }
+.tc-ledger-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 285px), 1fr)); gap: 12px; }
+
+.tc-ledger-card, .tc-ledger-message {
+  min-width: 0;
+  padding: 16px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-l);
+}
+
+.tc-ledger-message { color: var(--text-muted); }
+.tc-ledger-card { display: flex; flex-direction: column; }
+.tc-ledger .tc-ledger-head { gap: 9px; margin-bottom: 14px; }
+.tc-ledger-format {
+  font-size: var(--font-ui-smaller);
+  letter-spacing: 0.04em;
+  font-weight: var(--font-semibold);
+  padding: 2px 6px;
+  border-radius: var(--radius-s);
+  color: var(--text-normal);
+  background: rgba(var(--color-green-rgb), 0.15);
+}
+
+.tc-ledger-format.is-pdf { background: rgba(var(--color-orange-rgb), 0.16); }
+.tc-ledger .tc-ledger-title {
+  display: block;
+  min-width: 0;
+  height: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0;
+  color: var(--text-normal);
+  font-size: var(--font-ui-medium);
+  font-weight: var(--font-semibold);
+  line-height: 1.5;
+}
+
+.tc-ledger button.tc-ledger-title:hover { color: var(--text-accent); background: transparent; }
+.tc-ledger-status, .tc-ledger-details { color: var(--text-muted); }
+.tc-ledger-status strong { color: var(--text-accent); font-size: var(--font-ui-medium); }
+.tc-ledger-track { margin-block: 5px 12px; height: 5px; background: var(--background-modifier-border); border-radius: var(--radius-l); overflow: hidden; }
+.tc-ledger-track > div { width: var(--tc-percent); height: 100%; background: var(--interactive-accent); border-radius: inherit; }
+.tc-ledger-details { font-size: var(--font-ui-smaller); margin-bottom: 14px; }
+.tc-ledger :is(.tc-ledger-summary, .tc-ledger-details) svg { display: block; }
+.tc-ledger-actions { margin-top: auto; justify-content: flex-end; }
+.tc-ledger .tc-ledger-resume { background: var(--background-modifier-hover); color: var(--text-accent); gap: 5px; }
+.tc-ledger .tc-ledger-resume:hover { background: var(--interactive-accent); color: var(--text-on-accent); }
+.tc-ledger-resume svg { display: block; }
+.is-mobile .tc-ledger button:not(.tc-ledger-title) { min-height: 36px; width: auto; }
 .tc-reader .tc-thought-tools {
   display: flex;
   flex: none;
@@ -3513,6 +3609,71 @@ button.team-core-om-hud-min-btn:hover {
   -webkit-user-select: text;
   cursor: text;
 }
+.tc-reader-download {
+  display: flex;
+  height: 100%;
+  overflow: auto;
+  cursor: default;
+  padding: 8px;
+  box-sizing: border-box;
+}
+.tc-download-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  margin: auto;
+  padding: clamp(16px, 5cqi, 28px);
+  width: min(100%, 360px);
+  min-width: 0;
+  box-sizing: border-box;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-l);
+  background: var(--background-primary);
+  box-shadow: var(--shadow-s);
+  color: var(--text-normal);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.tc-download-card > span {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: var(--background-modifier-hover);
+  color: var(--text-accent);
+  --icon-size: 24px;
+}
+.tc-download-card strong { font-size: var(--font-ui-medium); line-height: 1.5; }
+.tc-download-card [role=status] { font-size: var(--font-ui-small); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.tc-download-card progress {
+  appearance: none;
+  width: 100%;
+  height: 7px;
+  margin: 4px 0 0;
+  border: none;
+  border-radius: 8px;
+  overflow: hidden;
+  accent-color: var(--interactive-accent);
+}
+.tc-download-card progress[value]::-webkit-progress-bar { background: var(--background-modifier-border); }
+.tc-download-card progress::-webkit-progress-value { background: var(--interactive-accent); border-radius: inherit; }
+.tc-download-card progress[value]::-webkit-progress-value { transition: width 180ms ease-out; }
+.tc-download-card progress:indeterminate::-webkit-progress-bar { background: transparent; }
+.tc-download-card progress:indeterminate {
+  background: linear-gradient(90deg, transparent 30%, var(--interactive-accent) 50%, transparent 70%) var(--background-modifier-border);
+  background-size: 350% 100%;
+  animation: tc-book-connecting 1.45s ease-in-out infinite;
+}
+@keyframes tc-book-connecting { from { background-position: 100% 0; } to { background-position: 0 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .tc-download-card progress[value]::-webkit-progress-value { transition: none; }
+  .tc-download-card progress:indeterminate { animation: none; background-position: center; }
+}
+.tc-reader .tc-download-card button { min-height: 44px; margin-top: 4px; padding-inline: 20px; border: 1px solid var(--background-modifier-border); }
+.tc-reader .tc-download-card button.mod-cta { background: var(--interactive-accent); color: var(--text-on-accent); }
+.tc-reader .tc-download-card button.mod-cta:hover { background: var(--interactive-accent-hover); }
 .tc-reader-viewport article {
   font-family: var(--font-text);
   font-size: var(--tc-reader-size);

@@ -7,7 +7,7 @@ export async function timedBook(evaluate,selector,format) {
     const observer=new MutationObserver(()=>{
       const v=app.workspace.activeLeaf?.view?.contentEl?.querySelector('.tc-reader-viewport');
       if(!v) return;
-      if(v.textContent.includes('正在下载电子书')) download=true;
+      if(v.querySelector('.tc-reader-download')) download=true;
       if(v.dataset.cache && sourceMs===undefined) sourceMs=performance.now()-start;
       if(!v.querySelector('${format==='PDF'?'.tc-pdf-stage canvas':'article[data-spine]'}')) return;
       const ms=performance.now()-start;

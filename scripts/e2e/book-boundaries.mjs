@@ -123,7 +123,7 @@ async function exercise({pdf,locked,zip,epub,id},run) {
     check(lib.reading.get(book.ebook)?.page===page && !lib.reading.get(old.ebook),'progress transfer');
     check(lib.readingMinutes(dest)===minutes,'minutes transfer');
     const record=await adapter.read(recordPath);
-    const rows=JSON.parse(record.split('reading-ledger-data:v1\n')[1].split('\n-->')[0]);
+    const rows=JSON.parse(record.match(/^```team-core-reading\r?\n([\s\S]*?)\r?\n```$/m)[1]);
     check(rows[book.ebook]?.page===page && rows[book.ebook].minutes===minutes && rows[book.ebook].card===dest,'Markdown progress and minutes');
     check(!/^reading_/m.test(await adapter.read(dest)),'card contains personal reading');
     check(!rows[old.ebook],'redundant private record');

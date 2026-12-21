@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { App } from "obsidian";
+import git from "isomorphic-git";
+import { writeSharedPluginIds } from "../src/shared-plugins";
 import { DEFAULT_SETTINGS } from "../src/types";
 import { mergeSettings } from "../src/config";
 import { GitRepository } from "../src/git";
@@ -97,6 +99,13 @@ function createTrackedVault() {
       files.delete(key);
       folders.delete(key);
     },
+    async rmdir(p: string, recursive = false) {
+      const key = normalizeVaultPath(p);
+      const nested = [...files.keys(), ...folders].filter(path => path.startsWith(`${key}/`));
+      if (nested.length && !recursive) throw new Error(`ENOTEMPTY: ${key}`);
+      for (const path of nested) await this.remove(path);
+      folders.delete(key);
+    },
     async rename(from: string, to: string) {
       const src = normalizeVaultPath(from);
       const dst = normalizeVaultPath(to);
@@ -131,7 +140,7 @@ describe("Performance pruning and lazyAttachments settings", () => {
       throw new Error("empty input must not start a worker");
     });
     for (const limit of [0, -3]) {
-      await runWithConcurrency(["invalid-limit"], limit, async (item) => {
+      await runWithConcurrency(["invalid-limit"] as const, limit, async (item) => {
         started.push(item);
       });
     }
@@ -170,6 +179,74 @@ describe("Performance pruning and lazyAttachments settings", () => {
     const changes = await repo.listPublicWorktreeChanges();
     expect(changes).toEqual([]);
     expect(vault.listCalls.some((dir) => dir === "assets" || dir.startsWith("assets/"))).toBe(false);
+  });
+
+  it.each([".obsidian", "custom/config"])("prunes unshared trees at readdir and picks up a new whitelist under %s", async config => {
+    const vault = createTrackedVault();
+    const repo = new GitRepository(vault, DEFAULT_SETTINGS, silentLogger, config, ["old"]);
+    await repo.init();
+    await writeSharedPluginIds(vault, config, ["calendar"]);
+    const shared = `${config}/plugins/calendar/nested/data.json`;
+    const ignored = ["themes", "plugins/old", "plugins/team-core", "plugins/calendar-extra"].map(dir => `${config}/${dir}`);
+    for (const dir of ignored) await vault.writeText(`${dir}/sub/large.js`, "local");
+    await vault.writeText(shared, "shared");
+    vault.listCalls.length = 0;
+    const stat = vi.spyOn(vault, "stat");
+    expect(await repo.recoverManagedWorktree()).toEqual({changedManagedPaths:[".gitignore", shared], pathsToStage:[".gitignore", shared], scannedFiles:2, hasBoundaryRepair:false, hasChanges:true});
+    expect(vault.listCalls).toContain(`${config}/plugins/calendar/nested`);
+    for (const dir of ignored) {
+      expect(vault.listCalls).not.toContain(dir);
+      expect(stat.mock.calls.some(([path]) => path === dir || path.startsWith(`${dir}/`))).toBe(false);
+    }
+    expect(await repo.stageManagedChanges()).toContain(shared);
+    expect(await git.listFiles({fs:repo.fs, dir:""})).toEqual([".gitignore", shared]);
+  });
+
+  it("skips the entire untracked config root without a whitelist, even without ignore rules", async () => {
+    const vault = createTrackedVault();
+    const repo = new GitRepository(vault, DEFAULT_SETTINGS, silentLogger, ".obsidian");
+    await repo.init();
+    await vault.writeText(".obsidian/plugins/team-core/main.js", "local");
+    await vault.writeText(".obsidian/workspace.json", "{}");
+    vault.listCalls.length = 0;
+    expect(await repo.recoverManagedWorktree()).toEqual({changedManagedPaths:[],pathsToStage:[],scannedFiles:0,hasBoundaryRepair:false,hasChanges:false});
+    expect(vault.listCalls).not.toContain(".obsidian");
+  });
+
+  it.each(["head", "index", "both"])("repairs %s-only or clean tracked local config without reading siblings or deleting local bytes", async side => {
+    const vault = createTrackedVault();
+    const repo = new GitRepository(vault, DEFAULT_SETTINGS, silentLogger, ".obsidian");
+    await repo.init();
+    const filepath = ".obsidian/plugins/team-core/state/old.json";
+    const opts = {fs:repo.fs, dir:""};
+    await vault.writeText(filepath, "preserve me");
+    await vault.writeText(".obsidian/plugins/team-core/logs/local.log", "local");
+    await git.add({...opts, filepath});
+    if (side !== "index") await git.commit({...opts, message:"legacy", author:{name:"test",email:"test@example.test"}});
+    if (side === "head") await git.remove({...opts, filepath});
+    vault.listCalls.length = 0;
+    expect((await repo.recoverManagedWorktree()).hasBoundaryRepair).toBe(true);
+    await repo.stageManagedChanges();
+    expect(await git.listFiles(opts)).not.toContain(filepath);
+    expect(vault.listCalls).toContain(".obsidian/plugins/team-core/state");
+    expect(vault.listCalls).not.toContain(".obsidian/plugins/team-core/logs");
+    expect(new TextDecoder().decode(await vault.read(filepath))).toBe("preserve me");
+  });
+
+  it("ignores untracked unmanaged files during recovery and passes only recovered paths to staging", async () => {
+    const vault = createTrackedVault();
+    const repo = new GitRepository(vault, DEFAULT_SETTINGS, silentLogger, ".obsidian");
+    await repo.init();
+    await vault.writeText("notes/tracked.md", "old");
+    const gitFs = repo.fs;
+    await git.add({fs:gitFs,dir:"",filepath:"notes/tracked.md"});
+    await git.commit({fs:gitFs,dir:"",message:"initial",author:{name:"test",email:"test@example.test"}});
+    await vault.writeText("notes/tracked.md", "new content");
+    await vault.writeText(".obsidian/hidden/large.log", "untracked unmanaged");
+    const recovery = await repo.recoverManagedWorktree();
+    expect(recovery).toEqual({changedManagedPaths:["notes/tracked.md"],pathsToStage:["notes/tracked.md"],scannedFiles:1,hasBoundaryRepair:false,hasChanges:true});
+    expect(await repo.stageManagedChanges([], recovery.pathsToStage)).toEqual(["notes/tracked.md"]);
+    expect(new TextDecoder().decode(await vault.read(".obsidian/hidden/large.log"))).toBe("untracked unmanaged");
   });
 
   it("marks untouched Initialize vault files as 待认领 until edited or manually claimed", async () => {

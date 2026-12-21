@@ -1,10 +1,27 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Modal, type App } from "obsidian";
 import { MobileSyncSession, progressDetail, SyncTimeline } from "../src/sync-progress";
-import { MobileSyncProgressModal } from "../src/ui/mobile-sync-progress";
+import { MobileSyncFeedback, MobileSyncProgressModal } from "../src/ui/mobile-sync-progress";
 import type { SyncSnapshot } from "../src/types";
 
-vi.mock("obsidian", () => ({ Modal: class { close(): void { /* Host control. */ } } }));
+const notices = vi.hoisted(() => vi.fn());
+vi.mock("obsidian", () => ({
+  Notice: class { constructor(message: string) { notices(message); } },
+  Modal: class {
+    modalEl = { addClass() {} };
+    containerEl = { addClass() {} };
+    titleEl = { setText: vi.fn() };
+    button = { onclick: () => {} };
+    contentEl = {
+      createEl: (tag: string) => tag === "button" ? this.button : { setText: vi.fn() },
+      createSpan: () => ({ setText: vi.fn() }),
+      createDiv: () => this.contentEl
+    };
+    onOpen(): void {}
+    open(): void { this.onOpen(); }
+    close(): void { /* Host control. */ }
+  }
+}));
 
 function running(overallPercent: number): SyncSnapshot {
   return { state: "syncing", pendingFiles: [], progress: { phase: "下载远端附件", current: 2, total: 5, item: "assets/a.pdf", overallPercent } };
@@ -45,6 +62,119 @@ describe("overall sync progress", () => {
     timeline.enter("private");
     expect(timeline.measure(0, 3)).toBe(75);
     expect(progressDetail(running(64).progress!)).toBe("下载远端附件 2/5：assets/a.pdf");
+  });
+});
+
+describe("mobile manual sync queue", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal("window", globalThis);
+    notices.mockClear();
+  });
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+  function fixture() {
+    const feedback = new MobileSyncFeedback({} as App);
+    const close = vi.spyOn(Modal.prototype, "close");
+    const open = vi.spyOn(MobileSyncProgressModal.prototype, "open");
+    const snapshots = vi.spyOn(MobileSyncProgressModal.prototype, "setSnapshot");
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const modal = () => open.mock.instances[0] as MobileSyncProgressModal;
+    const background = () => (modal() as unknown as {button:{onclick():void}}).button.onclick();
+    return { feedback, close, open, modal, snapshots, wait, release, background };
+  }
+
+  it("opens after the touch, keeps the waiting modal through inspection and updates it in place", async () => {
+    const {feedback,open,close,modal,snapshots,wait,release} = fixture();
+    const request = feedback.runManual(() => wait);
+    expect(open).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(0);
+    expect(open).toHaveBeenCalledOnce();
+    expect(modal().titleEl.setText).toHaveBeenCalledWith("同步中 · 0%");
+    expect(modal()["phase"].setText).toHaveBeenCalledWith("正在准备同步");
+    feedback.update({state:"local-changes",pendingFiles:["a.md"]});
+    feedback.update(running(34));
+    expect(snapshots.mock.instances.at(-1)).toBe(modal());
+    expect(snapshots).toHaveBeenCalledWith(running(34));
+    expect(modal().titleEl.setText).toHaveBeenLastCalledWith("同步中 · 34%");
+    expect(modal()["phase"].setText).toHaveBeenLastCalledWith("下载远端附件");
+    expect(close).not.toHaveBeenCalled();
+    feedback.update(running(100));
+    feedback.update({state:"synced",pendingFiles:[]});
+    release(); await request;
+    expect(close).toHaveBeenCalledOnce();
+    expect(open).toHaveBeenCalledOnce();
+    expect(notices).not.toHaveBeenCalled();
+  });
+
+  it("uses real progress if the cycle starts within the touch turn and ignores late callbacks after unload", async () => {
+    const {feedback,modal,open,close,wait,release} = fixture();
+    const request = feedback.runManual(() => wait);
+    feedback.update(running(18));
+    vi.advanceTimersByTime(0);
+    expect(modal()["snapshot"]).toEqual(running(18));
+    feedback.dispose();
+    feedback.update(running(28));
+    release(); await request;
+    vi.advanceTimersByTime(0);
+    expect(open).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("honors background during preparation, notifies once on success and resets on the next run", async () => {
+    const {feedback,open,close,wait,release,background} = fixture();
+    const request = feedback.runManual(() => wait);
+    vi.advanceTimersByTime(0);
+    background();
+    feedback.update({state:"synced",pendingFiles:[]});
+    feedback.update(running(21));
+    vi.advanceTimersByTime(0);
+    expect(open).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+    expect(notices).not.toHaveBeenCalled();
+    feedback.update(running(100));
+    feedback.update({state:"synced",pendingFiles:[]});
+    release(); await request;
+    feedback.update({state:"synced",pendingFiles:[]});
+    expect(notices).toHaveBeenCalledExactlyOnceWith("同步已完成");
+    feedback.update(running(0));
+    vi.advanceTimersByTime(0);
+    expect(open).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["offline", "throw", "unchanged", "background"])("closes on %s before syncing without a success notice", async exit => {
+    const {feedback,open,close,wait,release,background} = fixture();
+    const request = feedback.runManual(async () => {
+      await wait;
+      if (exit === "throw") throw new Error("stop");
+      if (exit === "offline") feedback.update({state:"offline", pendingFiles:[]});
+    });
+    vi.advanceTimersByTime(0);
+    if (exit === "background") background();
+    release();
+    if (exit === "throw") await expect(request).rejects.toThrow("stop");
+    else await request;
+    expect(close).toHaveBeenCalledOnce();
+    expect(notices).not.toHaveBeenCalled();
+    feedback.update(running(0));
+    vi.advanceTimersByTime(0);
+    expect(open).toHaveBeenCalledTimes(2);
+  });
+
+  it("cancels fast exits and keeps a later queued tap alive when the first finishes", async () => {
+    const {feedback,open,close,wait,release} = fixture();
+    await feedback.runManual(async () => {});
+    vi.advanceTimersByTime(0);
+    expect(open).not.toHaveBeenCalled();
+    const first = feedback.runManual(async () => {});
+    const second = feedback.runManual(() => wait);
+    await first;
+    vi.advanceTimersByTime(0);
+    expect(open).toHaveBeenCalledOnce();
+    expect(close).not.toHaveBeenCalled();
+    release(); await second;
+    expect(close).toHaveBeenCalledOnce();
   });
 });
 

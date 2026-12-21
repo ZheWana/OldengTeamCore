@@ -15,6 +15,8 @@ import { isPrivatePath, normalizeVaultPath } from "../vault";
 import { PdfBackend, PdfReader, type PdfOutline } from "../pdf-reader";
 import { ActiveReading, chapterPosition, durationLabel, immersive, ReaderJumps, type ReaderSpot, type SearchHit } from "../reader-tools";
 import { ReaderSearch, type SearchSource } from "./reader-search";
+import { downloadBook } from "./reader-download";
+import type { Logger } from "../types";
 
 export const READER_VIEW_TYPE = "team-core-book-reader";
 
@@ -70,6 +72,7 @@ function control(parent: HTMLElement, label: string, icon: string, action: () =>
 function saveError(): void { new Notice("无法保存本机阅读记录"); }
 
 export class BookReaderView extends ItemView {
+  private timing?: { start:number; format:"epub"|"pdf"; size:number; cache:"hit"|"miss"; source:"disk"|"adapter"|"external"; statMs:number; downloadMs:number; migrateMs:number; openMs:number; navigateMs:number; spineIndex:number };
   private lease?:BookLease;
   private external?:{path:string;key:string;source:ExternalBook;backend?:PdfBackend};
   private path = "";
@@ -120,7 +123,7 @@ export class BookReaderView extends ItemView {
   private labels = new Map<number,string>();
   private fullscreen?: () => void;
 
-  constructor(leaf: WorkspaceLeaf, private library: BookLibrary, private local: ReadingState, private ai?: BookAi) {
+  constructor(leaf: WorkspaceLeaf, private library: BookLibrary, private local: ReadingState, private logger:Logger, private ai?: BookAi) {
     super(leaf);
     this.prefs = local.preferences;
   }
@@ -149,7 +152,7 @@ export class BookReaderView extends ItemView {
     }
     if (this.closed) return;
     const {title}=input;
-    const format=externalPath && /\.epub$/i.test(externalPath) ? "epub" : "pdf";
+    const format=/\.epub$/i.test(externalPath ?? (typeof input.path === "string" ? input.path : "")) ? "epub" : "pdf";
     const path=externalPath ? `external-${format}:${crypto.randomUUID()}.${format}` : input.path;
     const card=externalPath ? "" : input.card;
     if (typeof path !== "string" || !/\.(epub|pdf)$/i.test(path) || path !== normalizeVaultPath(path) || path.startsWith(".")) return;
@@ -157,15 +160,19 @@ export class BookReaderView extends ItemView {
     if (!paper && (!card || typeof card !== "string")) return;
     if (!paper && isPrivatePath(path) && (typeof card!=="string" || !isPrivatePath(card) || (!fromBinding && this.library.annotations.book(card)?.ebook!==path))) return;
     if (path === this.path && card === this.card && (this.current || this.pdfReady)) return;
+    const timing:NonNullable<BookReaderView["timing"]>={start:performance.now(),format,size:0,cache:"miss",source:externalPath?"external":"adapter",statMs:0,downloadMs:0,migrateMs:0,openMs:0,navigateMs:0,spineIndex:0};
+    this.timing=timing;
     this.download?.abort();
     // Overlap the native bridge round-trip with reader setup, still checking
     // the actual file's size and mtime before using any cached data.
     const adapter=this.app.vault.adapter;
     const opening=openingFiles.get(this.leaf);
     const pendingStat=externalPath ? undefined : opening?.path===path ? opening.stat : adapter.stat(path);
+    if (opening?.path === path) openingFiles.delete(this.leaf);
     void this.flush();
     this.tick(false, true);
     // Queue behind the previous book's flush, but overlap ledger I/O with leaf setup.
+    const migrateStart=performance.now();
     const migrated=externalPath ? undefined : this.local.markdown?.migrate(path,typeof card==="string" ? card : "").catch(saveError);
     this.clock = new ActiveReading();
     this.jumps = new ReaderJumps();
@@ -197,7 +204,9 @@ export class BookReaderView extends ItemView {
     try {
       if (externalPath) {
         const key=await sha256Hex(externalPath);
+        const downloadStart=performance.now();
         const source=await readExternalBook(this.app,externalPath);
+        timing.downloadMs=performance.now()-downloadStart;timing.size=source.size;
         if (generation!==this.generation) return source.close();
         this.external={path:externalPath,key,source};
         this.viewport.dataset.cache="miss";
@@ -210,23 +219,36 @@ export class BookReaderView extends ItemView {
         }
         return;
       }
+      const statStart=performance.now();
       let stat = await pendingStat;
+      timing.statMs=performance.now()-statStart;
       if (generation !== this.generation) return;
       if (!stat && !isPrivatePath(path)) {
-        this.viewport.setText("正在下载电子书…");
-        this.download = new AbortController();
-        await this.library.ensureAsset(path, this.download.signal);
-        if (generation !== this.generation) return;
-        this.viewport.setText("正在打开电子书…");
+        const controller = this.download = new AbortController();
+        const downloadStart = performance.now();
+        this.status.setText("");
+        try {
+          const ready = await downloadBook(this.viewport, this.title, controller,
+            progress => this.library.ensureAsset(path, controller.signal, false, progress),
+            () => { if (generation === this.generation) void this.loadBook(this.getState(), fromBinding); });
+          if (!ready || generation !== this.generation) return;
+        } finally {
+          timing.downloadMs = performance.now() - downloadStart;
+          if (this.download === controller) this.download = undefined;
+        }
         stat=await adapter.stat(path);
       }
       if (stat?.type !== "file") throw new Error("未找到电子书文件");
       if (generation !== this.generation) return;
       await migrated;
+      timing.migrateMs=performance.now()-migrateStart;
       if (generation !== this.generation) return;
       this.elapsed = this.library.readingMinutes(this.card,path);
       const lease=this.lease=this.library.recent.acquire(path,stat);
       const {entry}=lease;
+      timing.size=stat.size;
+      timing.cache=lease.hit?"hit":"miss";
+      timing.source=entry.source.direct?"disk":"adapter";
       this.viewport.dataset.cache=lease.hit ? "hit" : "miss";
       this.viewport.dataset.source=entry.source.direct ? "disk" : "adapter";
       if (/\.pdf$/i.test(path)) {
@@ -241,11 +263,19 @@ export class BookReaderView extends ItemView {
         new Notice(error instanceof Error ? error.message : "无法打开本机电子书");
         if (input.externalPath) this.leaf.detach();
       }
+    } finally {
+      if (this.timing===timing) {
+        this.logger.debug("Book open timings",{format:timing.format,size:timing.size,cache:timing.cache,source:timing.source,spineIndex:timing.spineIndex,
+          statMs:Math.round(timing.statMs),downloadMs:Math.round(timing.downloadMs),migrateMs:Math.round(timing.migrateMs),openMs:Math.round(timing.openMs),navigateMs:Math.round(timing.navigateMs),totalMs:Math.round(performance.now()-timing.start)});
+        this.timing=undefined;
+      }
     }
   }
 
   private async openEpub(pending:Promise<EpubBook>,generation:number):Promise<void> {
+    const openStart=performance.now();
     const book=await pending;
+    if(this.timing)this.timing.openMs=performance.now()-openStart;
     if (generation!==this.generation) return;
     const saved=this.external ? this.local.externalProgress(this.external.path) : this.local.get(this.path);
     this.book=book;
@@ -265,9 +295,11 @@ export class BookReaderView extends ItemView {
     this.annotations.displayPdf(pdf);
     pdf.setAutoCrop(!!this.prefs.pdfAutoCrop);
     const outline=this.search!.outline;
+    const openStart=performance.now();
     await pdf.open(backend,this.paged,saved?.page ?? 1,saved?.ratio ?? 0,this.prefs.pdfZoomMode==="fit"?1:this.prefs.pdfZoom,items=>{
       if (generation===this.generation && pdf===this.pdf) this.pdfToc(outline,items,false);
     });
+    if(this.timing)this.timing.openMs=performance.now()-openStart;
     if (generation !== this.generation || pdf !== this.pdf) return;
     this.pdfToc(outline,[]);
     this.tick(true);
@@ -876,6 +908,7 @@ export class BookReaderView extends ItemView {
     this.disposeChapter();
     this.viewport.setText("正在载入章节…");
     try {
+      const navigateStart=performance.now();
       const chapter = await book.chapter(target.spineIndex, this.contentEl.ownerDocument);
       if (generation !== this.generation) { chapter.dispose(); return; }
       this.failedPreloads.delete(target.spineIndex);
@@ -893,6 +926,8 @@ export class BookReaderView extends ItemView {
         image.onload = () => { if (generation === this.generation) this.position(this.ratio); };
       }
       if (chapter.root.querySelector("img")) this.contentEl.win.requestAnimationFrame(()=>void chapter.loadImages());
+      if(this.timing)this.timing.navigateMs+=performance.now()-navigateStart;
+      if(this.timing)this.timing.spineIndex=target.spineIndex;
     } catch (error) { if (generation === this.generation) this.failure(error); }
   }
 

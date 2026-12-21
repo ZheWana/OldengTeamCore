@@ -14,7 +14,7 @@ import { assetPathForHash, collectManifestAttachmentReferences, collectMarkdownR
 import { ATTACHMENT_UPLOAD_CONCURRENCY, runWithConcurrency, shouldMaterializeRemoteAttachment, shouldProtectMismatchedLocalAttachment } from "./sync-policy";
 import { AttachmentTransfers, publicStoreId } from "./attachment-transfers";
 import { downloadRoot, matchesFile, publicationHolds, publishNew, replaceOrEvict } from "./attachment-install";
-import { TransferCancelled, type DemandPhase, type Priority } from "./attachment-transfer-machine";
+import { TransferCancelled, type DemandPhase, type DownloadProgress, type Priority } from "./attachment-transfer-machine";
 
 /** Initial full imports should survive a short-lived object-store refusal. */
 const FULL_IMPORT_ATTACHMENT_RETRY_DELAYS_MS = [1_000, 3_000] as const;
@@ -63,7 +63,7 @@ export interface AttachmentMaterializationOptions {
   targetPaths?: ReadonlySet<string>;
   /** Moving a note must not treat a hash in the filename as proof of its contents. */
   verifyLocalBytes?: boolean;
-  external?: { epoch: number; priority: Priority; signal?: AbortSignal; live?: () => boolean; batch?: DownloadBatch };
+  external?: { epoch: number; priority: Priority; signal?: AbortSignal; live?: () => boolean; batch?: DownloadBatch; onProgress?: DownloadProgress };
 }
 
 interface DownloadBatch {
@@ -452,7 +452,7 @@ export class SyncAttachments {
   private readonly planning = new Map<string, Promise<AssetManifest | undefined>>();
 
   /** Coalesce only immutable reads. A demand still owns its own cancellation and write check. */
-  async ensurePublicAsset(path: string, signal?: AbortSignal, cover = false): Promise<void> {
+  async ensurePublicAsset(path: string, signal?: AbortSignal, cover = false, onProgress?: DownloadProgress): Promise<void> {
     if (!isCanonicalAssetPath(path)) return;
     if (signal?.aborted) throw new TransferCancelled();
     const epoch = this.transfers.refresh();
@@ -470,7 +470,7 @@ export class SyncAttachments {
     }
     const manifest = await pending;
     if (manifest) await this.materializeRemoteAttachments(createEmptyManifest(), manifest, {
-      targetPaths: new Set([path]), deferRetryableFailures: true, external: { epoch, priority: cover ? 3 : 0, signal }
+      targetPaths: new Set([path]), deferRetryableFailures: true, external: { epoch, priority: cover ? 3 : 0, signal, onProgress }
     });
   }
 
@@ -730,7 +730,7 @@ export class SyncAttachments {
         } finally {
           if (staged && await vault.exists(temporary)) await vault.remove(temporary);
         }
-      }, !external);
+      }, !external, external?.onProgress);
       downloaded += 1;
       downloadedBytes += entry.size;
       issues.delete(path);
@@ -750,6 +750,10 @@ export class SyncAttachments {
             issues.set(path, `远端附件对象暂不可用：${path}（${entry.sha256}）`);
             this.host.logger.warn("Remote attachment object is missing", { path, hash: entry.sha256 });
             if (!external) this.host.advanceProgress(path);
+            return;
+          }
+          if (error instanceof TransferCancelled && external?.signal?.aborted) {
+            state.abortError ??= error;
             return;
           }
           if (!options.deferRetryableFailures || !this.isRetryableAttachmentDownloadError(error)) {

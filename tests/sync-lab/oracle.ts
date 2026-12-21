@@ -7,6 +7,12 @@ import assert from 'node:assert/strict';
 export const digest=(data:Buffer|string)=>createHash('sha256').update(data).digest('hex');
 export const disk=(root:string,path:string)=>existsSync(join(root,path))?readFileSync(join(root,path)):null;
 export const json=(root:string,path:string)=>JSON.parse(disk(root,path)!.toString());
+export function ledgerEntries(bytes:Buffer){
+  const text=bytes.toString(),blocks=[...text.matchAll(/^```team-core-reading\r?\n([\s\S]*?)\r?\n```$/gm)];
+  assert.equal(blocks.length,1,'one managed reading block');
+  assert.ok(!text.includes('<!-- team-core:reading-ledger-'),'no duplicate legacy data');
+  return JSON.parse(blocks[0][1]);
+}
 export const dir='.obsidian/plugins/team-core/';
 export const statePath=dir+'private-sync-state.json';
 export const transaction=dir+'private-sync-transaction.json';
@@ -51,7 +57,7 @@ export function tree(root:string,ref='HEAD'){
 export function publicTree(blobs:Map<string,Buffer>){
   for(const [path,bytes] of blobs){
     assert.doesNotMatch(path,/^(私人笔记\/|\.obsidian\/plugins\/team-core\/)|(?:^|\/)\.downloads\//);
-    for(const marker of ['PRIVATE_ONLY_','team-secret','reading_minutes:','type: book-annotation','reading-ledger','team-core:reading-ledger'])assert.ok(!bytes.includes(marker),`cross-area ${path}`);
+    for(const marker of ['PRIVATE_ONLY_','team-secret','reading_minutes:','type: book-annotation','reading-ledger','team-core:reading-ledger','team-core-reading'])assert.ok(!bytes.includes(marker),`cross-area ${path}`);
   }
 }
 

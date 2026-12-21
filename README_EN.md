@@ -59,7 +59,7 @@ If the Community Plugins directory is unavailable, download the matching `main.j
 - Keeps `assets/` outside Git and uploads team attachments as `tc-sha256-<sha256>.<extension>` to S3-compatible storage or WebDAV.
 - Tracks only `.team/assets-manifest.json` in Git, commits the manifest after uploads succeed, and prunes `assets/` during status scans when no legacy asset is tracked.
 - Downloads attachments on demand by default. Use **Download all attachments** in plugin settings to fetch them in advance.
-- Downloads files larger than 8 MiB in 8 MiB Range chunks, writing to a temporary file before atomic replacement and SHA-256 verification.
+- Downloads public attachments larger than 2 MiB in 2 MiB ranges, fetching up to three at once and writing them in order to a temporary file. Installation follows SHA-256 verification.
 - Provides attachment auditing, orphan cleanup, and normalization of existing attachments.
 - Hides `assets/`, `私人笔记/assets/`, and local `AGENTS.md` from Obsidian's file explorer.
 

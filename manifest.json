@@ -1,7 +1,7 @@
 {
   "id": "team-core",
   "name": "Oldeng Team Core",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "minAppVersion": "1.12.3",
   "description": "Sync shared Markdown notes with Git history and store attachments in S3 or WebDAV.",
   "author": "ZheWana",

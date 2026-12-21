@@ -1,6 +1,6 @@
 import { parseYaml } from "obsidian";
 import { linkPath } from "./book-index";
-import { mergeProgress, progressLabel, type ReadingProgress } from "./reading-state";
+import { mergeProgress, type ReadingProgress } from "./reading-state";
 import { normalizeVaultPath } from "./vault";
 
 type Fields = Record<string, unknown>;
@@ -16,8 +16,12 @@ function parseFields(yaml: string): Fields | undefined {
   return;
 }
 
+// Public preflight, outgoing Git history and chunked uploads must also catch
+// a copied block without frontmatter, even if its JSON or closing fence is lost.
+const ledgerMarker = /team-core:reading-ledger|team-core-reading\b/i;
+
 export function hasPersonalReading(text:string):boolean {
-  if (/team-core:reading-ledger|\btype["']?\s*:\s*["']?reading-ledger\b/i.test(text)) return true;
+  if (ledgerMarker.test(text) || /\btype["']?\s*:\s*["']?reading-ledger\b/i.test(text)) return true;
   const yaml = frontmatter.exec(text)?.[3];
   if (!yaml || !/reading[_-]/.test(yaml)) return false;
   const fm = parseFields(yaml);
@@ -26,7 +30,7 @@ export function hasPersonalReading(text:string):boolean {
 }
 
 export function isReadingNote(text:string):boolean {
-  if (text.includes("team-core:reading-ledger")) return true;
+  if (ledgerMarker.test(text)) return true;
   const yaml = frontmatter.exec(text)?.[3];
   if (!yaml) return false;
   const type = parseFields(yaml)?.type;
@@ -99,7 +103,7 @@ export function readingOnlyChange(base: string, next: string): boolean {
 }
 
 export function mergeReading(base: string, ours: string, theirs: string): string | undefined {
-  if (ours.includes(ledgerStart) || theirs.includes(ledgerStart)) return mergeLedger(base,ours,theirs);
+  if (ledgerMarker.test(ours) || ledgerMarker.test(theirs)) return mergeLedger(base,ours,theirs);
   const a = readingDocument(base), b = readingDocument(ours), c = readingDocument(theirs);
   if (!b || !c || !b.source || b.source !== c.source || (a && a.source !== b.source)) return;
   const target = b.plain === c.plain || a?.plain === c.plain ? b : a?.plain === b.plain ? c : undefined;
@@ -112,6 +116,8 @@ export function mergeReading(base: string, ours: string, theirs: string): string
 
 export const ledgerName = "阅读记录.md";
 export const ledgerPath = `私人笔记/${ledgerName}`;
+export const ledgerLanguage = "team-core-reading";
+const fence = "```" + ledgerLanguage;
 const ledgerStart = "<!-- team-core:reading-ledger-start -->";
 const ledgerData = "<!-- team-core:reading-ledger-data:v1";
 const ledgerEnd = "<!-- team-core:reading-ledger-end -->";
@@ -145,41 +151,20 @@ export function combineRows(a:LedgerRow|undefined, b:LedgerRow): LedgerRow {
     card:b.card ?? a?.card,title:b.card ? b.title : a?.title};
 }
 
-function bookCell(key:string,{card,title}:LedgerRow):string {
-  const label = (card ? title || card.split("/").pop()!.replace(/\.md$/i,"") : key.split("/").pop()!)
-    .replace(/[\r\n]+/g," ").replace(/[&<>|[\]\\`]/g,c=>`&#${c.charCodeAt(0)};`);
-  return card && !/[|[\]<>#^]/.test(card) ? `[[${card.replace(/\.md$/i,"")}\\|${label}]]` : label;
-}
-
 function renderLedger(rows:Ledger,eol:string):string {
   const ordered = [...rows].sort(([x,a],[y,b])=> (b.progress?.updatedAt ?? -1)-(a.progress?.updatedAt ?? -1) || (x<y?-1:1));
-  const lines = [ledgerStart,"","| 书籍 | 进度 | 位置 | 累计时长 | 最近阅读 |","| --- | --- | --- | --- | --- |"];
   const data:Fields = {};
-  for (const [key,row] of ordered) {
-    const {progress:p,minutes,card,title} = row;
-    const position = !p ? "—" : p.page !== undefined ? `第 ${p.page}/${p.pageCount} 页` : `第 ${p.spineIndex+1}${p.spineCount?`/${p.spineCount}`:""} 章`;
-    const duration = minutes<60 ? `${minutes} 分钟` : `${Math.floor(minutes/60)} 小时${minutes%60 ? ` ${minutes%60} 分` : ""}`;
-    const date = p ? new Date(p.updatedAt - new Date(p.updatedAt).getTimezoneOffset()*60000).toISOString().slice(0,16).replace("T"," ") : "—";
-    lines.push(`| ${bookCell(key,row)} | ${progressLabel(p) ?? "—"} | ${position} | ${duration} | ${date} |`);
-    data[key] = {...p,minutes,card,title};
-  }
-  // Prevent paths and titles from terminating the hidden HTML comment or creating backlinks.
-  const json = JSON.stringify(data).replace(/--/g,"\\u002d\\u002d").replace(/</g,"\\u003c").replace(/\[/g,"\\u005b");
-  return [...lines,"",ledgerData,json,"-->",ledgerEnd].join(eol);
+  for (const [key,{progress,minutes,card,title}] of ordered) data[key] = {...progress,minutes,card,title};
+  const json = JSON.stringify(data).replace(/</g,"\\u003c").replace(/`/g,"\\u0060").replace(/\[/g,"\\u005b");
+  return [fence,json,"```"].join(eol);
 }
 
 export const emptyLedger = `---\ntype: reading-ledger\n---\n\n${renderLedger(new Map(),"\n")}\n`;
 
-export function ledgerDocument(text:string) {
-  const start = text.indexOf(ledgerStart), data = text.indexOf(ledgerData), end = text.indexOf(ledgerEnd);
-  if (start<0 || data<=start || end<=data || text.lastIndexOf(ledgerStart)!==start || text.lastIndexOf(ledgerData)!==data || text.lastIndexOf(ledgerEnd)!==end) return;
-  const header = frontmatter.exec(text);
-  if (!header || start<header[0].length || parseFields(header[3])?.type!=="reading-ledger") return;
-  const payload = text.slice(data+ledgerData.length,end).trim();
-  if (!payload.endsWith("-->")) return;
+export function parseLedger(payload:string):Ledger|undefined {
   const rows:Ledger = new Map();
   try {
-    const raw:unknown = JSON.parse(payload.slice(0,-3));
+    const raw:unknown = JSON.parse(payload);
     if (!raw || typeof raw!=="object" || Array.isArray(raw)) return;
     for (const [path,value] of Object.entries(raw)) {
       const key = ebookKey(path), row = key && parseRow(key,value);
@@ -187,7 +172,38 @@ export function ledgerDocument(text:string) {
       rows.set(key,row);
     }
   } catch { return; }
-  const prefix = text.slice(0,start), suffix = text.slice(end+ledgerEnd.length);
+  return rows;
+}
+
+function ledgerBlock(text:string) {
+  const openings = /^[ \t]*(?:`{3,}|~{3,})[ \t]*team-core-reading\b[^\r\n]*/gim;
+  const first = openings.exec(text);
+  if (first) {
+    if (openings.test(text) || first[0].trimEnd() !== fence || [ledgerStart,ledgerData,ledgerEnd].some(m=>text.includes(m))) return;
+    const start = first.index, data = start + first[0].length;
+    const close = /^```[ \t]*$/gm;
+    close.lastIndex = data;
+    const end = close.exec(text);
+    if (!end) return;
+    return {start, payload:text.slice(data,end.index), after:close.lastIndex};
+  }
+  const start = text.indexOf(ledgerStart), data = text.indexOf(ledgerData), end = text.indexOf(ledgerEnd);
+  if (start<0 || data<=start || end<=data || text.lastIndexOf(ledgerStart)!==start || text.lastIndexOf(ledgerData)!==data || text.lastIndexOf(ledgerEnd)!==end) return;
+  const payload = text.slice(data+ledgerData.length,end).trim();
+  if (!payload.endsWith("-->")) return;
+  return {start, payload:payload.slice(0,-3), after:end+ledgerEnd.length};
+}
+
+export function ledgerDocument(text:string) {
+  const header = frontmatter.exec(text);
+  if (!header || parseFields(header[3])?.type!=="reading-ledger") return;
+  const block = ledgerBlock(text);
+  if (!block || block.start<header[0].length) return;
+  const rows = parseLedger(block.payload);
+  if (!rows) return;
+  // Use the same placeholder across versions so a format upgrade alone is
+  // never mistaken for an edit to the surrounding handwritten Markdown.
+  const prefix = text.slice(0,block.start), suffix = text.slice(block.after);
   return {rows,outside:prefix+ledgerStart+suffix,render:(next:Ledger)=>prefix+renderLedger(next,header[2])+suffix};
 }
 

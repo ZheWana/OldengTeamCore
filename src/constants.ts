@@ -10,4 +10,5 @@ export const TRASH_PREFIX = `${TRASH_FOLDER}/`;
 export const DEFAULT_BRANCH = "main";
 export const MANIFEST_VERSION = 1 as const;
 export const TRANSFER_CHUNK_SIZE = 8 * 1024 * 1024;
+export const DOWNLOAD_CHUNK_SIZE = 2 * 1024 * 1024;
 export const UNCLAIMED_AUTHOR = "待认领";

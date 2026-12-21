@@ -3,7 +3,7 @@ import { TransferPool, TransferCancelled, YieldTransfer, type Attempt, type Prio
 import { S3HttpError,S3Transport } from "../src/s3";
 import { AttachmentTransfers } from "../src/attachment-transfers";
 import { DEFAULT_SETTINGS } from "../src/types";
-import { ObjectVersionChanged, readRanges } from "../src/transfer-range";
+import { ObjectVersionChanged, readRanges, verifyDownload } from "../src/transfer-range";
 import * as obsidian from "obsidian";
 import { createAttachmentStore } from "../src/attachment-store";
 import { sha256Hex } from "../src/crypto";
@@ -22,6 +22,101 @@ function get(key: string, run: (attempt: Attempt) => Promise<object>, priority: 
 }
 
 describe("shared range reader", () => {
+  it("commits out-of-order responses in order and hashes the complete stream", async () => {
+    const bytes = new Uint8Array([0,1,2,3,4,5,6,7,8,9]);
+    const hash = await sha256Hex(bytes), started: number[] = [], release = new Map<number, () => void>();
+    let active = 0, peak = 0;
+    const committed: number[] = [];
+    const read = verifyDownload(hash, undefined, async (_chunk, offset) => { committed.push(offset); }, async sink => {
+      await readRanges({ size: bytes.length, chunkSize: 2, etag: '"stable"', onChunk: sink,
+        invalid: () => new Error("invalid"), get: headers => {
+          const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(headers.range)!;
+          const offset = Number(start), finish = Number(end);
+          started.push(offset);
+          active += 1; peak = Math.max(peak, active);
+          return new Promise(resolve => {
+            release.set(offset, () => {
+              active -= 1;
+              resolve({ headers: { "content-range": `bytes ${offset}-${finish}/${bytes.length}`, etag: '"stable"' },
+                arrayBuffer: bytes.slice(offset, finish + 1).buffer });
+            });
+          });
+        }
+      });
+    }, () => new Error("hash mismatch"));
+    await vi.waitFor(() => expect(started).toEqual([0, 2, 4]));
+    release.get(4)!();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(started).toEqual([0,2,4]);
+    expect(committed).toEqual([]);
+    release.get(0)!();
+    await vi.waitFor(() => expect(started).toEqual([0,2,4,6]));
+    expect(committed).toEqual([0]);
+    release.get(2)!();
+    await vi.waitFor(() => expect(started).toEqual([0,2,4,6,8]));
+    release.get(8)!(); release.get(6)!();
+    await expect(read).resolves.toBeUndefined();
+    expect(peak).toBe(3);
+    expect(committed).toEqual([0, 2, 4, 6, 8]);
+  });
+
+  it.each([new ObjectVersionChanged(), new Error("offline")])("fails fast behind a stalled head and observes late errors: %s", async error => {
+    const reject: ((error: Error) => void)[] = [], onChunk = vi.fn();
+    const read = readRanges({ size: 12, chunkSize: 2, etag: '"v1"', onChunk,
+      invalid: () => new Error("invalid"), get: () => new Promise((_, fail) => { reject.push(fail); }) });
+    expect(reject).toHaveLength(3);
+    reject[1](error);
+    await expect(read).rejects.toBe(error);
+    reject[2](new Error("late tail"));
+    reject[0](new Error("late head"));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(reject).toHaveLength(3);
+    expect(onChunk).not.toHaveBeenCalled();
+  });
+
+  it("verifies wildcard totals once before opening a custom window and stops on abort", async () => {
+    const controller = new AbortController(), verified = gate(), ready = gate(), opened = gate();
+    const verify = vi.fn(() => { ready.open(); return verified.wait; });
+    const ranges: Record<string,string>[] = [], onChunk = vi.fn();
+    const waiting = readRanges({ size: 12, chunkSize: 2, concurrency: 2, signal: controller.signal, onChunk,
+      invalid: () => new Error("invalid"), verifyUnknownTotal: verify, get: async headers => {
+        ranges.push(headers);
+        if (ranges.length === 1) return { headers: { "content-range": "bytes 0-1/*", etag: '"v1"' }, arrayBuffer: new ArrayBuffer(2) };
+        if (ranges.length === 2) return { headers: { "content-range": "bytes 2-3/*", etag: '"v1"' }, arrayBuffer: new ArrayBuffer(2) };
+        if (ranges.length === 4) opened.open();
+        return new Promise<never>(() => {});
+      } });
+    await ready.wait;
+    expect(ranges).toEqual([{ range: "bytes=0-1" }]);
+    expect(onChunk).not.toHaveBeenCalled();
+    verified.open(); await opened.wait;
+    controller.abort(new TransferCancelled());
+    await expect(waiting).rejects.toBeInstanceOf(TransferCancelled);
+    expect(ranges.slice(1)).toEqual([2,4,6].map(start => ({ range:`bytes=${start}-${start+1}`, "if-match":'"v1"' })));
+    expect(onChunk).toHaveBeenCalledTimes(2);
+    expect(verify).toHaveBeenCalledOnce();
+  });
+
+  it("finishes an in-progress journal write before propagating a failed prefetch", async () => {
+    const writing = gate(), finish = gate(), error = new ObjectVersionChanged();
+    let fail!: (error: Error) => void;
+    const get = vi.fn(async ({range}: Record<string,string>) => {
+      if (range === 'bytes=0-1') return { headers: { 'content-range':'bytes 0-1/10' }, arrayBuffer:new ArrayBuffer(2) };
+      return new Promise<never>((_,reject) => { fail=reject; });
+    });
+    const events: string[] = [];
+    const run = readRanges({ size:10, chunkSize:2, etag:'"v1"', invalid:()=>new Error('invalid'), get,
+      onChunk:async () => { writing.open(); await finish.wait; events.push('durable'); }
+    }).finally(()=>events.push('released'));
+    await writing.wait; fail(error);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(events).toEqual([]);
+    finish.open();
+    await expect(run).rejects.toBe(error);
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(events).toEqual(['durable','released']);
+  });
+
   it("uses mixed-case WebDAV length, range and version headers without decoding binary bodies",async()=>{
     const bytes=encode("abc"),hash=await sha256Hex(bytes);
     const response={status:200,headers:{"Content-Length":"3","Content-Range":"bytes 0-2/3",ETag:'"one"'},arrayBuffer:bytes,
@@ -62,6 +157,31 @@ describe("shared range reader", () => {
 });
 
 describe("public attachment transfer leases", () => {
+  it("replays progress to late readers, isolates callbacks and drops cancelled listeners immediately", async () => {
+    const pool = new TransferPool(), done = gate(), controller = new AbortController();
+    let transfer!: Attempt;
+    const fetch = vi.fn(async (attempt: Attempt) => {
+      transfer = attempt;
+      attempt.progress(25);
+      await done.wait;
+      attempt.verifying();
+      return {};
+    });
+    const first = vi.fn(), late = vi.fn();
+    const a = pool.use({ ...get("book", fetch), signal: controller.signal, onProgress: first }, async () => {});
+    const b = pool.use({ ...get("book", fetch), onProgress: () => { throw Error("detached view"); } }, async () => {});
+    const c = pool.use({ ...get("book", fetch), onProgress: late }, async () => {});
+    expect(late).toHaveBeenCalledExactlyOnceWith({ loaded: 25, total: 100 });
+    controller.abort();
+    transfer.progress(80);
+    await expect(a).rejects.toBeInstanceOf(TransferCancelled);
+    done.open();
+    await Promise.all([b, c]);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(first.mock.calls.map(([p]) => p.loaded)).toEqual([0, 25]);
+    expect(late.mock.calls.map(([p]) => p.loaded)).toEqual([25, 80, 100]);
+    expect(pool.snapshot()).toEqual([]);
+  });
   it.each([undefined,"10","11","120"])("uses real import backoff or exits a long server cooldown (%s)",async retryAfter=>{
     const {a}=await pair(false);
     const data=encode("abc"),sha256=await sha256Hex(data),path=`assets/tc-sha256-${sha256}.bin`;

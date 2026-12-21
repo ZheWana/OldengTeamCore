@@ -11,7 +11,7 @@ export interface AttachmentStore {
   ensureUploaded(hash: string, data: ArrayBuffer, mime: string): Promise<void>;
   ensureUploadedFromChunks(hash: string, size: number, mime: string, source: ChunkUploadSource): Promise<void>;
   download(hash: string): Promise<ArrayBuffer>;
-  downloadInChunks(hash: string, expectedSize: number, onChunk: ChunkDownloadTarget, prefix?: DownloadPrefix): Promise<void>;
+  downloadInChunks(hash: string, expectedSize: number, onChunk: ChunkDownloadTarget, prefix?: DownloadPrefix, signal?: AbortSignal): Promise<void>;
   listManagedObjects(): Promise<string[]>;
   deleteManagedObjects(keys: readonly string[], onDeleted?: (key: string) => void): Promise<void>;
   removeObject(hash: string): Promise<void>;
@@ -59,12 +59,12 @@ class WebDavAttachmentStore extends WebDavTransport implements AttachmentStore {
     return response.arrayBuffer;
   }
 
-  async downloadInChunks(hash: string, expectedSize: number, onChunk: ChunkDownloadTarget, prefix?: DownloadPrefix): Promise<void> {
+  async downloadInChunks(hash: string, expectedSize: number, onChunk: ChunkDownloadTarget, prefix?: DownloadPrefix, signal?: AbortSignal): Promise<void> {
     this.validateHash(hash);
     if (!Number.isSafeInteger(expectedSize) || expectedSize < 0) throw new Error(`公共附件大小无效：${hash}`);
     const path = this.objectPath(hash);
     await verifyDownload(hash, prefix, onChunk, sink => readRanges({
-      size: expectedSize, start: prefix?.offset, etag: strongEtag(prefix?.etag), onChunk: sink,
+      size: expectedSize, start: prefix?.offset, etag: strongEtag(prefix?.etag), onChunk: sink, signal,
       invalid: () => new Error(`WebDAV 公共附件分片响应无效：${path}`),
       verifyUnknownTotal: () => this.verifySize(path, expectedSize, "分片下载"),
       get: async headers => {

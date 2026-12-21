@@ -19,6 +19,7 @@ import { createEmptyManifest, mergeAssetManifests, serializeManifest, validateMa
 import { S3_CHUNKED_DOWNLOAD_THRESHOLD, S3_DOWNLOAD_CHUNK_SIZE, S3Transport } from "../src/s3";
 import { createAttachmentStore } from "../src/attachment-store";
 import { resumeDownload } from "../src/attachment-checkpoint";
+import { TransferCancelled } from "../src/attachment-transfer-machine";
 import { recoverInstalls, replaceOrEvict } from "../src/attachment-install";
 import { createPrivateRemote, PrivateNotesSynchronizer } from "../src/private-sync";
 import { ReadingState } from "../src/reading-state";
@@ -2224,6 +2225,10 @@ describe("S3 transport", () => {
       const transport = new S3Transport(settings({ s3Endpoint: `http://127.0.0.1:${address.port}` }), logger);
       const index = await transport.readObjectWithVersion("oldeng-team-core-private/v1/index.json");
       expect(index.version).toBe('"index-v1"');
+      const get = requests.find((request) => request.method === "GET");
+      expect(get?.headers["cache-control"]).toBe("no-cache, no-store");
+      expect(get?.headers.pragma).toBe("no-cache");
+      expect(get?.headers.authorization).not.toMatch(/SignedHeaders=[^,]*(?:cache-control|pragma)/);
       await expect(transport.writeObjectIfUnchanged("oldeng-team-core-private/v1/index.json", encode("{}"), "application/json", index.version)).resolves.toBe("written");
       const put = requests.find((request) => request.method === "PUT");
       expect(put?.headers["if-match"]).toBe('"index-v1"');
@@ -2263,7 +2268,8 @@ describe("S3 transport", () => {
       const chunks: Uint8Array[] = [];
       const transport = new S3Transport(settings({ s3Endpoint: `http://127.0.0.1:${address.port}` }), logger);
       await transport.downloadInChunks(hash, data.byteLength, async (chunk) => { chunks.push(new Uint8Array(chunk)); }, 8);
-      expect(ranges).toEqual(["0-7", "8-15", "16-23", "24-31"]);
+      expect(ranges[0]).toBe("0-7");
+      expect(ranges.slice(1).sort((a,b) => parseInt(a)-parseInt(b))).toEqual(["8-15", "16-23", "24-31"]);
       expect(authorizationHeaders).toHaveLength(4);
       expect(authorizationHeaders.every((value) => !/SignedHeaders=[^,]*range/.test(value))).toBe(true);
       expect(Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)))).toEqual(Buffer.from(data));
@@ -2431,8 +2437,9 @@ describe("S3 transport", () => {
     }
   });
 
-  it("keeps the production chunk size at 8 MiB", () => {
-    expect(S3_DOWNLOAD_CHUNK_SIZE).toBe(8 * 1024 * 1024);
+  it("uses 2 MiB downloads and keeps 8 MiB upload parts", () => {
+    expect(TRANSFER_CHUNK_SIZE).toBe(8 * 1024 * 1024);
+    expect(S3_DOWNLOAD_CHUNK_SIZE).toBe(2 * 1024 * 1024);
     expect(S3_CHUNKED_DOWNLOAD_THRESHOLD).toBe(S3_DOWNLOAD_CHUNK_SIZE);
   });
 
@@ -2692,11 +2699,13 @@ describe("remote attachment materialization", () => {
   it.each(["s3", "webdav"] as const)("resumes %s on a fresh store, rejects a tampered prefix and verifies the whole object", async provider => {
     const root = await mkdtemp(join(tmpdir(), "team-core-resume-"));
     const vault = new NodeVault(root);
-    const chunk = 8388608;
+    const chunk = S3_DOWNLOAD_CHUNK_SIZE;
     const bytes = new Uint8Array(chunk + 123).fill(45);
     const object = { ...entry, sha256: await sha256Hex(bytes), size: bytes.length };
     const starts: number[] = [];
     let interrupt = true;
+    let failTail: (() => void) | undefined;
+    let committed = false;
     let etag = '"one"';
     const validators: string[] = [];
     const server = createServer((request, response) => {
@@ -2708,7 +2717,13 @@ describe("remote attachment materialization", () => {
       }
       const [, a, b] = /bytes=(\d+)-(\d+)/.exec(request.headers.range ?? "")!;
       starts.push(Number(a));
-      if (interrupt && Number(a) === chunk) { response.writeHead(404); response.end(); return; }
+      if (interrupt && Number(a) === chunk) {
+        // S3 may prefetch the tail before the prefix is durable. Interrupt
+        // specifically after the first checkpoint, independent of HTTP order.
+        failTail = () => { response.writeHead(404); response.end(); };
+        if (committed) failTail();
+        return;
+      }
       response.writeHead(206, { "content-range": `bytes ${a}-${b}/${provider === "webdav" ? "*" : bytes.length}` });
       response.end(bytes.subarray(Number(a), Number(b) + 1));
     });
@@ -2717,14 +2732,20 @@ describe("remote attachment materialization", () => {
     if (!address || typeof address === "string") throw new Error("Missing test port");
     const endpoint = `http://127.0.0.1:${address.port}`;
     const cfg = settings({ attachmentStorageProvider: provider, s3Endpoint: endpoint, attachmentWebdavUrl: endpoint });
-    const download = () => resumeDownload(new NodeVault(root), "tmp", "vault", object, createAttachmentStore(cfg, logger), { check() {}, verifying() {}, progress() {} });
+    const download = () => {
+      committed = false;
+      failTail = undefined;
+      return resumeDownload(new NodeVault(root), "tmp", "vault", object, createAttachmentStore(cfg, logger), {
+        check() {}, verifying() {}, progress() { committed = true; failTail?.(); }
+      });
+    };
     try {
       await expect(download()).rejects.toThrow();
       const part = (await vault.list("tmp/v1")).files.find(p => p.endsWith(".part"))!;
       expect((await vault.stat(part))?.size).toBe(chunk);
       await vault.write(part, new Uint8Array(chunk).buffer);
       await expect(download()).rejects.toThrow("断点分片校验失败");
-      expect(starts).toEqual([0, chunk]);
+      expect([...starts].sort((a,b) => a-b)).toEqual([0, chunk]);
       await expect(download()).rejects.toThrow();
       etag = '"two"';
       await expect(download()).rejects.toThrow("版本已变更");
@@ -2734,7 +2755,9 @@ describe("remote attachment materialization", () => {
       await vault.append(part, encode("uncommitted"));
       interrupt = false;
       const result = await download();
-      expect(starts).toEqual([0, chunk, 0, chunk, 0, chunk, chunk]);
+      expect(starts).toHaveLength(7);
+      for (const i of [0,2,4]) expect(starts.slice(i,i+2).sort((a,b) => a-b)).toEqual([0, chunk]);
+      expect(starts[6]).toBe(chunk);
       expect(validators.at(-1)).toBe(etag);
       expect(await sha256Hex(await vault.read(result.temporary!))).toBe(object.sha256);
       await result.dispose!();
@@ -2743,6 +2766,48 @@ describe("remote attachment materialization", () => {
       server.closeAllConnections(); server.close();
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it("migrates an 8 MiB checkpoint and resumes only durable 2 MiB ranges after cancellation", async () => {
+    const root = await mkdtemp(join(tmpdir(), "team-core-resume-upgrade-"));
+    const vault = new NodeVault(root), chunk = S3_DOWNLOAD_CHUNK_SIZE;
+    const data = new Uint8Array(TRANSFER_CHUNK_SIZE + 4*chunk + 13);
+    for (let i=0; i<data.length; i+=chunk) data.fill(i/chunk, i, i+chunk);
+    const object = { ...entry, size:data.length, sha256:await sha256Hex(data) };
+    const old = await sha256Hex(JSON.stringify(["vault",object.sha256,object.size,TRANSFER_CHUNK_SIZE]));
+    const prefix = data.slice(0,TRANSFER_CHUNK_SIZE);
+    const controller = new AbortController(), starts: number[] = [];
+    const request = vi.spyOn(obsidian,"requestUrl").mockImplementation(async input => {
+      const headers = typeof input === 'string' ? {} : input.headers!;
+      expect(headers['if-match']).toBe('"old"');
+      const [,a,b] = /^bytes=(\d+)-(\d+)$/.exec(headers.range)!;
+      starts.push(Number(a));
+      return {status:206,headers:{'content-range':`bytes ${a}-${b}/${data.length}`,etag:'"old"'},
+        arrayBuffer:data.slice(Number(a),Number(b)+1).buffer,text:'',json:null};
+    });
+    const download = (signal?:AbortSignal) => resumeDownload(vault,"tmp","vault",object,
+      createAttachmentStore(settings({attachmentStorageProvider:"webdav",attachmentWebdavUrl:"https://example.test/"}),logger), {
+        signal, check() { signal?.throwIfAborted(); }, verifying() {},
+        progress(n) { if (signal && n === TRANSFER_CHUNK_SIZE + chunk) controller.abort(new TransferCancelled()); }
+      });
+    try {
+      await vault.write(`tmp/v1/${old}.part`,prefix.buffer);
+      await vault.write(`tmp/v1/${old}.json`,encode(JSON.stringify({version:1,id:old,etag:'"old"',chunks:[await sha256Hex(prefix)]})));
+      await expect(download(controller.signal)).rejects.toBeInstanceOf(TransferCancelled);
+      expect(starts).toEqual([4*chunk,5*chunk,6*chunk]);
+      const files = (await vault.list('tmp/v1')).files;
+      expect(files).toHaveLength(2);
+      const part = files.find(p=>p.endsWith('.part'))!;
+      expect((await vault.stat(part))?.size).toBe(5*chunk);
+      expect(JSON.parse(decode(await vault.read(part.replace(/\.part$/,'.json')))).chunks).toHaveLength(5);
+      await vault.append(part,encode('not committed'));
+      starts.length=0;
+      const result = await download();
+      expect(starts).toEqual([5*chunk,6*chunk,7*chunk,8*chunk]);
+      expect(await sha256Hex(await vault.read(result.temporary!))).toBe(object.sha256);
+      await result.dispose!();
+      expect((await vault.list('tmp/v1')).files).toEqual([]);
+    } finally { request.mockRestore(); await rm(root,{recursive:true,force:true}); }
   });
 
   it("protects a background native PDF tab during public cache cleanup", async()=>{
@@ -2852,11 +2917,13 @@ describe("remote attachment materialization", () => {
     try {
       await vault.write(".team/assets-manifest.json", encode(serializeManifest(manifest)));
       const batch = coordinator.downloadAllAttachments();
-      const reader = coordinator.ensurePublicAsset(path);
+      const onProgress = vi.fn();
+      const reader = coordinator.ensurePublicAsset(path, undefined, false, onProgress);
       await vi.waitFor(() => expect(coordinator.attachmentStatus().jobs[0]?.consumers).toBe(2));
       coordinator.controlDownloads("pause");
       await vi.waitFor(() => expect(coordinator.attachmentStatus().jobs[0]?.consumers).toBe(1));
       finish(); await reader;
+      expect(onProgress.mock.calls).toEqual([[{ loaded: 0, total: 3 }], [{ loaded: 3, total: 3 }]]);
       expect(coordinator.attachmentStatus().batch?.phase).toBe("paused");
       coordinator.controlDownloads("resume"); await batch;
       expect(coordinator.attachmentStatus().batch?.phase).toBe("delivered");
@@ -2879,7 +2946,9 @@ describe("remote attachment materialization", () => {
     const hash = await sha256Hex(data.buffer);
     const attachment = assetPathForHash(hash, "pdf");
     const download = vi.spyOn(S3Transport.prototype, "downloadInChunks").mockImplementation(async (_hash, size, onChunk) => {
-      await onChunk(first.buffer, 0, size);
+      for (let pos = 0; pos < first.length; pos += S3_DOWNLOAD_CHUNK_SIZE) {
+        await onChunk(first.buffer.slice(pos, pos + S3_DOWNLOAD_CHUNK_SIZE), pos, size);
+      }
       await onChunk(last.buffer, first.length, size);
     });
     try {
@@ -2898,7 +2967,7 @@ describe("remote attachment materialization", () => {
       await coordinator.ensureAttachmentsForFile(Object.assign(new TFile(), { path: "私人笔记/Private.md", extension: "md" }));
       expect(download).not.toHaveBeenCalled();
       await coordinator.ensureAttachmentsForFile(file);
-      expect(download).toHaveBeenCalledExactlyOnceWith(hash, data.byteLength, expect.any(Function));
+      expect(download).toHaveBeenCalledExactlyOnceWith(hash, data.byteLength, expect.any(Function), undefined, expect.any(AbortSignal));
       expect(resources.some(path => path.endsWith(".part"))).toBe(true);
       expect(await sha256Hex(await vault.read(attachment))).toBe(hash);
       expect(await vault.exists(`.obsidian/plugins/team-core/.downloads/${hash}.part`)).toBe(false);
@@ -4359,6 +4428,8 @@ describe("Git repository adapter", () => {
       expect(await repo.hasUncommittedChanges()).toBe(false);
       expect(await repo.recoverManagedWorktree()).toEqual({
         changedManagedPaths: [],
+        pathsToStage: [],
+        scannedFiles: 2,
         hasBoundaryRepair: false,
         hasChanges: false
       });
@@ -4371,6 +4442,8 @@ describe("Git repository adapter", () => {
       ]);
       expect(await repo.recoverManagedWorktree()).toEqual({
         changedManagedPaths: ["notes/readme.md"],
+        pathsToStage: ["notes/readme.md"],
+        scannedFiles: 2,
         hasBoundaryRepair: false,
         hasChanges: true
       });

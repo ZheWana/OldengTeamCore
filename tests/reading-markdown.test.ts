@@ -201,20 +201,42 @@ describe("Markdown reading records",()=>{
     expect(store.position(publicPath)).toBeUndefined();
     expect(start().get(ebook)).toEqual(progress);
   });
-  it("renders sorted, linked PDF/EPUB rows, protects comment delimiters and keeps outside bytes",async()=>{
+  it("upgrades the old table on write, preserving links, order and all surrounding bytes",async()=>{
     const {files,start}=fixture(),store=start().markdown!;
     const prefix="\uFEFF---\r\ntype: reading-ledger\r\ncustom: '01'\r\n---\r\n手写  \r\n",suffix="\r\n尾注  \r\n";
-    files.set(ledgerPath,prefix+emptyLedger.slice(emptyLedger.indexOf("<!--")).trimEnd()+suffix);
+    const legacy=prefix+['<!-- team-core:reading-ledger-start -->','| 书籍 | 进度 |','| --- | --- |','| 旧书 | 25% |',
+      '<!-- team-core:reading-ledger-data:v1','{"旧书.pdf":{"page":1,"pageCount":4,"ratio":0,"minutes":6,"updatedAt":9}}','-->','<!-- team-core:reading-ledger-end -->'].join('\r\n')+suffix;
+    files.set(ledgerPath,legacy);
+    await store.refresh();expect(store.minutes('旧书.pdf')).toBe(6);expect(files.get(ledgerPath)).toBe(legacy);
     await store.save(ebook,card,{spineIndex:4,spineCount:18,ratio:.5,updatedAt:20},135);
     await store.save("assets\\a-->b.pdf",undefined,{page:128,pageCount:304,ratio:.45,updatedAt:30},18);
     const text=files.get(ledgerPath)!;
     expect(text.startsWith(prefix)).toBe(true);expect(text.endsWith(suffix)).toBe(true);
-    expect(text).toContain("[[私人笔记/书库/我的书\\|01]] | 25% | 第 5/18 章 | 2 小时 15 分");
-    expect(text).toContain("a--&#62;b.pdf | 42% | 第 128/304 页 | 18 分钟");
-    expect(text.indexOf("第 128")).toBeLessThan(text.indexOf("第 5"));
-    expect(text.match(/-->/g)).toHaveLength(3);
+    expect(text.slice(prefix.length,-suffix.length)).toMatch(/^```team-core-reading\r\n\{[^\r\n]+\}\r\n```$/);
+    expect(text).not.toMatch(/<!--|\| 书籍/);
+    const rows=ledgerDocument(text)!.rows;
+    expect([...rows.keys()]).toEqual(['assets/a-->b.pdf',ebook,'旧书.pdf']);
+    expect(rows.get(ebook)).toMatchObject({card,title:'01',minutes:135,progress:{spineIndex:4,spineCount:18}});
+    expect(rows.get('旧书.pdf')).toEqual(ledgerDocument(legacy)!.rows.get('旧书.pdf'));
+    expect(readingOnlyChange(legacy,text)).toBe(true);
+    expect(readingOnlyChange(legacy,text+'手记')).toBe(false);
+    const other=legacy.replace('"minutes":6','"minutes":12').replace('尾注','新尾注');
+    const merged=mergeReading(legacy,text,other)!;
+    expect(merged.endsWith(suffix.replace('尾注','新尾注'))).toBe(true);
+    expect(ledgerDocument(merged)!.rows.get('旧书.pdf')?.minutes).toBe(12);
+    expect(ledgerDocument(merged)!.rows.size).toBe(3);
+    expect(ledgerDocument(text+legacy)).toBeUndefined();
     expect(ledgerDocument(text)?.rows.get("assets/a-->b.pdf")?.progress?.ratio).toBe(.45);
     expect(files.get(card)).toBe(note);
+  });
+  it('fails closed on ambiguous fences but permits other code and literal marker text in book titles',()=>{
+    const body=emptyLedger+'```js\n1\n```\n';
+    const title='```team-core-reading\n<!-- team-core:reading-ledger-end --> <img src=x>';
+    const text=ledgerDocument(body)!.render(new Map([[ebook,{minutes:4,title}]]));
+    expect(ledgerDocument(text)?.rows.get(ebook)?.title).toBe(title);
+    expect(ledgerDocument(text+'```team-core-reading\n{')).toBeUndefined();
+    expect(ledgerDocument(text.replace('\n```\n','\n'))).toBeUndefined();
+    expect(hasPersonalReading('```team-core-reading\n{')).toBe(true);
   });
   it.each(["wrong type","duplicate block","invalid row","truncated","silent write"])("never retires sources on %s",async kind=>{
     const {files,start,app}=fixture(),old=readingDocument(note)!.render({minutes:13});files.set(card,old);

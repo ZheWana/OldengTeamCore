@@ -3,7 +3,7 @@ import diff3Merge from "diff3";
 import { mergeBoard } from "./kanban-settings";
 import { requestUrl, type RequestUrlParam } from "obsidian";
 import type { AssetManifest, CommitChangeDetails, CommitDocumentChange, CommitPluginChange, Logger, CommitSummary, PendingPublicMove, PublicSyncTransaction, TeamCoreSettings } from "./types";
-import { collectMarkdownReferences, isAssetPath, isManagedPath, isPrivatePath, normalizeVaultPath, type BinaryVault } from "./vault";
+import { collectMarkdownReferences, isAssetPath, isConfigPath, isManagedPath, isPrivatePath, normalizeVaultPath, type BinaryVault } from "./vault";
 import { DEFAULT_BRANCH, FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
 import { ensureAgentsGuide } from "./agents-guide";
 import { ensureGitCliGuardHooks } from "./git-guard";
@@ -60,6 +60,8 @@ export interface GitRemoteInfo {
 /** Authoritative, startup/recovery view of worktree changes. */
 export interface ManagedWorktreeRecovery {
   changedManagedPaths: string[];
+  pathsToStage: string[];
+  scannedFiles: number;
   hasBoundaryRepair: boolean;
   hasChanges: boolean;
 }
@@ -341,7 +343,7 @@ function basename(path: string): string {
   return clean.slice(clean.lastIndexOf("/") + 1);
 }
 
-export function createGitFs(vault: BinaryVault, shouldPruneAssetsDir?: () => boolean) {
+export function createGitFs(vault: BinaryVault) {
   const read = async (path: string, options?: { encoding?: string }): Promise<string | Uint8Array> => {
     const file = cleanPath(path);
     let data: ArrayBuffer;
@@ -383,14 +385,13 @@ export function createGitFs(vault: BinaryVault, shouldPruneAssetsDir?: () => boo
         const listed = await vault.list(cleaned === "." ? "" : cleaned);
         const names = [...(listed.files ?? []), ...(listed.folders ?? [])].map(basename);
         if (cleaned === ".git" || cleaned.startsWith(".git/refs")) return names.filter(name => !isMetadataScratch(name));
-        if ((!cleaned || cleaned === ".") && shouldPruneAssetsDir?.()) {
-          return names.filter((name) => name !== "assets");
-        }
         return names;
       },
       stat: async (path: string) => {
         const value = await vault.stat(cleanPath(path));
         if (!value) throw new GitFsError(`Not found: ${path}`, "ENOENT");
+        // A missing Android mtime is deliberately treated as unstable, forcing
+        // a content check instead of trusting a same-size external overwrite.
         const mtimeMs = value.mtime || Date.now();
         return {
           isFile: () => value.type === "file",
@@ -432,7 +433,6 @@ export function createGitFs(vault: BinaryVault, shouldPruneAssetsDir?: () => boo
 
 export class GitRepository {
   readonly fs;
-  private pruneAssetsOnRootReaddir = false;
   private readonly http: ReturnType<typeof createGitHttp>;
   /** Git trees are immutable; reuse security validation within one operation. */
   private readonly validatedManagedTrees = new Map<string, { files: string[]; sharedPluginIds: string[] }>();
@@ -446,7 +446,7 @@ export class GitRepository {
     private readonly configDir: string,
     private readonly sharedPluginIds: readonly string[] = []
   ) {
-    this.fs = createGitFs(vault, () => this.pruneAssetsOnRootReaddir);
+    this.fs = createGitFs(vault);
     this.http = createGitHttp(logger);
   }
 
@@ -502,7 +502,7 @@ export class GitRepository {
     let candidate = await buildIndex(entries);
     const conflict = await this.readConflictState();
     if (!conflict) {
-      const shadow = createGitFs(this.vault, () => this.pruneAssetsOnRootReaddir);
+      const shadow = createGitFs(this.vault);
       const { readFile, writeFile, lstat } = shadow.promises;
       const tracked = new Map(entries.map(entry => [entry.filepath, entry]));
       // Record the stat *before* hashing. Reuse it only for verified matches,
@@ -524,7 +524,7 @@ export class GitRepository {
         else throw new Error(`重建索引时拒绝写入：${file}`);
       };
       const shared = await this.currentSharedPluginIds();
-      const changes = await this.readStatusMatrix(shadow, undefined, shared);
+      const changes = await this.readStatusMatrix(shadow, shared, undefined, true);
       const modified: string[] = [];
       for (const [path, baseline, workdir] of changes) {
         if (baseline === workdir) continue;
@@ -1018,13 +1018,13 @@ export class GitRepository {
     return this.sharedPluginIds;
   }
 
-  async stageManagedChanges(excludedPaths: readonly string[] | (() => readonly string[]) = []): Promise<string[]> {
+  async stageManagedChanges(excludedPaths: readonly string[] | (() => readonly string[]) = [], paths?: readonly string[]): Promise<string[]> {
     const sharedPluginIds = await this.currentSharedPluginIds();
     await this.repairPrivateIndexBoundary();
     const currentExcluded = (): Set<string> => new Set(
       (typeof excludedPaths === "function" ? excludedPaths() : excludedPaths).map(normalizeVaultPath)
     );
-    const matrix = await this.publicStatusMatrix();
+    const matrix = await this.publicStatusMatrix(sharedPluginIds, paths);
     const preserveDivergent = matrix.some(([, , , stage]) => stage === 3) && Boolean(await this.headOid());
     const changed: string[] = [];
     for (const [filepath, head, workdir, stage] of matrix) {
@@ -1070,7 +1070,7 @@ export class GitRepository {
     await this.repairPrivateIndexBoundary();
     const excluded = new Set((typeof excludedPaths === "function" ? excludedPaths() : excludedPaths).map(normalizeVaultPath));
     const candidates = [...new Set(paths.map(normalizeVaultPath).filter(Boolean))].filter((path) => !isPrivatePath(path));
-    const statusByPath = new Map((await this.publicStatusMatrix(candidates))
+    const statusByPath = new Map((await this.publicStatusMatrix(sharedPluginIds, candidates))
       .map((entry) => [normalizeVaultPath(entry[0]), entry]));
     for (const path of candidates) {
       if (excluded.has(path)) {
@@ -1809,7 +1809,7 @@ export class GitRepository {
 
   private async hasUnstagedPublicChanges(): Promise<boolean> {
     const sharedPluginIds = await this.currentSharedPluginIds();
-    const matrix = await this.publicStatusMatrix();
+    const matrix = await this.publicStatusMatrix(sharedPluginIds);
     return matrix.some(([path, _head, workdir, stage]) => (
       isManagedPath(path, this.configDir, sharedPluginIds) && workdir !== stage
     ));
@@ -2359,7 +2359,7 @@ export class GitRepository {
 
   async hasUncommittedChanges(): Promise<boolean> {
     const sharedPluginIds = await this.currentSharedPluginIds();
-    const matrix = await this.publicStatusMatrix();
+    const matrix = await this.publicStatusMatrix(sharedPluginIds);
     return matrix.some(([filepath, head, workdir, stage]) => {
       if (isManagedPath(filepath, this.configDir, sharedPluginIds)) return head !== workdir || workdir !== stage;
       return head !== 0 || stage !== 0;
@@ -2374,7 +2374,7 @@ export class GitRepository {
     const candidates = [...new Set(paths.map(normalizeVaultPath).filter(Boolean))].filter((path) => !isPrivatePath(path));
     if (!candidates.length) return false;
     const sharedPluginIds = await this.currentSharedPluginIds();
-    const matrix = await this.publicStatusMatrix(candidates);
+    const matrix = await this.publicStatusMatrix(sharedPluginIds, candidates);
     return matrix.some(([filepath, head, workdir, stage]) => (
       isManagedPath(filepath, this.configDir, sharedPluginIds) && (head !== workdir || workdir !== stage)
     ));
@@ -2387,16 +2387,40 @@ export class GitRepository {
    */
   async recoverManagedWorktree(): Promise<ManagedWorktreeRecovery> {
     const sharedPluginIds = await this.currentSharedPluginIds();
-    const matrix = await this.publicStatusMatrix();
+    const matrix = await this.publicStatusMatrix(sharedPluginIds);
     const changedManagedPaths: string[] = [];
+    const pathsToStage: string[] = [];
     let hasBoundaryRepair = false;
     for (const [path, head, workdir, stage] of matrix) {
-      if (head === workdir && workdir === stage) continue;
-      if (isManagedPath(path, this.configDir, sharedPluginIds)) changedManagedPaths.push(normalizeVaultPath(path));
-      else hasBoundaryRepair = true;
+      // A clean but accidentally tracked local config still needs untracking.
+      if (head === workdir && workdir === stage) {
+        if (head && isConfigPath(path, this.configDir) && !isManagedPath(path, this.configDir, sharedPluginIds)) {
+          hasBoundaryRepair = true;
+          pathsToStage.push(path);
+        }
+        continue;
+      }
+      // Purely untracked, unmanaged files are outside Git's boundary. They
+      // must not trigger a second full status scan and staging pass.
+      if (head === 0 && stage === 0 && !isManagedPath(path, this.configDir, sharedPluginIds)) continue;
+      if (isManagedPath(path, this.configDir, sharedPluginIds)) {
+        changedManagedPaths.push(normalizeVaultPath(path));
+        pathsToStage.push(path);
+      } else if (head !== 0 || stage !== 0) {
+        hasBoundaryRepair = true;
+        pathsToStage.push(path);
+      }
     }
+    this.logger.debug("Managed worktree recovery scan", {
+      scannedFiles: matrix.length,
+      changedPaths: pathsToStage.length,
+      changedManagedPaths: changedManagedPaths.length,
+      boundaryRepairs: hasBoundaryRepair ? 1 : 0
+    });
     return {
       changedManagedPaths: [...new Set(changedManagedPaths)].sort(),
+      pathsToStage: [...new Set(pathsToStage)].sort(),
+      scannedFiles: matrix.length,
       hasBoundaryRepair,
       hasChanges: changedManagedPaths.length > 0 || hasBoundaryRepair
     };
@@ -2409,7 +2433,7 @@ export class GitRepository {
    */
   async listPublicWorktreeChanges(): Promise<PublicWorktreeChange[]> {
     const sharedPluginIds = await this.currentSharedPluginIds();
-    const matrix = await this.publicStatusMatrix();
+    const matrix = await this.publicStatusMatrix(sharedPluginIds);
     const changes: PublicWorktreeChange[] = [];
     for (const [path, head, workdir, stage] of matrix) {
       if (!isManagedPath(path, this.configDir, sharedPluginIds)) continue;
@@ -2435,7 +2459,7 @@ export class GitRepository {
     const sharedPluginIds = await this.currentSharedPluginIds();
     const gitCandidates = candidates.filter((move) => isManagedPath(move.from, this.configDir, sharedPluginIds)
       && isManagedPath(move.to, this.configDir, sharedPluginIds));
-    const statuses = new Map((await this.publicStatusMatrix(gitCandidates.flatMap((move) => [move.from, move.to])))
+    const statuses = new Map((await this.publicStatusMatrix(sharedPluginIds, gitCandidates.flatMap((move) => [move.from, move.to])))
       .map((status) => [normalizeVaultPath(status[0]), status]));
     const actual: PendingPublicMove[] = [];
     for (const move of candidates) {
@@ -2459,18 +2483,18 @@ export class GitRepository {
       path && isManagedPath(path, this.configDir, sharedPluginIds)
     )))];
     if (!candidates.length) return [];
-    const matrix = await this.publicStatusMatrix(candidates);
+    const matrix = await this.publicStatusMatrix(sharedPluginIds, candidates);
     return matrix
       .filter(([path, head, workdir]) => isManagedPath(path, this.configDir, sharedPluginIds) && head !== 0 && workdir === 0)
       .map(([path]) => normalizeVaultPath(path))
       .sort();
   }
 
-  private async publicStatusMatrix(paths?: readonly string[]): Promise<Array<[string, number, number, number]>> {
-    return this.withHealthyIndex(() => this.readStatusMatrix(this.fs, paths));
+  private async publicStatusMatrix(sharedPluginIds: readonly string[], paths?: readonly string[]): Promise<Array<[string, number, number, number]>> {
+    return this.withHealthyIndex(() => this.readStatusMatrix(this.fs, sharedPluginIds, paths));
   }
 
-  private async readStatusMatrix(fs: ReturnType<typeof createGitFs>, paths?: readonly string[], recoverySharedIds?: readonly string[]): Promise<Array<[string, number, number, number]>> {
+  private async readStatusMatrix(fs: ReturnType<typeof createGitFs>, sharedPluginIds: readonly string[], paths?: readonly string[], rebuilding = false): Promise<Array<[string, number, number, number]>> {
     if (paths) {
       const filepaths = [...new Set(paths.map(normalizeVaultPath).filter(Boolean))].filter((path) => !isPrivatePath(path));
       if (!filepaths.length) return [];
@@ -2478,34 +2502,51 @@ export class GitRepository {
     }
     const root = await this.vault.list("");
     const indexed = await git.listFiles({ fs, dir: "" });
-    const headed = await git.listFiles({ fs, dir: "", ref: "HEAD" }).catch(() => [] as string[]);
-    const trackedAssets = new Set<string>(recoverySharedIds ? [] :
-      [...indexed, ...headed].map(normalizeVaultPath).filter((path) => isAssetPath(path))
-    );
-    const roots = [...(root.files ?? []), ...(root.folders ?? []), ...indexed, ...headed]
-      .map(normalizeVaultPath)
+    // Never prune from a partial HEAD listing. Only an unborn branch has no tree.
+    const headed = await git.listFiles({ fs, dir: "", ref: "HEAD" }).catch(async (error: unknown) => {
+      if (error instanceof git.Errors.NotFoundError && !await this.headOid()) return [];
+      throw error;
+    });
+    const tracked = [...new Set([...indexed, ...headed])].map(normalizeVaultPath);
+    const trackedAssets = new Set(rebuilding ? [] : tracked.filter(isAssetPath));
+    const config = normalizeVaultPath(this.configDir);
+    const underConfig = (path: string) => !!config && (path === config || path.startsWith(`${config}/`));
+    // Both sides matter: a staged deletion exists only in HEAD, a new entry
+    // only in the index. Keep their ancestors without exposing sibling trees.
+    const trackedConfig = tracked.filter(underConfig);
+    const configPaths = treeParents([...trackedConfig, ...sharedPluginIds.map(id => `${config}/plugins/${id}`)]);
+    for (const path of trackedConfig) configPaths.add(path);
+    const trackedPaths = treeParents(tracked);
+    for (const path of tracked) trackedPaths.add(path);
+    const visible = (path: string) => configPaths.has(path) || isManagedPath(path, config, sharedPluginIds) || trackedPaths.has(path);
+    const roots = [...[...(root.files ?? []), ...(root.folders ?? [])].map(normalizeVaultPath), ...tracked]
       .map((path) => path.split("/", 1)[0])
       .filter((path) => path && !isPrivatePath(path) && path !== ".git" && path !== "assets");
     const filepaths = [...new Set([...roots, ...trackedAssets])].sort();
-    const prevPrune = this.pruneAssetsOnRootReaddir;
-    this.pruneAssetsOnRootReaddir = trackedAssets.size === 0;
-    try {
-      return await git.statusMatrix({
-        fs,
-        refresh: !recoverySharedIds,
-        dir: "",
-        filepaths: filepaths.length ? filepaths : [".team"],
-        filter: (filepath) => {
-          const normalized = normalizeVaultPath(filepath);
-          if (recoverySharedIds && !isManagedPath(normalized, this.configDir, recoverySharedIds)) return false;
-          if (isPrivatePath(normalized)) return false;
-          if (normalized === "assets" || isAssetPath(normalized)) return trackedAssets.has(normalized) || (normalized === "assets" && trackedAssets.size > 0);
-          return true;
-        }
+    // isomorphic-git reads children before calling filter; filtering there
+    // alone still walks the directory. Scope pruning to this matrix only.
+    const readdir = async (path: string) => {
+      const dir = normalizeVaultPath(path);
+      const names = await fs.promises.readdir(path);
+      if (dir && !underConfig(dir) && !config.startsWith(`${dir}/`)) return names;
+      return names.filter(name => {
+        if (!dir && name === "assets") return trackedAssets.size > 0;
+        return visible(dir ? `${dir}/${name}` : name);
       });
-    } finally {
-      this.pruneAssetsOnRootReaddir = prevPrune;
-    }
+    };
+    return git.statusMatrix({
+      fs: { promises: { ...fs.promises, readdir } },
+      refresh: !rebuilding,
+      dir: "",
+      filepaths: filepaths.length ? filepaths : [".team"],
+      filter: (filepath) => {
+        const normalized = normalizeVaultPath(filepath);
+        if (rebuilding && !isManagedPath(normalized, config, sharedPluginIds)) return false;
+        if (isPrivatePath(normalized)) return false;
+        if (normalized === "assets" || isAssetPath(normalized)) return trackedAssets.has(normalized) || (normalized === "assets" && trackedAssets.size > 0);
+        return visible(normalized);
+      }
+    });
   }
 
   /** Clear pre-existing staged executable-bit noise after opting out of file modes. */

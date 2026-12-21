@@ -10,6 +10,8 @@ const index = root+'index.json';
 // Loopback only. Seed independent downloads and verify the client uploads against
 // the original host bytes, including the completed multipart object.
 export function androidS3(downloads) {
+  const size=downloads.get('assets/returned.pdf').length, chunk=2*1024*1024;
+  const expectedRanges=Array.from({length:Math.ceil(size/chunk)},(_,i)=>[i*chunk,Math.min((i+1)*chunk,size)-1]);
   const objects = new Map(), parts = new Map(), entries = {};
   const stats = { putPeak:0, getPeak:0, parts:[], ranges:[], commits:0, errors:[], requests:[] };
   const active = { GET:0, PUT:0 };
@@ -80,7 +82,7 @@ export function androidS3(downloads) {
     return reply(404);
   }
   const server=createServer((req,res)=>request(req,res).catch(e=>{stats.errors.push(e.message);res.writeHead(400);res.end();}));
-  return {server,stats,hold,verify(uploads){
+  return {server,stats,hold,rangeCount:expectedRanges.length,verify(uploads){
     assert.deepEqual(stats.errors,[]);
     const manifest=JSON.parse(objects.get(index)).entries;
     for(const [name,bytes] of uploads){
@@ -89,6 +91,6 @@ export function androidS3(downloads) {
     }
     assert.equal(stats.commits,1);assert.equal(stats.putPeak,4);assert.equal(stats.getPeak,4);
     assert.deepEqual(stats.parts,[8388608,uploads.get('assets/ocean.epub').length-8388608,8388608,uploads.get('assets/tide.pdf').length-8388608]);
-    assert.deepEqual(stats.ranges,[[0,8388607],[8388608,downloads.get('assets/returned.pdf').length-1]]);
+    assert.deepEqual(stats.ranges.slice().sort((a,b)=>a[0]-b[0]),expectedRanges);
   }};
 }

@@ -126,6 +126,47 @@ describe('Git confirmation, index recovery and joint command boundaries',{timeou
       exact(disk(a.root,p+'keep.md'),Buffer.from('PRIVATE_ONLY_keep'),'keep');expect(dav.history).toHaveLength(1);
     }finally{vi.unstubAllGlobals();}
   });
+  it.each([true,false])('yields the startup poll to a queued manual sync (manual first: %s)',async manualFirst=>{
+    const {b,bare}=await lab();b.sync.stop();
+    const blocked=gate(),stage=vi.spyOn(GitRepository.prototype,'stageSharedPluginWorktreeChanges');
+    const fingerprint=vi.spyOn(GitRepository.prototype,'sharedPluginWorktreeFingerprint');
+    try{
+      b.plan.add({op:'read',path:/^\.gitignore$/,action:blocked.pause});
+      const inspection=b.sync.refreshState();await blocked.entered;
+      writeFileSync(join(b.root,plugin),'{"queued":1}');
+      if(!manualFirst)b.sync.start();
+      const request=b.sync.runManual();
+      if(manualFirst)b.sync.start();
+      blocked.release();await inspection;await request;await b.sync['queue'].idle;
+      b.plan.verify();expect(fingerprint).not.toHaveBeenCalled();expect(stage).toHaveBeenCalledOnce();
+      expect(b.changes).toEqual([[plugin]]);expect(tree(bare,'main').get(plugin)?.toString()).toBe('{"queued":1}');
+    }finally{blocked.release();b.sync.stop();stage.mockRestore();fingerprint.mockRestore();}
+  });
+  it('retains a full first poll after a manual request fails before staging',async()=>{
+    const {b,bare}=await lab();b.sync.stop();
+    const stage=vi.spyOn(GitRepository.prototype,'stageSharedPluginWorktreeChanges');
+    try{
+      b.config.publicSyncTransactionInvalid=true;
+      const request=b.sync.runManual();b.sync.start();await request;
+      expect(b.sync.snapshot().state).toBe('error');expect(stage).not.toHaveBeenCalled();
+      delete b.config.publicSyncTransactionInvalid;
+      writeFileSync(join(b.root,plugin),'[]');
+      await b.sync['pollSharedPluginChanges'](false,b.sync['sharedPluginPollGeneration']);
+      expect(stage).toHaveBeenCalledOnce();expect(tree(b.root,':index').get(plugin)?.toString()).toBe('[]');
+      expect(tree(bare,'main').get(plugin)?.toString()).toBe('{}');
+    }finally{b.sync.stop();stage.mockRestore();}
+  });
+  it('reports actual preparation and inspection stages on a cold restart',async()=>{
+    const l=await lab(),debug=vi.spyOn(logger,'debug');
+    try{
+      await l.restart('b');
+      const ms=expect.any(Number);
+      expect(debug).toHaveBeenCalledWith('Synchronization timings',{operation:'prepareVault',totalMs:ms,
+        stagesMs:expect.objectContaining({recoverInstalls:ms,restoreMarkers:ms,readingRecords:ms,gitHooks:ms})});
+      expect(debug).toHaveBeenCalledWith('Synchronization timings',{operation:'inspectPublicState',totalMs:ms,
+        stagesMs:expect.objectContaining({recoverManagedWorktree:ms,attachmentCheck:ms,stagedCheck:ms})});
+    }finally{debug.mockRestore();}
+  });
   it('observes a no-event same-size plugin rewrite on poll 20, checks at 800 ms and waits for 60 seconds of quiet',async()=>{
     const {b,bare}=await lab(),head=oid(bare,'main');b.sync.stop();
     const config=join(b.root,plugin),stamp=new Date('2025-01-01T00:00:00Z');utimesSync(config,stamp,stamp);

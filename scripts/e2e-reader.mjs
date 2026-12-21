@@ -22,6 +22,11 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const path = `assets/tc-sha256-${hash(data)}.epub`;
 const large = fixtureEpub({padding: 9*1024*1024, nav:false});
 const largePath = `assets/tc-sha256-${hash(large)}.epub`;
+const remote = fixtureEpub({padding: 10*1024*1024});
+const remoteHash = hash(remote), remotePath = `assets/tc-sha256-${remoteHash}.epub`;
+const ranges = [];
+const pendingSuffix = [];
+let holdSuffix = true;
 const local = () => {
   const config = JSON.parse(readFileSync(desktop.path(`${pluginDir}/data.json`), 'utf8'));
   return {readingPreferences:config.readingPreferences,readingProgress:{[path]:readingRecord(desktop,path)}};
@@ -29,6 +34,17 @@ const local = () => {
 const traffic = [];
 const server = createServer((req,res) => {
   traffic.push([req.method, req.url]);
+  if (req.method === 'GET' && req.url.endsWith('/'+remoteHash)) {
+    const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '');
+    if (!range) return res.writeHead(416).end();
+    const start = Number(range[1]), end = Number(range[2]);
+    ranges.push([start,end]);
+    const send = () => res.writeHead(206, {'Content-Range':`bytes ${start}-${end}/${remote.length}`,
+      'Content-Length':end-start+1, ETag:'"book-v1"'}).end(remote.subarray(start,end+1));
+    if (start && holdSuffix) pendingSuffix.push(send);
+    else send();
+    return;
+  }
   if (req.method !== 'GET' || !req.url.endsWith('/'+hash(data))) return res.writeHead(404).end();
   res.writeHead(200, { 'Content-Type': 'application/epub+zip', 'Content-Length': data.length }).end(data);
 });
@@ -39,15 +55,17 @@ try {
   const card = ebook => `---\ntype: book\nebook: "[[${ebook}]]"\n---\n`;
   desktop.put('书.md',card(path));
   desktop.put('大书.md',card(largePath));
+  desktop.put('远洋.md',card(remotePath));
   desktop.put('群岛.md',card('assets/islands.epub'));
   desktop.put('assets/islands.epub',fixtureEpub({extraChapters:4,characterErrors:true,illustrations:true}));
   desktop.put(largePath,large);
-  desktop.json('.team/assets-manifest.json', { version:1, files: { [path]: {sha256:hash(data), size:data.length, mime:'application/epub+zip',uploadedAt:new Date().toISOString(),uploadedBy:'fixture'} }, retired:{} });
+  const entry = bytes => ({sha256:hash(bytes), size:bytes.length, mime:'application/epub+zip',uploadedAt:new Date().toISOString(),uploadedBy:'fixture'});
+  desktop.json('.team/assets-manifest.json', { version:1, files: { [path]:entry(data), [remotePath]:entry(remote) }, retired:{} });
   desktop.json(`${pluginDir}/ai-bridge-seq.json`,{sequence:41});
   desktop.json(`${pluginDir}/inbox-board.json`,{items:['fixture']});
   const { evaluate, send } = await desktop.start({ aiBridgeEnabled:true, gitUsername:'Alice', lazyAttachments:true, attachmentStorageProvider:'webdav', attachmentWebdavUrl:`${endpoint}/`,readingProgress:{'旧书.epub':{spineIndex:1,ratio:.25,updatedAt:12}},privateSyncState:{version:1,entries:{}},diagnosticLogs:[] });
   const pluginJson = name=>JSON.parse(readFileSync(desktop.path(`${pluginDir}/${name}.json`),'utf8'));
-  const migrated = pluginJson('local-state');
+  const migrated = await until(()=>pluginJson('local-state'),'local state migration');
   assert.equal(migrated.aiBridgeSeq,41);
   assert.deepEqual(migrated.inboxBoard,{items:['fixture']});
   await until(()=>readingRecord(desktop,'旧书.epub')?.updatedAt===12 && !pluginJson('local-state').readingProgress?.['旧书.epub'],'legacy ledger');
@@ -330,6 +348,48 @@ try {
     assert.equal(traffic.length,1);
     assert.equal(readFileSync(desktop.path('书.md'),'utf8'),card(path));
   });
+  await run('on-demand-range-progress-touch-cancel-and-resume',async()=>{
+    const chunk = 2*1024*1024, action = q('.tc-download-card button');
+    const expected = Array.from({length:Math.ceil(remote.length/chunk)},(_,i)=>[i*chunk,Math.min((i+1)*chunk,remote.length)-1]);
+    const byOffset = (a,b)=>a[0]-b[0];
+    await open('远洋');
+    await until(()=>pendingSuffix.length===3,'three ranges pending');
+    assert.deepEqual(ranges.slice().sort(byOffset),expected.slice(0,4));
+    await wait(`${q('.tc-download-card progress')}?.value===${chunk}`,'first range received');
+    assert.equal(await evaluate(`${q('.tc-download-card progress')}.max`),remote.length);
+    assert.match(await evaluate(`${v}.textContent`),/正在下载《远洋》2\.0 MB \/ 10\.0 MB · 20%取消下载/);
+    const fits = `(()=>{const c=${q('.tc-download-card')}, r=c.getBoundingClientRect(), p=${v}.getBoundingClientRect();
+      return c.scrollWidth<=c.clientWidth && Math.abs(r.left+r.right-p.left-p.right)<3 && Math.abs(r.top+r.bottom-p.top-p.bottom)<3 && ${action}.offsetHeight>=44})()`;
+    assert.ok(await evaluate(fits));
+    try {
+      await send('Emulation.setDeviceMetricsOverride',{width:360,height:720,deviceScaleFactor:1,mobile:false});
+      await send('Emulation.setTouchEmulationEnabled',{enabled:true});
+      await wait(`innerWidth===360 && ${v}.clientWidth>=310 && ${fits}`,'centered narrow download');
+      const tap = async () => {
+        const r = await evaluate(`${action}.getBoundingClientRect().toJSON()`);
+        await send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:r.x+r.width/2,y:r.y+r.height/2}]});
+        await send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+      };
+      await tap();
+      await wait(`${v}.textContent.includes('已取消下载') && ${action}.textContent==='重新下载'`,'cancelled');
+      assert.equal(existsSync(desktop.path(remotePath)),false);
+      pendingSuffix.splice(0).forEach(send=>send());
+      await tap();
+      await wait(`!!${q('.tc-download-card progress')}`,'fresh reader request');
+      await until(()=>pendingSuffix.length===3,'resumed window pending');
+      assert.deepEqual(ranges.slice(4).sort(byOffset),expected.slice(1,4));
+      holdSuffix = false;
+      pendingSuffix.splice(0).reverse().forEach(send=>send());
+      await chapter('海岸');
+      assert.deepEqual(ranges.slice(4).sort(byOffset),expected.slice(1));
+      assert.equal(hash(readFileSync(desktop.path(remotePath))),remoteHash);
+      assert.equal(await evaluate(`!!${q('.tc-reader-download')}`),false);
+    } finally {
+      await send('Emulation.setTouchEmulationEnabled',{enabled:false});
+      await send('Emulation.clearDeviceMetricsOverride');
+    }
+    await close();
+  });
   await run('six-chapter-scroll-window-releases-distant-content',async()=>{
     await open('群岛');await chapter('海岸');await button('连续滚动');
     assert.equal(await evaluate(`app.workspace.activeLeaf.view.book.title`),'航海 & 日志 ©');
@@ -524,12 +584,12 @@ try {
     await evaluate(`app.workspace.getLeaf('tab').openFile(app.vault.getFileByPath('群岛.md'))`);
     await wait(`${q('.workspace-leaf.mod-active .tc-book-stats')}?.textContent.includes('已读 ${label}')`,'card reads elapsed time');
   });
-  await run('ledger-reading-mode-shows-clickable-table-without-json',async()=>{
+  await run('ledger-reading-mode-shows-clickable-cards-without-json',async()=>{
     await evaluate(`app.workspace.getLeaf('tab').openFile(app.vault.getFileByPath('私人笔记/阅读记录.md'),{state:{mode:'preview'}})`);
-    const table='.workspace-leaf.mod-active .markdown-preview-view table';
-    await wait(`${q(table)}?.innerText.includes('累计时长') && ${q(table)}?.innerText.includes('群岛')`,'rendered reading table');
-    assert.doesNotMatch(await evaluate(`${q(table)}.closest('.markdown-preview-view').innerText`),/reading-ledger-data|spineIndex|updatedAt/);
-    await evaluate(`[...${q(table)}.querySelectorAll('a.internal-link')].find(a=>a.textContent==='群岛').click()`);
+    const cards='.workspace-leaf.mod-active .markdown-preview-view .tc-ledger';
+    await wait(`${q(cards)}?.innerText.includes('累计') && ${q(cards)}?.innerText.includes('群岛')`,'rendered reading cards');
+    assert.doesNotMatch(await evaluate(`${q(cards)}.closest('.markdown-preview-view').innerText`),/reading-ledger-data|team-core-reading|spineIndex|updatedAt|tc-sha256-/);
+    await evaluate(`[...${q(cards)}.querySelectorAll('button.tc-ledger-title')].find(a=>a.textContent==='群岛').click()`);
     await wait(`app.workspace.getActiveFile()?.path==='群岛.md'`,'open linked card');
   });
   assert.deepEqual(desktop.consoleMessages,[]);

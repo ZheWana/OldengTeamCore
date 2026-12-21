@@ -912,7 +912,7 @@ async function mobileProgress() {
     await begin();
     await visible(button);
     await wait(`${q(modal+' progress')}?.value>0 && ${q(modal+' .team-core-mobile-sync-item')}?.textContent.length>0`,'nonempty private sync progress',25000);
-    await until(()=>mock.stats.requests.includes('HEAD hit') && mock.stats.ranges.length===2,'remote download staged',20000);
+    await until(()=>mock.stats.requests.includes('HEAD hit') && mock.stats.ranges.length===mock.rangeCount,'remote download staged',20000);
     report.mobileProgress=await evaluate(`(()=>{
       const m=${q(modal)},b=m.querySelector('progress'),p=${plugin}.coordinator.snapshot().progress;
       const backdrop=m.parentElement.querySelector('.modal-bg');

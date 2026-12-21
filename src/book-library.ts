@@ -15,6 +15,7 @@ import { pastedImageTargetPath, createVaultAdapter, isImageAttachmentPath, isMan
 import type { ReadingState } from "./reading-state";
 import { readingKeys } from "./reading-markdown";
 import type { ExternalBook } from "./external-pdf";
+import type { DownloadProgress } from "./attachment-transfer-machine";
 
 export interface BookInput {
   title: string;
@@ -127,7 +128,7 @@ export class BookLibrary {
     return () => this.moveListeners.delete(listener);
   }
   constructor(private readonly app: App, private readonly username: () => string,
-    readonly ensureAsset: (path: string, signal?: AbortSignal, cover?: boolean) => Promise<void>, private staged: () => Promise<void>, readonly reading: ReadingState,
+    readonly ensureAsset: (path: string, signal?: AbortSignal, cover?: boolean, onProgress?: DownloadProgress) => Promise<void>, private staged: () => Promise<void>, readonly reading: ReadingState,
     readonly manageAsset?: (path: string) => void) {
     this.annotations = new BookAnnotations(app, username, staged);
     this.recent=new RecentBooks(app.vault.adapter);

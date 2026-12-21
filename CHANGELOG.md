@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.5 - 2026-12-21
+
+- Render `私人笔记/阅读记录.md` as interactive reading cards showing progress, reading time, and last-read timestamps, with one-click jump to continue reading or open the book card.
+- Show a centered download progress card when opening uncached public ebooks, with live transfer progress, cancel, and resumable retry; download large ebooks with 2 MiB 3-way concurrent range requests for faster first-open speed.
+- Show the mobile sync progress modal immediately on tap, and significantly speed up cold-start local workspace checks by skipping unmanaged `.obsidian` paths and duplicate recovery scans.
+- Bypass local HTTP caching on S3 `GET` and `HEAD` requests so consecutive private-note syncs always read the latest remote manifest.
+
 ## 0.3.4 - 2026-12-20
 
 - See all library books in `私人笔记/阅读记录.md`, sorted by last read. Progress and time migrate automatically and sync book by book. Turning pages no longer changes book cards.

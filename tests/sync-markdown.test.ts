@@ -6,7 +6,7 @@ import {createServer} from 'node:http';
 import {GitRepository} from '../src/git';
 import {logger} from './sync-fixtures';
 import {lab} from './sync-lab/lab';
-import {digest,disk,exact,publicTree,tree,json,pending,statePath,dir,indexOfDav,oid} from './sync-lab/oracle';
+import {digest,disk,exact,publicTree,tree,json,pending,statePath,dir,indexOfDav,oid,ledgerEntries as entries} from './sync-lab/oracle';
 import {emptyLedger,ledgerDocument,ledgerName,ledgerPath} from '../src/reading-markdown';
 import {board,privateRoot as p} from './device-pair';
 import {FaultPlan,gate} from './sync-lab/faults';
@@ -14,7 +14,6 @@ import {annotation,note} from './sync-lab/accidents';
 
 const pdf='assets/mixed.pdf',hashPath='阅读记录/'+digest(pdf).slice(0,24)+'.md';
 const legacy=(page:number,time:number,minutes:number,card=false)=>`---\n${card?`type: book\nebook: "[[${pdf}]]"`:`type: reading-record\nreading_source: "${pdf}"`}\nreading_progress: 0.4\nreading_position: ${page}\nreading_count: 10\nreading_updated: ${time}\nreading_minutes: ${minutes}\n---\n`;
-const entries=(text:Buffer)=>JSON.parse(text.toString().split('reading-ledger-data:v1\n')[1].split('\n-->')[0]);
 
 describe('Markdown on two real disks',{timeout:45000},()=>{
   it('protects a unique legacy card migrated at the final local ledger deletion boundary',async()=>{
@@ -196,6 +195,25 @@ describe('Markdown on two real disks',{timeout:45000},()=>{
     expect(entries(l.dav.files.get('/'+remote[ledgerName].objectKey)!)[pdf]).toMatchObject({page:4,updatedAt:10,minutes:1});
     expect(disk(a.root,p+path)?.toString()??'').not.toContain('reading_position');
   });
+  it('converges a table-era edit and a fenced ledger after offline reading and a cold start',async()=>{
+    const l=await lab(false),{a,b}=l;
+    const old=['---','type: reading-ledger','---','','手记  ','<!-- team-core:reading-ledger-start -->',
+      '| 书籍 | 进度 |','| --- | --- |','| 甲 | 40% |','<!-- team-core:reading-ledger-data:v1',
+      '{"甲.pdf":{"page":4,"pageCount":10,"ratio":0.4,"updatedAt":10,"minutes":2}}','-->','<!-- team-core:reading-ledger-end -->','尾注  ',''].join('\r\n');
+    await a.edit(ledgerPath,old);await a.sync.syncPrivateNotes();await b.sync.syncPrivateNotes();
+    exact(disk(b.root,ledgerPath),Buffer.from(old),ledgerPath);
+    await a.reading.markdown!.save('乙.epub',undefined,{spineIndex:1,ratio:.5,updatedAt:30},3);
+    await b.edit(ledgerPath,old.replace('"minutes":2','"minutes":12').replace('尾注','新版尾注'));
+    for(const d of [b,a,b])await d.sync.syncPrivateNotes();
+    const bytes=disk(a.root,ledgerPath)!;
+    expect(entries(bytes)).toEqual({'甲.pdf':{page:4,pageCount:10,ratio:.4,updatedAt:10,minutes:12},'乙.epub':{spineIndex:1,ratio:.5,updatedAt:30,minutes:3}});
+    expect(bytes.toString()).toContain('手记  \r\n```team-core-reading\r\n');
+    expect(bytes.toString().endsWith('```\r\n新版尾注  \r\n')).toBe(true);
+    for(const id of ['a','b'] as const){
+      const d=await l.restart(id);exact(disk(d.root,ledgerPath),bytes,ledgerPath);
+      expect(d.reading.markdown!.minutes('甲.pdf')).toBe(12);expect(d.reading.get('乙.epub')?.spineIndex).toBe(1);
+    }
+  });
   it('combines concurrent first books, respects row deletion vs unchanged and keeps updates against deletion',async()=>{
     const l=await lab(false),{a,b}=l;
     for(const [d,key] of [[a,'甲.epub'],[b,'乙.epub']] as const)await d.reading.markdown!.save(key,undefined,{spineIndex:1,ratio:.5,updatedAt:10},3);
@@ -233,8 +251,8 @@ describe('Markdown on two real disks',{timeout:45000},()=>{
     // Same graph, but the old data is already an ancestor of the advertised tip.
     await expect(repo.guardOutgoingReading(clean)).resolves.toBe(merge);
   });
-  it('detects a ledger marker split across two large attachment chunks before uploading siblings',async()=>{
-    const {a,dav}=await lab(),path='assets/archive.bin',marker='<!-- team-core:reading-ledger-start -->';
+  it.each(['<!-- team-core:reading-ledger-start -->','```team-core-reading\n{}\n```'])('detects a ledger marker split across two large attachment chunks before uploading siblings: %#',async marker=>{
+    const {a,dav}=await lab(),path='assets/archive.bin';
     const body='x'.repeat(8*1024*1024-16)+marker;
     await a.edit('assets/first.pdf','ok');await a.edit(path,body);const start=dav.requests.length;
     await a.sync.syncPublicNotes();expect(a.notices.join()).toMatch(/阅读记录/);
@@ -293,7 +311,7 @@ describe('Markdown on two real disks',{timeout:45000},()=>{
     await b.reading.markdown!.save(ebook,card,{page:2,pageCount:10,ratio:0.2,updatedAt:30},1);
     for(const d of personal?[a,b,a]:[b,a,b])await d.sync.syncPrivateNotes();
     const expected=disk(a.root,path)!;
-    expect(JSON.parse(expected.toString().split('reading-ledger-data:v1\n')[1].split('\n-->')[0])[ebook]).toMatchObject({page:2,pageCount:10,ratio:.2,updatedAt:30,minutes:9,card});
+    expect(entries(expected)[ebook]).toMatchObject({page:2,pageCount:10,ratio:.2,updatedAt:30,minutes:9,card});
     for(const id of ['a','b'] as const){
       const d=await l.restart(id);exact(disk(d.root,path),Buffer.from(expected),path);expect(d.reading.markdown!.minutes(ebook)).toBe(9);
       expect(d.reading.get(ebook)?.page).toBe(2);exact(disk(d.root,card),Buffer.from(body),card);

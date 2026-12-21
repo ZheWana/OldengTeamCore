@@ -13,6 +13,7 @@ import { createAttachmentStore } from "./attachment-store";
 import { downloadRoot, matchesFile, publicationHolds, publishNew, recoverInstalls } from "./attachment-install";
 import { AttachmentCache } from "./attachment-cache";
 import { publicStoreId } from "./attachment-transfers";
+import type { DownloadProgress } from "./attachment-transfer-machine";
 import { privateFileStat, PrivateNotesSynchronizer, type PrivateSyncResult } from "./private-sync";
 import { hasPersonalReading, ledgerName, readingDocument } from "./reading-markdown";
 import { parseBookCard } from "./book-index";
@@ -56,6 +57,23 @@ export {
 
 const SHARED_PLUGIN_POLL_INTERVAL_MS = 15_000;
 const SHARED_PLUGIN_FORCE_CONTENT_CHECK_EVERY = 20;
+
+function syncTiming(logger: Logger, operation: string) {
+  const start = performance.now();
+  let last = start;
+  const stagesMs: Record<string, number> = {};
+  return {
+    mark: (stage: string) => {
+      const now = performance.now();
+      stagesMs[stage] = Math.round(now - last);
+      last = now;
+    },
+    finish() {
+      logger.debug("Synchronization timings", { operation, totalMs: Math.round(performance.now() - start), stagesMs });
+    }
+  };
+}
+
 export type { SyncCallbacks };
 
 export interface ConnectionInfo {
@@ -121,6 +139,7 @@ export class SyncCoordinator {
   private sharedPluginPollTimer: number | undefined;
   private sharedPluginFingerprint: string | undefined;
   private sharedPluginPollCount = 0;
+  private manualRequests = 0;
   /** Invalidates outstanding asynchronous poll passes after restart/unload. */
   private sharedPluginPollGeneration = 0;
   private get activeSyncRunId(): number | undefined { return this.machine.run?.id; }
@@ -224,8 +243,8 @@ export class SyncCoordinator {
   }
 
   /** Fetch only the requested cover or book; browsing never prefetches ebooks. */
-  async ensurePublicAsset(path: string, signal?: AbortSignal, cover = false): Promise<void> {
-    return this.attachments.ensurePublicAsset(path, signal, cover);
+  async ensurePublicAsset(path: string, signal?: AbortSignal, cover = false, onProgress?: DownloadProgress): Promise<void> {
+    return this.attachments.ensurePublicAsset(path, signal, cover, onProgress);
   }
 
   async ensureAttachmentsForFile(file: TFile): Promise<void> {
@@ -332,7 +351,7 @@ export class SyncCoordinator {
     this.clearSyncTimers();
     const settings = this.settings();
     const pollGeneration = ++this.sharedPluginPollGeneration;
-    void this.initializeSharedPluginPoll(pollGeneration);
+    void this.pollSharedPluginChanges(true, pollGeneration);
     this.sharedPluginPollTimer = window.setInterval(() => void this.pollSharedPluginChanges(false, pollGeneration), SHARED_PLUGIN_POLL_INTERVAL_MS);
     if (settings.autoSync) this.armAutomaticSyncTimer();
   }
@@ -363,25 +382,27 @@ export class SyncCoordinator {
    * observable even while automatic sync is off: polling records a local
    * Git change, but only the user's enabled automatic-sync mode may publish.
    */
-  private async initializeSharedPluginPoll(generation: number): Promise<void> {
-    await this.pollSharedPluginChanges(true, generation);
-  }
-
   private async pollSharedPluginChanges(forceContentCheck: boolean, generation: number): Promise<void> {
-    if (generation !== this.sharedPluginPollGeneration) return;
+    // A manual cycle stages these folders itself. Yield even when this poll
+    // got its FIFO slot first. An unset fingerprint forces the next tick to
+    // check content if the manual request exits before it reaches staging.
+    const shouldYield = () => generation !== this.sharedPluginPollGeneration || this.manualRequests > 0;
+    if (shouldYield()) return;
     try {
       const outcome = await this.runExclusive(async () => {
-        if (generation !== this.sharedPluginPollGeneration || this.hasPublicCheckpoint()) return undefined;
+        if (shouldYield() || this.hasPublicCheckpoint()) return undefined;
         const vault = this.createVault();
         this.sharedPluginIds = await readSharedPluginIds(vault, this.app.vault.configDir);
+        if (shouldYield()) return undefined;
         const git = this.createRepository(vault);
         if (!(await git.exists())) return { detected: false, hasChanges: false };
 
         // Ordinary ticks read only path, size and mtime under explicitly
         // shared plugin folders.  A bounded full content check covers
         // adapters with coarse timestamps or same-size rewrites.
+        if (shouldYield()) return undefined;
         const fingerprint = await git.sharedPluginWorktreeFingerprint();
-        if (generation !== this.sharedPluginPollGeneration) return undefined;
+        if (shouldYield()) return undefined;
         this.sharedPluginPollCount += 1;
         const contentCheckRequired = forceContentCheck
           || this.sharedPluginFingerprint === undefined
@@ -390,6 +411,7 @@ export class SyncCoordinator {
           return { detected: false, hasChanges: this.hasPublicStagedChanges };
         }
 
+        if (shouldYield()) return undefined;
         const staged = await git.stageSharedPluginWorktreeChanges();
         this.sharedPluginFingerprint = await git.sharedPluginWorktreeFingerprint();
         this.hasPublicStagedChanges = await git.hasStagedPublicChanges();
@@ -756,20 +778,27 @@ export class SyncCoordinator {
   }
 
   async prepareLocalVault(): Promise<void> {
-    return this.runExclusive(() => this.prepareVault());
+    return this.runExclusive(async () => {
+      const timing = syncTiming(this.logger, "prepareVault");
+      try { await this.prepareVault(timing.mark); }
+      finally { timing.finish(); }
+    });
   }
 
-  private async prepareVault(): Promise<void> {
+  private async prepareVault(mark: (stage: string) => void): Promise<void> {
     const vault = this.createVault();
     await recoverInstalls(vault, downloadRoot(this.app.vault.configDir), await sha256Hex(publicStoreId(this.settings())),
       (path, error) => this.logger.warn("附件恢复未完成，已保留恢复记录和备份", { path, error: String(error) }));
+    mark("recoverInstalls");
     await this.attachmentCache.restoreMarkers();
+    mark("restoreMarkers");
     try {
       if (ensureAssetsExcluded(this.app.vault)) this.logger.debug("已将公共和私人附件目录加入 Obsidian 排除文件规则");
     } catch (error) {
       this.logger.warn("无法将 assets 加入 Obsidian 排除文件规则", error);
     }
     this.sharedPluginIds = await readSharedPluginIds(vault, this.app.vault.configDir);
+    mark("configuration");
     // Recreating a lost root before a full comparison would look like an
     // intentional deletion of every previously synchronized private file.
     try {
@@ -782,6 +811,7 @@ export class SyncCoordinator {
     } catch (error) {
       this.callbacks.onNotice(`私人笔记目录不可用：${this.failure(error).message}`);
     }
+    mark("privateRoot");
     const records=this.callbacks.reading?.markdown;
     if (records) {
       if (await vault.exists(this.privateTransactionPath())) await records.refresh();
@@ -792,17 +822,20 @@ export class SyncCoordinator {
         await this.flushPrivateStatePersistence();
       }
     }
+    mark("readingRecords");
     if (this.hasPublicCheckpoint()) return;
     try {
       await ensureAgentsGuide(vault, this.app.vault.configDir);
     } catch (error) {
       this.logger.warn("无法更新本机 AGENTS.md 托管规范区块", error);
     }
+    mark("agentsGuide");
     try {
       await ensureGitCliGuardHooks(vault, this.app.vault.configDir, createDesktopHookChmod(this.app));
     } catch (error) {
       this.logger.warn("无法写入外部 Git CLI 保护钩子", error);
     }
+    mark("gitHooks");
   }
 
   async readTeamAgentsRules(): Promise<{ content: string; exists: boolean }> {
@@ -1028,7 +1061,9 @@ export class SyncCoordinator {
     });
     if (this.debounceTimer !== undefined) window.clearTimeout(this.debounceTimer);
     this.debounceTimer = undefined;
-    await this.scheduleCycle("manual");
+    this.manualRequests++;
+    try { await this.scheduleCycle("manual"); }
+    finally { this.manualRequests--; }
   }
 
   syncPrivateNotes(): Promise<void> {
@@ -1108,6 +1143,7 @@ export class SyncCoordinator {
   }
 
   private async inspectPublicState(): Promise<void> {
+    const timing = syncTiming(this.logger, "inspectPublicState");
     const vault = this.createVault();
     try {
       if (this.settings().publicSyncTransaction?.phase === "conflict") {
@@ -1117,25 +1153,33 @@ export class SyncCoordinator {
       this.assertPublicReady();
       this.sharedPluginIds = await readSharedPluginIds(vault, this.app.vault.configDir);
       const git = this.createRepository(vault);
-      if (!(await git.exists()) || !(await git.remoteUrl())) {
+      const initialized = await git.exists() && !!(await git.remoteUrl());
+      timing.mark("repository");
+      if (!initialized) {
         this.machine.inspect("uninitialized");
         return;
       }
       await git.configureWorktreeMode();
+      timing.mark("worktreeMode");
       const conflicts = await git.conflictedFiles();
+      timing.mark("conflicts");
       if (conflicts.length) {
         this.machine.inspect({ state: "conflict", message: `待解决的 Git 冲突：${conflicts.join(", ")}` });
         return;
       }
-      await this.conflict.recoverLocalWorktree(git, vault);
+      await this.conflict.recoverLocalWorktree(git, vault, timing.mark);
       this.publicHead = await git.headOid();
       this.unpublishedCommits = await git.hasUnpublishedCommits();
+      timing.mark("history");
       await this.reconcilePendingPublicMoves(git);
+      timing.mark("pendingMoves");
       this.attachments.pruneRemoteAttachmentIssues(await readManifest(vault));
+      timing.mark("manifest");
       const issue = this.attachments.remoteAttachmentError();
       if (issue) return this.machine.inspect({ state: "error", message: issue });
       // Git cannot prove that the separate attachment and private queues are clean.
       const hasGitChanges = await git.hasStagedPublicChanges();
+      timing.mark("stagedCheck");
       this.hasPublicStagedChanges = hasGitChanges;
       const hasPrivateLocalChanges = this.privateSyncDirty && this.settings().privateSyncEnabled;
       const pending = this.pendingFiles.size || this.pendingAssets.size || this.fullAttachmentScanPending || hasPrivateLocalChanges;
@@ -1157,6 +1201,7 @@ export class SyncCoordinator {
     } catch (error) {
       this.machine.inspect(this.failure(error));
     } finally {
+      timing.finish();
       this.emitSnapshot();
     }
   }

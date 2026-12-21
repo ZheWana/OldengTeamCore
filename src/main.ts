@@ -4,8 +4,8 @@ import { desktopTools } from "./mobile-board";
 import { MobileRestoredView } from "./ui/mobile-restored-view";
 import { MINDMAP_SVG } from "./ui/mindmap-view";
 import { DEFAULT_SETTINGS, type SyncSnapshot, type TeamCoreSettings } from "./types";
-import { MobileSyncSession, progressDetail } from "./sync-progress";
-import { MobileSyncProgressModal } from "./ui/mobile-sync-progress";
+import { progressDetail } from "./sync-progress";
+import { MobileSyncFeedback } from "./ui/mobile-sync-progress";
 import { assertPrivateRootCanBeCreated, mergeSettings, PRIVATE_STATE_ERROR } from "./config";
 import { DiagnosticsModal } from "./diagnostics-ui";
 import { AttachmentManager } from "./ui/attachment-manager";
@@ -40,6 +40,8 @@ import { annotationPreview } from "./ui/annotation-preview";
 import { ReadingState } from "./reading-state";
 import { ReadingStore } from "./reading-store";
 import { BookCardBanners } from "./ui/book-card-banner";
+import { ledgerLanguage } from "./reading-markdown";
+import { renderReadingLedger } from "./ui/reading-ledger";
 import { blurAndroidEditor, BookReaderView, READER_VIEW_TYPE, openBookReader } from "./ui/book-reader-view";
 import { BOOKSHELF_VIEW_TYPE, BookNoteModal, BookshelfView } from "./ui/bookshelf-view";
 import { EXTERNAL_PDF_LABEL, EXTERNAL_PDF_VIEW, ExternalPdfView, openLocalPdf, openPdfStart, READER_FORMATS } from "./ui/external-pdf-view";
@@ -62,10 +64,7 @@ export default class TeamCorePlugin extends Plugin {
   private readonly snapshotListeners = new Set<(snapshot: SyncSnapshot) => void>();
   private logger!: PluginLogger;
   private conflictEditor: ConflictEditorModal | undefined;
-  private mobileSyncProgress: MobileSyncProgressModal | undefined;
-  private readonly mobileSession = new MobileSyncSession();
-  /** Delay mobile modal opening past the status-bar touch event. */
-  private mobileSyncProgressOpenTimer: number | undefined;
+  private readonly mobileSession = Platform.isMobile ? new MobileSyncFeedback(this.app) : undefined;
   private openingConflictEditor = false;
   private authorService!: FileAuthorService;
   private persistentData!: SerializedPluginData;
@@ -85,9 +84,15 @@ export default class TeamCorePlugin extends Plugin {
   }
 
   async onload(): Promise<void> {
+    const onloadStart=performance.now();
     this.registerMarkdownCodeBlockProcessor("interactive-html", renderInteractiveBlock);
     if (Platform.isMobile) trackMobileKeyboard(this,window);
-    this.files = await openLocalState(this.app.vault.adapter, this.app.vault.configDir, await this.loadData(), data => this.saveData(data));
+    const loadDataStart=performance.now();
+    const loadedData:unknown=await this.loadData() as unknown;
+    const loadDataMs=performance.now()-loadDataStart;
+    const localStateStart=performance.now();
+    this.files = await openLocalState(this.app.vault.adapter, this.app.vault.configDir, loadedData, data => this.saveData(data));
+    const openLocalStateMs=performance.now()-localStateStart;
     const { config: storedData, local, privateSyncState, state } = this.files;
     this.persistentData = this.files.settings;
     this.inboxReceipts = new InboxReceipts(local.inboxReceipts, inboxReceipts => state.update({ inboxReceipts }));
@@ -106,7 +111,9 @@ export default class TeamCorePlugin extends Plugin {
       records.remove(oldPath);
       if (file instanceof TFile) records.index(file);
     }));
+    const reindexStart=performance.now();
     records.reindex(false);
+    const reindexMs=performance.now()-reindexStart;
     // Attachment retirement is shared through .team/assets-manifest.json.
     // Discard the former local-only queue rather than letting a device-specific
     // timestamp continue to influence shared object cleanup.
@@ -246,7 +253,7 @@ export default class TeamCorePlugin extends Plugin {
         this.registerView(type, leaf => new MobileRestoredView(leaf, type));
       }
     }
-    this.books = new BookLibrary(this.app, () => this.teamCoreSettings.gitUsername, (path, signal, cover) => this.coordinator.ensurePublicAsset(path, signal, cover),()=>this.coordinator.awaitStaging(),reading,
+    this.books = new BookLibrary(this.app, () => this.teamCoreSettings.gitUsername, (...args) => this.coordinator.ensurePublicAsset(...args),()=>this.coordinator.awaitStaging(),reading,
       path => new AttachmentManager(this.app, this.coordinator, path).open());
     const recent=this.books.recent;
     this.register(()=>recent.shutdown());
@@ -256,7 +263,8 @@ export default class TeamCorePlugin extends Plugin {
     this.registerView(BOOKSHELF_VIEW_TYPE, (leaf) => new BookshelfView(leaf, this.books));
     this.addChild(new BookCardBanners(this.app, this.books, reading, this.inlineAi));
     annotationPreview(this,this.books.annotations);
-    this.registerView(READER_VIEW_TYPE, (leaf) => new BookReaderView(leaf, this.books, reading, this.inlineAi));
+    this.registerView(READER_VIEW_TYPE, (leaf) => new BookReaderView(leaf, this.books, reading, this.logger, this.inlineAi));
+    this.registerMarkdownCodeBlockProcessor(ledgerLanguage, (source, el) => renderReadingLedger(this.app, this.books, source, el));
     if (Platform.isDesktopApp) {
       this.registerView(EXTERNAL_PDF_VIEW,leaf=>new ExternalPdfView(leaf,reading));
       this.addCommand({id:"open-external-pdf",name:EXTERNAL_PDF_LABEL,callback:()=>void openPdfStart(this.app)});
@@ -434,6 +442,8 @@ export default class TeamCorePlugin extends Plugin {
     this.register(() => this.removeNoteAuthorDecorations());
     this.hideAssetsInFileExplorer();
     this.updateSnapshot(this.latestSnapshot);
+    const totalMs=performance.now()-onloadStart;
+    this.logger.debug("Plugin onload timings",{loadDataMs:Math.round(loadDataMs),openLocalStateMs:Math.round(openLocalStateMs),reindexMs:Math.round(reindexMs),setupMs:Math.round(totalMs-loadDataMs-openLocalStateMs-reindexMs),totalMs:Math.round(totalMs)});
   }
 
   onunload(): void {
@@ -442,10 +452,7 @@ export default class TeamCorePlugin extends Plugin {
     this.logger?.flush();
     this.conflictEditor?.close();
     this.conflictEditor = undefined;
-    this.mobileSyncProgress?.finish();
-    this.mobileSyncProgress = undefined;
-    if (this.mobileSyncProgressOpenTimer !== undefined) window.clearTimeout(this.mobileSyncProgressOpenTimer);
-    this.mobileSyncProgressOpenTimer = undefined;
+    this.mobileSession?.dispose();
     this.coordinator?.stop();
     this.inlineAi?.destroy();
     void this.aiBridge?.stop();
@@ -751,7 +758,7 @@ export default class TeamCorePlugin extends Plugin {
     const publicHistoryChanged = snapshot.publicHead !== this.latestSnapshot.publicHead;
     this.latestSnapshot = snapshot;
     for (const listener of this.snapshotListeners) listener(snapshot);
-    this.updateMobileSyncProgress(snapshot);
+    this.mobileSession?.update(snapshot);
     if (publicHistoryChanged) {
       this.authorService.invalidate();
       void this.refreshNoteAuthors();
@@ -780,46 +787,14 @@ export default class TeamCorePlugin extends Plugin {
     this.statusBar.setAttr("title", progressLabel ?? [areas?.public.lastError, areas?.private?.lastError, actionLabel].filter(Boolean).join("\n"));
   }
 
-  private updateMobileSyncProgress(snapshot: SyncSnapshot): void {
-    if (!Platform.isMobile) return;
-    const action = this.mobileSession.update(snapshot);
-    if (action === "show") {
-      if (this.mobileSyncProgress) {
-        this.mobileSyncProgress.setSnapshot(snapshot);
-      } else if (this.mobileSyncProgressOpenTimer === undefined) {
-        // On phones, opening a modal within the same touch turn that clicked
-        // the status bar lets that touch reach the modal backdrop and close it
-        // immediately. Yield once so the initiating touch has fully settled.
-        this.mobileSyncProgressOpenTimer = window.setTimeout(() => {
-          this.mobileSyncProgressOpenTimer = undefined;
-          if (this.latestSnapshot.state !== "syncing" || this.mobileSession.dismissedForCurrentSync || this.mobileSyncProgress) return;
-          const modal = new MobileSyncProgressModal(this.app, this.latestSnapshot, () => {
-            if (this.mobileSyncProgress !== modal) return;
-            this.mobileSession.dismissedForCurrentSync = true;
-            this.mobileSyncProgress = undefined;
-          });
-          this.mobileSyncProgress = modal;
-          modal.open();
-        }, 0);
-      }
-      return;
-    }
-    if (this.mobileSyncProgressOpenTimer !== undefined) window.clearTimeout(this.mobileSyncProgressOpenTimer);
-    this.mobileSyncProgressOpenTimer = undefined;
-    if (this.mobileSyncProgress) {
-      this.mobileSyncProgress.finish();
-      this.mobileSyncProgress = undefined;
-    }
-    if (action === "notify") new Notice("同步已完成");
-  }
-
   async handleSyncAction(): Promise<void> {
     if (this.latestSnapshot.state === "conflict") {
       await this.openConflictEditor();
       return;
     }
     void this.pullQqInbox(false);
-    await this.coordinator.runManual();
+    if (this.mobileSession) await this.mobileSession.runManual(() => this.coordinator.runManual());
+    else await this.coordinator.runManual();
   }
 
   async pullQqInbox(interactive: boolean): Promise<void> {
@@ -861,7 +836,7 @@ export default class TeamCorePlugin extends Plugin {
   async syncPrivateNotes(): Promise<void> {
     try {
       await this.coordinator.syncPrivateNotes();
-      if (!this.mobileSession.notified) new Notice("私人笔记同步完成");
+      if (!this.mobileSession?.notified) new Notice("私人笔记同步完成");
     } catch (error) {
       new Notice(`私人笔记同步失败：${error instanceof Error ? error.message : String(error)}`, 10_000);
     }
@@ -870,7 +845,7 @@ export default class TeamCorePlugin extends Plugin {
   async pullPrivateNotes(): Promise<void> {
     try {
       await this.coordinator.pullPrivateNotes();
-      if (!this.mobileSession.notified) new Notice("已从远端导入私人笔记");
+      if (!this.mobileSession?.notified) new Notice("已从远端导入私人笔记");
     } catch (error) {
       new Notice(`导入私人笔记失败：${error instanceof Error ? error.message : String(error)}`, 10_000);
     }
@@ -887,7 +862,7 @@ export default class TeamCorePlugin extends Plugin {
     })) return;
     try {
       await this.coordinator.resetPrivateNotes(target);
-      if (!this.mobileSession.notified) new Notice("本地私人笔记已从远端恢复");
+      if (!this.mobileSession?.notified) new Notice("本地私人笔记已从远端恢复");
     } catch (error) {
       new Notice(`重置私人笔记失败：${error instanceof Error ? error.message : String(error)}`, 10_000);
     }
@@ -1296,7 +1271,7 @@ export default class TeamCorePlugin extends Plugin {
         confirmText: "初始化并同步"
       })) return;
       await this.coordinator.initializeEmptyRemote(target);
-      if (!this.mobileSession.notified) new Notice("知识库已初始化并同步");
+      if (!this.mobileSession?.notified) new Notice("知识库已初始化并同步");
     }
     catch (error) { new Notice(`初始化失败：${error instanceof Error ? error.message : String(error)}`); }
   }
@@ -1327,7 +1302,7 @@ export default class TeamCorePlugin extends Plugin {
         if (!await this.confirmLocalReset("确认重置本地知识库")) return;
         await this.coordinator.resetPublicNotes(target);
       }
-      if (!this.mobileSession.notified) new Notice("远端知识库已导入");
+      if (!this.mobileSession?.notified) new Notice("远端知识库已导入");
     }
     catch (error) { new Notice(`导入失败：${error instanceof Error ? error.message : String(error)}`); }
   }
@@ -1354,7 +1329,7 @@ export default class TeamCorePlugin extends Plugin {
       }
       if (!await this.confirmLocalReset("重置本地知识库并重新同步")) return;
       await this.coordinator.resetPublicNotes(target);
-      if (!this.mobileSession.notified) new Notice("已重置本地知识库并从远端重新同步");
+      if (!this.mobileSession?.notified) new Notice("已重置本地知识库并从远端重新同步");
     } catch (error) { new Notice(`重新同步失败：${error instanceof Error ? error.message : String(error)}`, 10_000); }
   }
 

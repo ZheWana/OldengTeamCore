@@ -1,6 +1,7 @@
-import { TransferCancelled, TransferPool, type Payload, type Priority } from "./attachment-transfer-machine";
+import { TransferCancelled, TransferPool, type DownloadProgress, type Payload, type Priority } from "./attachment-transfer-machine";
 import { resumeDownload } from "./attachment-checkpoint";
 import { SyncQueue } from "./concurrency";
+import { TRANSFER_CHUNK_SIZE } from "./constants";
 import { type AttachmentStore } from "./attachment-store";
 import { assetObjectId } from "./manifest";
 import { S3_CHUNKED_DOWNLOAD_THRESHOLD, S3HttpError } from "./s3";
@@ -100,16 +101,16 @@ export class AttachmentTransfers {
 
   async upload(epoch: number, hash: string, size: number, send: () => Promise<void>): Promise<void> {
     if (epoch !== this.refresh()) throw new TransferCancelled();
-    await this.pool.use({ key: `put:${assetObjectId({ sha256: hash, size })}`, direction: "upload", size, large: size > S3_CHUNKED_DOWNLOAD_THRESHOLD, priority: 0, required: true,
+    await this.pool.use({ key: `put:${assetObjectId({ sha256: hash, size })}`, direction: "upload", size, large: size > TRANSFER_CHUNK_SIZE, priority: 0, required: true,
       run: async attempt => { await this.request(epoch, send); attempt.verifying(); return {}; }
     }, async () => undefined);
   }
 
   async download(epoch: number, vault: BinaryVault, root: string, store: AttachmentStore, entry: AssetManifestEntry,
-    priority: Priority, signal: AbortSignal | undefined, deliver: (payload: Payload) => Promise<void>, required = false): Promise<void> {
+    priority: Priority, signal: AbortSignal | undefined, deliver: (payload: Payload) => Promise<void>, required = false, onProgress?: DownloadProgress): Promise<void> {
     const large = entry.size > S3_CHUNKED_DOWNLOAD_THRESHOLD;
     if (epoch !== this.refresh()) throw new TransferCancelled();
-    return this.pool.use({ key: `get:${assetObjectId(entry)}`, direction: "download", size: entry.size, priority, large, signal, required,
+    return this.pool.use({ key: `get:${assetObjectId(entry)}`, direction: "download", size: entry.size, priority, large, signal, required, onProgress,
       run: attempt => this.request(epoch, async () => {
         if (large) {
           const target = this.current();

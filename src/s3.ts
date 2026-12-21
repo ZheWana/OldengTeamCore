@@ -3,7 +3,7 @@ import { createSHA256 } from "hash-wasm";
 import { hmacSha256, sha256Hex, bytesToHex } from "./crypto";
 import type { Logger, TeamCoreSettings } from "./types";
 import type { PrivateIndexWriteResult, PrivateRemoteIndex } from "./private-sync";
-import { TRANSFER_CHUNK_SIZE } from "./constants";
+import { DOWNLOAD_CHUNK_SIZE } from "./constants";
 import { ObjectVersionChanged, readRanges, strongEtag, verifyDownload, type ChunkDownloadTarget, type ChunkUploadSource, type DownloadPrefix } from "./transfer-range";
 export type { ChunkDownloadTarget, ChunkUploadSource, DownloadPrefix } from "./transfer-range";
 
@@ -54,7 +54,7 @@ interface S3Response {
   arrayBuffer: ArrayBuffer;
 }
 
-export const S3_DOWNLOAD_CHUNK_SIZE = TRANSFER_CHUNK_SIZE;
+export const S3_DOWNLOAD_CHUNK_SIZE = DOWNLOAD_CHUNK_SIZE;
 export const S3_CHUNKED_DOWNLOAD_THRESHOLD = S3_DOWNLOAD_CHUNK_SIZE;
 const S3_MIN_MULTIPART_PART_SIZE = 5 * 1024 * 1024;
 const S3_MAX_MULTIPART_PARTS = 10_000;
@@ -247,34 +247,34 @@ export class S3Transport {
     return response.arrayBuffer;
   }
 
-  async downloadInChunks(hash: string, expectedSize: number, onChunk: ChunkDownloadTarget, options: number | DownloadPrefix = S3_DOWNLOAD_CHUNK_SIZE): Promise<void> {
+  async downloadInChunks(hash: string, expectedSize: number, onChunk: ChunkDownloadTarget, options: number | DownloadPrefix = S3_DOWNLOAD_CHUNK_SIZE, signal?: AbortSignal): Promise<void> {
     const chunkSize = typeof options === "number" ? options : S3_DOWNLOAD_CHUNK_SIZE;
     const prefix = typeof options === "number" ? undefined : options;
     if (!Number.isSafeInteger(expectedSize) || expectedSize < 0) throw new S3PermanentError("Invalid expected attachment size");
     if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) throw new S3PermanentError("Invalid attachment chunk size");
     const key = this.objectKey(hash);
     await verifyDownload(hash, prefix, onChunk,
-      sink => this.readObjectInChunks(key, expectedSize, sink, chunkSize, prefix?.offset, prefix?.etag),
+      sink => this.readObjectInChunks(key, expectedSize, sink, chunkSize, prefix?.offset, prefix?.etag, signal),
       () => new S3PermanentError(`S3 hash verification failed for ${key}`));
   }
 
   /** Range-download an arbitrary private object without retaining the whole body. */
-  async readObjectInChunks(key: string, expectedSize: number, onChunk: ChunkDownloadTarget, chunkSize = S3_DOWNLOAD_CHUNK_SIZE, start = 0, version?: string): Promise<void> {
+  async readObjectInChunks(key: string, expectedSize: number, onChunk: ChunkDownloadTarget, chunkSize = S3_DOWNLOAD_CHUNK_SIZE, start = 0, version?: string, signal?: AbortSignal): Promise<void> {
     if (!Number.isSafeInteger(start) || start < 0 || start > expectedSize) throw new S3PermanentError("Invalid range offset");
     if (!Number.isSafeInteger(expectedSize) || expectedSize < 0) throw new S3PermanentError("Invalid expected object size");
     if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) throw new S3PermanentError("Invalid S3 chunk size");
-    const head = await this.request("HEAD", key);
+    const head = await this.request("HEAD", key, undefined, undefined, {}, {}, [], signal);
     if (head.status === 404) throw new S3NotFoundError(key);
     if (head.status < 200 || head.status >= 300) throw await this.httpError("HEAD", key, head);
     const remoteSize = Number(head.headers["content-length"] ?? 0);
     const etag = strongEtag(head.headers.etag);
     if (version && version !== etag) throw new ObjectVersionChanged();
     if (remoteSize !== expectedSize) throw new S3PermanentError(`S3 object size mismatch for ${key}`);
-    await readRanges({ size: expectedSize, chunkSize, start, etag,
+    await readRanges({ size: expectedSize, chunkSize, start, etag, signal,
       invalid: () => new S3PermanentError(`S3 range response was invalid for ${key}`),
-      get: async headers => {
+      get: async (headers, active) => {
         // Obsidian may normalize Range; keep it outside SigV4 SignedHeaders.
-        const response = await this.request("GET", key, undefined, undefined, {}, headers, ["range"]);
+        const response = await this.request("GET", key, undefined, undefined, {}, headers, ["range"], active);
         if (response.status === 412) throw new ObjectVersionChanged();
         if (response.status === 404) throw new S3NotFoundError(key);
         if (response.status < 200 || response.status >= 300) throw await this.httpError("GET", key, response);
@@ -371,7 +371,7 @@ export class S3Transport {
     await this.deleteObject(this.objectKey(hash));
   }
 
-  private async request(method: string, key: string, body?: ArrayBuffer, contentType?: string, query: Record<string, string> = {}, extraHeaders: Record<string, string> = {}, unsignedHeaders: readonly string[] = []): Promise<S3Response> {
+  private async request(method: string, key: string, body?: ArrayBuffer, contentType?: string, query: Record<string, string> = {}, extraHeaders: Record<string, string> = {}, unsignedHeaders: readonly string[] = [], signal?: AbortSignal): Promise<S3Response> {
     if (!this.enabled()) throw new Error("S3 settings are incomplete");
     const canonicalQuery = Object.entries(query)
       .map(([name, value]) => [encodeQuery(name), encodeQuery(value)] as const)
@@ -393,8 +393,18 @@ export class S3Transport {
       "x-amz-date": stamp.long
     };
     if (contentType) headers["content-type"] = contentType;
+    // Prevent Electron/mobile HTTP caches from serving a stale mutable manifest
+    // (e.g., index.json when S3 omits Cache-Control and returns Last-Modified).
+    if (method === "GET" || method === "HEAD") {
+      headers["cache-control"] = "no-cache, no-store";
+      headers.pragma = "no-cache";
+    }
     for (const [name, value] of Object.entries(extraHeaders)) headers[name.toLowerCase()] = value;
     const excludedFromSignature = new Set(unsignedHeaders.map((name) => name.toLowerCase()));
+    if (method === "GET" || method === "HEAD") {
+      excludedFromSignature.add("cache-control");
+      excludedFromSignature.add("pragma");
+    }
     const signedHeaderNames = Object.keys(headers).filter((name) => !excludedFromSignature.has(name)).sort();
     const canonicalHeaders = signedHeaderNames.map((name) => `${name}:${headers[name].trim()}\n`).join("");
     const canonicalRequest = [method, parsed.pathname, canonicalQuery, canonicalHeaders, signedHeaderNames.join(";"), payloadHash].join("\n");
@@ -408,6 +418,7 @@ export class S3Transport {
     const maxAttempts = method === "GET" || method === "HEAD" ? 3 : 1;
     let response!: Awaited<ReturnType<typeof requestUrl>>;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      signal?.throwIfAborted();
       try {
         response = await requestUrl(request);
         break;

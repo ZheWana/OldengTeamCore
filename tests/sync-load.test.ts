@@ -6,6 +6,8 @@ import {deletion} from './sync-lab/accidents';
 import {privateRoot as p} from './device-pair';
 import {disk,exact,references,json,transaction,statePath,digest} from './sync-lab/oracle';
 
+const ranges = ['bytes=0-2097151','bytes=2097152-4194303','bytes=4194304-6291455','bytes=6291456-8388607','bytes=8388608-8388608'];
+
 it.each([-1,0,1])('measures 8 MiB chunk and 16 MiB batch boundaries at offset %i',async offset=>{
   const {a,b,dav,resources}=await lab(false),chunk=8*1024*1024;
   const payload=[Buffer.alloc(chunk,65),Buffer.alloc(chunk+offset,66),Buffer.from('!')];
@@ -18,7 +20,7 @@ it.each([-1,0,1])('measures 8 MiB chunk and 16 MiB batch boundaries at offset %i
   }});
   await b.sync.syncPrivateNotes();b.plan.verify();
   expect(batches).toEqual(offset===-1?[paths]:offset===0?[paths.slice(0,2),paths.slice(2)]:[paths.slice(0,1),paths.slice(1)]);
-  expect(dav.requests.filter(r=>r.range).map(r=>r.range)).toEqual(offset>0?['bytes=0-8388607','bytes=8388608-8388608']:[]);
+  expect(dav.requests.filter(r=>r.range).map(r=>r.range)).toEqual(offset>0?ranges:[]);
   expect(resources.length>0).toBe(offset>0);
   for(const [i,path] of paths.entries())exact(disk(b.root,p+path),payload[i],path);
 },60000);
@@ -58,6 +60,6 @@ it('rejects a shifted DAV range and retries a dropped Capacitor tail from byte z
   l.fault.badRange=false;l.b.plan.add({op:'append',path:/staging\/target\//,action:'drop'});
   const start=l.dav.requests.length;await l.b.sync.syncPrivateNotes();l.b.plan.verify();
   const reads=l.dav.requests.slice(start).filter(r=>r.range);
-  expect(reads.map(r=>r.range)).toEqual(['bytes=0-8388607','bytes=8388608-8388608','bytes=0-8388607','bytes=8388608-8388608']);
+  expect(reads.map(r=>r.range)).toEqual([...ranges,...ranges]);
   expect(reads[1].condition).toBeTruthy();expect(l.resources.length).toBeGreaterThan(0);exact(disk(l.b.root,path),Buffer.from(data),path);
 },60000);

@@ -211,15 +211,23 @@ export class SyncConflict {
    * unexpected dirty-worktree guard. Vault events are fast but ephemeral; Git
    * status is the source of truth when those events may have been missed.
    */
-  async recoverLocalWorktree(git: GitRepository, vault: BinaryVault): Promise<boolean> {
+  async recoverLocalWorktree(git: GitRepository, vault: BinaryVault, mark?: (stage: string) => void): Promise<boolean> {
     let recoveredPublicChanges = false;
     if (!this.host.publicRecoveryCheckComplete) {
       const recovery = await git.recoverManagedWorktree();
+      mark?.("recoverManagedWorktree");
       if (recovery.hasChanges) {
-        await git.stageManagedChanges();
+        const stageStart=performance.now();
+        const stagedPaths=await git.stageManagedChanges([], recovery.pathsToStage);
+        this.host.logger.debug("Managed recovery staging",{
+          scannedFiles:recovery.scannedFiles,
+          stagedChanges:stagedPaths.length,
+          totalMs:Math.round(performance.now()-stageStart)
+        });
         const staged = await git.listPublicStagedChanges(true);
         for (const { path } of staged) if (path.endsWith(".md")) this.host.pendingFiles.add(path);
         this.host.hasPublicStagedChanges = staged.length > 0;
+        mark?.("stageRecoveredChanges");
       }
       recoveredPublicChanges = recovery.hasChanges;
       this.host.publicRecoveryCheckComplete = true;
@@ -227,6 +235,7 @@ export class SyncConflict {
 
     if (!this.host.recoveryAttachmentCheckComplete) {
       if (await this.requiresAttachmentReconciliation(vault)) this.host.fullAttachmentScanPending = true;
+      mark?.("attachmentCheck");
       this.host.recoveryAttachmentCheckComplete = true;
     }
     return recoveredPublicChanges || this.host.fullAttachmentScanPending;

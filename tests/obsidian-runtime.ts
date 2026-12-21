@@ -5,6 +5,8 @@ export function getFrontMatterInfo(text:string){
   return {exists:!!match,frontmatter:match?.[1]??'',contentStart:match?.[0].length??0};
 }
 
+export function setIcon(element: HTMLElement, icon: string): void { element.setAttribute("data-icon", icon); }
+
 interface RequestUrlInput {
   url: string;
   method?: string;

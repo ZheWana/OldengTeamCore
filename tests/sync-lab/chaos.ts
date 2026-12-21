@@ -2,7 +2,7 @@ import {describe,expect,it} from 'vitest';
 import {mkdirSync,rmSync,writeFileSync,utimesSync} from 'node:fs';
 import {join} from 'node:path';
 import {lab,nightly} from './lab';
-import {Ledger,disk,exact,digest,indexOfDav,json,pending,publicTree,references,statePath,transaction,tree,key,oid} from './oracle';
+import {Ledger,ledgerEntries,disk,exact,digest,indexOfDav,json,pending,publicTree,references,statePath,transaction,tree,key,oid} from './oracle';
 import {annotation,approve,incoming,note} from './accidents';
 import {backoff} from './transfers';
 import {board,privateRoot as p} from '../device-pair';
@@ -219,7 +219,7 @@ async function replay(seed:number,steps:Action[]){
         if(readings.size){
           const path=p+'阅读记录.md',bytes=disk(d.root,path)!;
           exact(bytes,l.dav.files.get('/'+entries['阅读记录.md'].objectKey)!,path);
-          const rows=JSON.parse(bytes.toString().split('reading-ledger-data:v1\n')[1].split('\n-->')[0]);
+          const rows=ledgerEntries(bytes);
           for(const [slot,position] of readings){
             const key=`assets/${slot}.epub`;
             expect(d.reading.get(key)?.spineIndex).toBe(position);expect(rows[key].spineIndex).toBe(position);
