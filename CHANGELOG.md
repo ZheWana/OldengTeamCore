@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.6 - 2026-12-25
+
+- Hide Obsidian mobile's native floating navigation chrome cleanly when the full-screen book reader is active (`data-covers-native-chrome`), restoring edge-to-edge reading space and automatically restoring native navigation on exit.
+- Compact the mobile bookshelf header into two slim rows with a collapsible filter drawer so book covers appear immediately on the first screen.
+
 ## 0.3.5 - 2026-12-21
 
 - Render `私人笔记/阅读记录.md` as interactive reading cards showing progress, reading time, and last-read timestamps, with one-click jump to continue reading or open the book card.

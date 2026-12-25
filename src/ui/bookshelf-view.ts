@@ -282,6 +282,7 @@ export class BookshelfView extends ItemView {
   private categories!: HTMLElement;
   private results!: HTMLElement;
   private count!: HTMLElement;
+  private filterToggle!: HTMLButtonElement;
   private refreshTimer?: number;
   private observer?: IntersectionObserver;
   private readonly importing = new Set<string>();
@@ -325,6 +326,13 @@ export class BookshelfView extends ItemView {
     scopes(root,true,scope=>{this.shelfScope=scope;this.rebuild();});
     const tools = root.createDiv({ cls: "tc-books-tools" });
     this.search = tools.createEl("input", { type: "search", placeholder: "搜索书名、作者或分类", attr: { "aria-label": "搜索书架" } });
+    this.filterToggle = button(tools, "筛选", () => {
+      const open = !root.hasClass("is-filters-open");
+      root.toggleClass("is-filters-open", open);
+      this.filterToggle.setAttr("aria-expanded", String(open));
+    }, "sliders-horizontal");
+    this.filterToggle.addClass("tc-books-filter-toggle");
+    this.filterToggle.setAttr("aria-expanded", "false");
     this.status = statusSelect(tools, "全部状态");
     const toggle = tools.createEl("label");
     this.electronic = toggle.createEl("input", { type: "checkbox" });
@@ -393,6 +401,7 @@ export class BookshelfView extends ItemView {
       && (!this.status.value || book.status === this.status.value) && (!this.electronic.checked || book.ebook)
       && (!match || match([book.title, ...book.authors, ...book.categories].join(" "))));
     this.count.setText(`${books.length} 本`);
+    this.filterToggle.toggleClass("is-active", Boolean(this.status.value || this.electronic.checked || this.category || this.table));
     this.observer?.disconnect();
     this.results.empty();
     if (!books.length) {

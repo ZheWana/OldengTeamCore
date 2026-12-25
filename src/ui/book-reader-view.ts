@@ -600,23 +600,42 @@ export class BookReaderView extends ItemView {
     resize.observe(this.viewport);
     this.register(() => resize.disconnect());
     // Workspace panes can establish their own containing block for fixed content.
-    // Use the top layer on narrow WebViews without moving the view out of its leaf.
-    if (typeof root.showPopover === "function") {
-      const narrow = root.win.matchMedia("(max-width: 640px)");
-      const fullscreen = () => {
-        if (root.isConnected && (Platform.isMobile || narrow.matches) && this.app.workspace.getActiveViewOfType(BookReaderView) === this) {
-          if (!root.matches(":popover-open")) {
-            root.setAttribute("popover", "manual");
-            root.showPopover();
-          }
-        } else root.removeAttribute("popover");
-      };
-      this.registerEvent(this.app.workspace.on("active-leaf-change", fullscreen));
-      this.fullscreen = fullscreen;
-      narrow.addEventListener("change", fullscreen);
-      this.register(() => { this.fullscreen = undefined; narrow.removeEventListener("change", fullscreen); root.removeAttribute("popover"); });
-      fullscreen();
-    }
+    // Use the top layer on narrow WebViews without moving the view out of its leaf,
+    // and attach a body-level cover marker so Obsidian mobile's native chrome hides cleanly.
+    const narrow = root.win.matchMedia("(max-width: 640px)");
+    let chromeCover: HTMLDivElement | null = null;
+    const clearChromeCover = () => {
+      chromeCover?.remove();
+      chromeCover = null;
+    };
+    const fullscreen = () => {
+      const activeFullscreen = root.isConnected && (Platform.isMobile || narrow.matches) && this.app.workspace.getActiveViewOfType(BookReaderView) === this;
+      if (activeFullscreen) {
+        if (typeof root.showPopover === "function" && !root.matches(":popover-open")) {
+          root.setAttribute("popover", "manual");
+          root.showPopover();
+        }
+        if (!chromeCover || !chromeCover.isConnected) {
+          chromeCover = root.ownerDocument.body.createDiv({
+            cls: "tc-reader-chrome-cover",
+            attr: { "data-covers-native-chrome": "1", "aria-hidden": "true" }
+          });
+        }
+      } else {
+        if (typeof root.showPopover === "function") root.removeAttribute("popover");
+        clearChromeCover();
+      }
+    };
+    this.registerEvent(this.app.workspace.on("active-leaf-change", fullscreen));
+    this.fullscreen = fullscreen;
+    narrow.addEventListener("change", fullscreen);
+    this.register(() => {
+      this.fullscreen = undefined;
+      narrow.removeEventListener("change", fullscreen);
+      if (typeof root.showPopover === "function") root.removeAttribute("popover");
+      clearChromeCover();
+    });
+    fullscreen();
     return Promise.resolve();
   }
 
