@@ -1,9 +1,11 @@
-import { AGENTS_GUIDE_PATH, FILE_AUTHORS_PATH } from "./constants";
-import type { TFile, Vault } from "obsidian";
+import { AGENTS_GUIDE_PATH, FILE_AUTHORS_PATH, UNCLAIMED_AUTHOR } from "./constants";
+import { parseYaml, type TFile, type Vault } from "obsidian";
 import { isAssetPath, isPrivatePath, normalizeVaultPath, type BinaryVault } from "./vault";
 import { AuthorDisplayService } from "./author-display";
+import type { TeamCoreSettings } from "./types";
 
 const FILE_AUTHORS_VERSION = 1 as const;
+export const AUTHOR_MIGRATION_MESSAGE = "Migrate file authors to frontmatter";
 
 export interface FileAuthorRegistry {
   version: typeof FILE_AUTHORS_VERSION;
@@ -39,6 +41,7 @@ export function createEmptyFileAuthorRegistry(): FileAuthorRegistry {
 export function isAuthorableFilePath(rawPath: string): boolean {
   const path = normalizeVaultPath(rawPath);
   return path.endsWith(".md")
+    && !path.split("/").some(part => part.startsWith("."))
     && !isPrivatePath(path)
     && !isAssetPath(path)
     && !path.startsWith(".team/")
@@ -75,6 +78,7 @@ export function validateFileAuthorRegistry(value: unknown): FileAuthorRegistry {
   for (const [rawPath, rawAuthors] of Object.entries(input.files as Record<string, unknown>)) {
     const path = normalizeVaultPath(rawPath);
     if (!isAuthorableFilePath(path)) throw new Error(`文件作者路径无效：${rawPath}`);
+    if (path in files) throw new Error(`文件作者路径重复：${rawPath}`);
     files[path] = normalizeAuthors(rawAuthors, path);
   }
   return { version: FILE_AUTHORS_VERSION, files };
@@ -137,18 +141,101 @@ export function countResolvedDocumentAuthors(authorsByPath: ReadonlyMap<string, 
   return counts;
 }
 
+const header = /^(\uFEFF?---[ \t]*(\r?\n))([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m;
+const authorFields = (yaml: string): Record<string, unknown> => {
+  const parsed: unknown = parseYaml(yaml) ?? {};
+  if (typeof parsed !== "object" || !parsed || Array.isArray(parsed)) throw new Error("笔记属性格式异常，已保留原文");
+  return parsed as Record<string, unknown>;
+};
+
+export function documentAuthors(text: string): string[] | undefined {
+  if (!/^\uFEFF?---[ \t]*\r?\n/.test(text)) return;
+  const block = header.exec(text);
+  if (!block) throw new Error("笔记属性缺少结束标记");
+  const value = authorFields(block[3]).authors;
+  if (value == null || (Array.isArray(value) && !value.length)) return;
+  return normalizeAuthors(typeof value === "string" ? [value] : value, "authors");
+}
+
+export function currentAuthorName(settings: Pick<TeamCoreSettings, "gitUsername" | "authorDisplayMappings">): string {
+  const name = settings.gitUsername.trim();
+  return name && new AuthorDisplayService(settings.authorDisplayMappings).display(name);
+}
+
+/** A template may intentionally leave authors empty. Preserve the field verbatim. */
+export function newNoteText(path: string, text: string, author: string): string {
+  if (!author.trim() || !isAuthorableFilePath(path)) return text;
+  const block = header.exec(text);
+  if (block?.index === 0 && "authors" in authorFields(block[3])) return text;
+  return withDocumentAuthors(text, [author]);
+}
+
+export function matchesAuthorFilter(path: string, registry: FileAuthorRegistry, query: string, onlyUnset: boolean): boolean {
+  return (!onlyUnset || !registry.files[path]?.length) && path.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
+}
+
+/** Splice only the author field. Never re-serialize unrelated YAML or the body. */
+export function withDocumentAuthors(text: string, authors?: readonly string[]): string {
+  const current = documentAuthors(text);
+  if (sameAuthors(current, authors)) return text;
+  const block = header.exec(text);
+  const line = authors ? `authors: ${JSON.stringify(normalizeAuthors(authors, "authors"))}` : "";
+  if (!block || block.index !== 0) {
+    const eol = text.includes("\r\n") ? "\r\n" : "\n";
+    return (text.startsWith("\uFEFF") ? "\uFEFF" : "") + ["---",line,"---",text.replace(/^\uFEFF/, "")].join(eol);
+  }
+  const [,prefix,eol,yaml] = block;
+  const before = authorFields(yaml);
+  let next = yaml;
+  if ("authors" in before) {
+    const field = /^(?:authors|"authors"|'authors')[ \t]*:[^\n]*\n(?:(?:[ \t]+-[ \t]+|-[ \t]+)[^\n]*\n)*/m;
+    if (!field.test(yaml)) throw new Error("无法安全替换 authors 属性");
+    next = yaml.replace(field, () => line ? line + eol : "");
+  } else if (line) next += line + eol;
+  const after = authorFields(next);
+  delete before.authors; delete after.authors;
+  const result = prefix + next + text.slice(prefix.length + yaml.length);
+  if (JSON.stringify(before) !== JSON.stringify(after) || !sameAuthors(documentAuthors(result), authors)) throw new Error("作者更新校验失败，已保留原文");
+  if (!next && !authors && yaml.startsWith("authors: [")) return (text.startsWith("\uFEFF") ? "\uFEFF" : "") + text.slice(block[0].length);
+  return result;
+}
+
+export function isAuthorMigration(before: string, after: string): boolean {
+  try {
+    const authors = documentAuthors(after);
+    return !!authors && !authors.includes(UNCLAIMED_AUTHOR) && !documentAuthors(before)
+      && before !== after && withDocumentAuthors(before, authors) === after;
+  } catch { return false; }
+}
+
+/** Resolve only unambiguous list edits. Never union a removal with a competing addition. */
+export function mergeDocumentAuthors(base: string, ours: string, theirs: string) {
+  const [a,b,c] = [base,ours,theirs].map(text => documentAuthors(text) ?? []);
+  if (sameAuthors(a,b) && sameAuthors(a,c)) return;
+  let names: string[];
+  if (sameAuthors(a,b)) names = c;
+  else if (sameAuthors(a,c) || sameAuthors(b,c)) names = b;
+  else if (a.every((name,i) => b[i] === name && c[i] === name)) {
+    names = [...a, ...new Set([...b.slice(a.length),...c.slice(a.length)].sort())];
+  } else return { conflict: true as const };
+  const normalize = (text:string) => withDocumentAuthors(text, names.length ? names : undefined);
+  return { conflict:false as const, contents:[normalize(base),normalize(ours),normalize(theirs)] as [string,string,string] };
+}
+
 export class FileAuthorService {
   private registryPromise: Promise<FileAuthorRegistry> | undefined;
   private repositoryExistsPromise: Promise<boolean> | undefined;
   private historyIndexPromise: Promise<Map<string, string[]>> | undefined;
   private headBlobPathsPromise: Promise<Map<string, string[]>> | undefined;
   private readonly authorCache = new Map<string, Promise<string[]>>();
+  private readonly registryCache = new Map<string, {expires:number; value:Promise<string[] | undefined>}>();
 
   constructor(
     private readonly vault: BinaryVault,
     private readonly history: FileAuthorHistory,
-    private readonly onRegistryChanged?: () => void,
-    private readonly authorDisplay = new AuthorDisplayService({})
+    private readonly onRegistryChanged?: (path: string) => void,
+    private readonly authorDisplay = new AuthorDisplayService({}),
+    private readonly notes?: Vault
   ) {}
 
   invalidate(): void {
@@ -157,9 +244,10 @@ export class FileAuthorService {
     this.historyIndexPromise = undefined;
     this.headBlobPathsPromise = undefined;
     this.authorCache.clear();
+    this.registryCache.clear();
   }
 
-  getRegistry(): Promise<FileAuthorRegistry> {
+  private legacyRegistry(): Promise<FileAuthorRegistry> {
     if (!this.registryPromise) {
       const request = readFileAuthorRegistry(this.vault).catch((error: unknown) => {
         if (this.registryPromise === request) this.registryPromise = undefined;
@@ -169,6 +257,33 @@ export class FileAuthorService {
     }
     return this.registryPromise;
   }
+
+  private async embedded(path: string) {
+    if (!isAuthorableFilePath(path) || !await this.vault.exists(path)) return;
+    return documentAuthors(new TextDecoder().decode(await this.vault.read(path)));
+  }
+
+  async getRegistry(paths?: readonly string[], embeddedOnly = false): Promise<FileAuthorRegistry> {
+    const files: Record<string,string[]> = embeddedOnly ? {} : { ...(await this.legacyRegistry()).files };
+    const all = paths ?? this.notes?.getMarkdownFiles().map(file => file.path) ?? [];
+    let cursor = 0;
+    await Promise.all(Array.from({length:Math.min(5, all.length)}, async () => {
+      while (cursor < all.length) {
+        const path = all[cursor++];
+        if (!isAuthorableFilePath(path)) continue;
+        let cached = this.registryCache.get(path);
+        if (!cached || cached.expires <= Date.now()) {
+          cached = {expires:Date.now()+5000,value:this.embedded(path)};
+          this.registryCache.set(path,cached);
+        }
+        const authors = await cached.value.catch(() => undefined);
+        if (authors) files[path] = authors;
+      }
+    }));
+    return { version: 1, files };
+  }
+
+  invalidatePath(path: string): void { this.authorCache.delete(path); this.registryCache.delete(path); }
 
   getAuthors(filepath: string): Promise<string[]> {
     const path = normalizeVaultPath(filepath);
@@ -189,7 +304,7 @@ export class FileAuthorService {
     concurrency = 6
   ): Promise<Map<string, number>> {
     const normalizedPaths = [...new Set(paths.map(normalizeVaultPath))];
-    const registry = await this.getRegistry();
+    const registry = await this.getRegistry(normalizedPaths);
     const unresolvedPaths = normalizedPaths.filter((path) => !registry.files[path]);
     const historyIndex = unresolvedPaths.length && await this.repositoryExists() && this.history.fileAuthorsIndex
       ? await this.getHistoryIndex(onProgress)
@@ -216,7 +331,7 @@ export class FileAuthorService {
 
   async getAuthorsByPaths(paths: readonly string[]): Promise<Map<string, string[]>> {
     const normalizedPaths = [...new Set(paths.map(normalizeVaultPath).filter(isAuthorableFilePath))];
-    const registry = await this.getRegistry();
+    const registry = await this.getRegistry(normalizedPaths);
     const unresolvedPaths = normalizedPaths.filter((path) => !registry.files[path]);
     const historyIndex = unresolvedPaths.length && await this.repositoryExists() && this.history.fileAuthorsIndex
       ? await this.getHistoryIndex()
@@ -230,16 +345,86 @@ export class FileAuthorService {
     return authorsByPath;
   }
 
+  private async editNote(path: string, authors?: string[], migrating = false) {
+    if (!isAuthorableFilePath(path) || path !== normalizeVaultPath(path)) throw new Error(`文件作者路径无效：${path}`);
+    const decode = (data: ArrayBuffer) => new TextDecoder("utf-8", {fatal:true,ignoreBOM:true}).decode(data);
+    const original = decode(await this.vault.read(path));
+    const assigned = documentAuthors(original);
+    if (migrating && assigned && !sameAuthors(assigned, authors)) throw new Error(`已有不同作者，保留原记录：${path}`);
+    const next = withDocumentAuthors(original, authors);
+    if (next === original) return;
+    if (this.notes) {
+      const file = this.notes.getFileByPath(path);
+      if (!file) throw new Error(`未找到笔记：${path}`);
+      await this.notes.process(file, text => {
+        const withoutBom = original.startsWith("\uFEFF") && text === original.slice(1);
+        if (file.path !== path || (text !== original && !withoutBom)) throw new Error(`笔记已变化，请重试：${path}`);
+        return next;
+      });
+    } else await this.vault.write(path, new TextEncoder().encode(next).buffer);
+    this.invalidatePath(path);
+    if (decode(await this.vault.read(path)) !== next) throw new Error(`笔记作者写入校验失败：${path}`);
+    this.onRegistryChanged?.(path);
+    return next;
+  }
+
+  private async retire(registry: FileAuthorRegistry, paths: readonly string[]) {
+    if (!paths.some(path => registry.files[path])) return;
+    if (serializeFileAuthorRegistry(await readFileAuthorRegistry(this.vault)) !== serializeFileAuthorRegistry(registry)) throw new Error("作者归属表已变化，请重新执行迁移");
+    const remaining = clearFileAuthors(registry, paths);
+    if (Object.keys(remaining.files).length) await this.persistRegistry(remaining);
+    else {
+      await this.vault.remove(FILE_AUTHORS_PATH);
+      this.invalidate();
+      this.onRegistryChanged?.(FILE_AUTHORS_PATH);
+    }
+  }
+
+  async migrateDocuments(paths: readonly string[], verified?: (path:string, text:string | undefined) => void) {
+    const registry = await readFileAuthorRegistry(this.vault);
+    const history = await this.repositoryExists() && this.history.fileAuthorsIndex ? await this.getHistoryIndex() : new Map<string,string[]>();
+    const migrated: string[] = [], skipped: string[] = [];
+    for (const path of new Set([...Object.keys(registry.files), ...paths])) {
+      if (!isAuthorableFilePath(path)) continue;
+      try {
+        const authors = (registry.files[path] ?? await this.embedded(path) ?? history.get(path))?.filter(name => name !== UNCLAIMED_AUTHOR);
+        if (!authors?.length) {
+          if (registry.files[path]) skipped.push(path);
+          continue;
+        }
+        const text = await this.editNote(path, authors, true);
+        if (text !== undefined) verified?.(path,text);
+        migrated.push(path);
+      } catch { skipped.push(path); }
+    }
+    await this.retire(registry, migrated);
+    if (migrated.some(path => registry.files[path])) {
+      const remaining = clearFileAuthors(registry, migrated);
+      verified?.(FILE_AUTHORS_PATH, Object.keys(remaining.files).length ? serializeFileAuthorRegistry(remaining) : undefined);
+    }
+    return { migrated, skipped };
+  }
+
   async setAuthors(paths: readonly string[], authors: readonly string[]): Promise<FileAuthorRegistry> {
-    const registry = setFileAuthors(await readFileAuthorRegistry(this.vault), paths, authors);
-    await this.persistRegistry(registry);
-    return registry;
+    const registry = await readFileAuthorRegistry(this.vault);
+    const names = normalizeAuthors(authors, "authors");
+    const completed: string[] = [];
+    try {
+      for (const path of paths) { await this.editNote(path, names); completed.push(path); }
+    } finally { await this.retire(registry, completed); }
+    return this.getRegistry(this.notes ? undefined : paths);
   }
 
   async clearAuthors(paths: readonly string[]): Promise<FileAuthorRegistry> {
-    const registry = clearFileAuthors(await readFileAuthorRegistry(this.vault), paths);
-    await this.persistRegistry(registry);
-    return registry;
+    const registry = await readFileAuthorRegistry(this.vault);
+    const completed: string[] = [];
+    try {
+      for (const path of paths) {
+        if (!registry.files[path] || await this.vault.exists(path)) await this.editNote(path);
+        completed.push(path);
+      }
+    } finally { await this.retire(registry, completed); }
+    return this.getRegistry(this.notes ? undefined : paths);
   }
 
   async migrateMovedPath(oldPath: string, newPath: string): Promise<boolean> {
@@ -262,7 +447,9 @@ export class FileAuthorService {
   }
 
   private async resolveAuthors(path: string): Promise<string[]> {
-    const registry = await this.getRegistry();
+    const embedded = await this.embedded(path).catch(() => undefined);
+    if (embedded) return this.displayAuthors(embedded);
+    const registry = await this.legacyRegistry();
     const assigned = registry.files[path];
     if (assigned) return this.displayAuthors(assigned);
     if (!await this.repositoryExists()) return [];
@@ -345,7 +532,7 @@ export class FileAuthorService {
     await writeFileAuthorRegistry(this.vault, registry);
     this.invalidate();
     this.registryPromise = Promise.resolve(registry);
-    this.onRegistryChanged?.();
+    this.onRegistryChanged?.(FILE_AUTHORS_PATH);
   }
 }
 

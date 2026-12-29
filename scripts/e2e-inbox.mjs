@@ -24,9 +24,12 @@ const user = 'fixture-inbox-user';
 const password = 'fixture-inbox-password';
 const auth = `Basic ${Buffer.from(`${user}:${password}`).toString('base64')}`;
 const read = path => readFileSync(desktop.path(path), 'utf8');
-const receipts = () => JSON.parse(read('.obsidian/plugins/team-core/data.json')).inboxReceipts;
+const receipts = () => JSON.parse(read('.obsidian/plugins/team-core/local-state.json')).inboxReceipts;
+const route = () => JSON.parse(read(board).split('%% kanban:settings\n```\n')[1].split('\n')[0])['team-core-inbox'];
+let migratedBoard;
 let active = null;
 const server = createServer(async (req, res) => {
+  if (req.url === '/team-core-inbox/api/version-policy' && req.method === 'GET' && req.headers.authorization === auth && req.headers['x-team-core-version'] === '0.4.0') return res.writeHead(200).end('{"minVersion":"0.4.0"}');
   const request = { method: req.method, path: req.url, status: null };
   requests.push(request);
   res.on('finish', () => { request.status = res.statusCode; });
@@ -76,7 +79,9 @@ try {
     await until(() => requests.length && requests[0].status === 200, 'startup inbox GET');
     await until(idle, 'startup pull completed');
     assert.deepEqual(requests.map(row => [row.method, row.path, row.status]), [['GET', api, 200]]);
-    assert.equal(read(board), boardStart);
+    migratedBoard = read(board);
+    assert.equal(migratedBoard.split('%% kanban:settings')[0], boardStart);
+    assert.equal(route().section,'');
   }, () => ({ requests: requests.slice(), files: { [board]: read(board) } }));
 
   const command = `app.commands.executeCommandById('team-core:pull-qq-inbox')`;
@@ -88,7 +93,7 @@ try {
       await until(idle, 'manual empty pull completed');
       return (await desktop.notices()).includes('当前没有新的灵感');
     }, 'empty inbox notice');
-    assert.equal(read(board), boardStart);
+    assert.equal(read(board), migratedBoard);
   });
   async function run(id, scenario, action) {
     const offset = requests.length;
@@ -109,7 +114,7 @@ try {
     active = null;
   }
 
-  await evaluate(`${plugin}.teamCoreSettings.inboxTargetSection='灵感';${plugin}.teamCoreSettings.inboxFeedbackSection='反馈';null`);
+  await evaluate(`${plugin}.teamCoreSettings.inboxTargetSection='灵感';${plugin}.teamCoreSettings.inboxFeedbackSection='反馈';${plugin}.refreshInboxRoute(true)`);
   await run('route-mixed-items-and-ack-after-write', { path: board, items: [
     { id: 'idea-1', text: '多行灵感\n第二行', tags: ['回归测试'] },
     { id: 'feedback-1', text: '反馈内容', kind: 'feedback', sender: '测试用户' },
@@ -130,7 +135,7 @@ try {
     assert.match(feedback, /已处理[\s\S]*【反馈 · 测试用户】反馈内容/);
   });
 
-  await evaluate(`${plugin}.teamCoreSettings.inboxTargetNotePath=${JSON.stringify(note)};${plugin}.teamCoreSettings.inboxTargetSection='收集';${plugin}.teamCoreSettings.inboxFeedbackSection='';null`);
+  await evaluate(`${plugin}.teamCoreSettings.inboxTargetNotePath=${JSON.stringify(note)};${plugin}.teamCoreSettings.inboxTargetSection='收集';${plugin}.teamCoreSettings.inboxFeedbackSection='';${plugin}.refreshInboxRoute(true)`);
   const targetBefore = read(note);
   for (const [id, fault] of [
     ['permission-denied-keeps-original', { status: 403, notice: 'HTTP 403' }],
@@ -199,7 +204,7 @@ try {
   });
 
   const disconnect = { path: board, dropAck: true, items: [{ id: 'disconnect-1', text: '断线确认样本' }] };
-  await evaluate(`${plugin}.teamCoreSettings.inboxTargetNotePath=${JSON.stringify(board)};${plugin}.teamCoreSettings.inboxTargetSection='灵感';null`);
+  await evaluate(`${plugin}.teamCoreSettings.inboxTargetNotePath=${JSON.stringify(board)};${plugin}.teamCoreSettings.inboxTargetSection='灵感';${plugin}.refreshInboxRoute(true)`);
   await run('ack-disconnect-retries-existing-board-card', disconnect, async ({ trigger, result, rows }) => {
     const noticesBefore = (await desktop.notices()).length;
     await trigger();
@@ -291,7 +296,7 @@ try {
   });
 
   const switchTarget = { path: note, otherPaths: [alternateNote], ackStatus: 503, items: [{ id: 'switch-target-replay', text: '跨目标重投样本' }] };
-  await evaluate(`${plugin}.teamCoreSettings.inboxTargetNotePath=${JSON.stringify(note)};${plugin}.teamCoreSettings.inboxTargetSection='收集';null`);
+  await evaluate(`${plugin}.teamCoreSettings.inboxTargetNotePath=${JSON.stringify(note)};${plugin}.teamCoreSettings.inboxTargetSection='收集';${plugin}.refreshInboxRoute(true)`);
   await run('ack-replay-after-target-change-and-plugin-reload', switchTarget, async ({ trigger, result, rows }) => {
     await trigger();
     const first = await result();
@@ -421,8 +426,8 @@ try {
     await until(async () => evaluate(`${plugin}.teamCoreSettings.inboxTargetSection==='反馈' && ${plugin}.teamCoreSettings.inboxFeedbackSection==='灵感'`), 'selected board and feedback columns persisted in settings');
     await until(() => {
       const data = JSON.parse(readFileSync(desktop.path('.obsidian/plugins/team-core/data.json'), 'utf8'));
-      return data.inboxTargetNotePath === board && data.inboxTargetSection === '反馈' && data.inboxFeedbackSection === '灵感';
-    }, 'Inbox target and sections saved to plugin data');
+      return data.inboxTargetNotePath === board && !('inboxTargetSection' in data) && !('inboxFeedbackSection' in data) && route().section === '反馈' && route().feedback === '灵感';
+    }, 'Inbox target and sections saved to the board');
 
     await evaluate(`(()=>{const input=${targetInput};input.value='../../Public/Outside.md';input.dispatchEvent(new Event('change',{bubbles:true}))})()`);
     await until(async () => evaluate(`${plugin}.teamCoreSettings.inboxTargetNotePath==='私人笔记/灵感收件箱.md' && ${plugin}.teamCoreSettings.inboxTargetSection===''`), 'non-private setting path falls back to safe default');

@@ -8,7 +8,7 @@ function fields(value: unknown): Fields {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Fields : {};
 }
 
-const localKeys = ["readingProgress", "readingProgressDeleted", "externalReadingProgress", "recentExternalPdfs", "inboxBoard", "inboxReceipts", "aiBridgeSeq"];
+const localKeys = ["readingProgress", "readingProgressDeleted", "externalReadingProgress", "recentExternalPdfs", "ebookRenames", "sharedPluginsApplied", "inboxBoard", "inboxReceipts", "aiBridgeSeq"];
 const separateKeys = [...localKeys, "privateSyncState", "diagnosticLogs"];
 
 /** Publish all destinations before retiring any source. A restart between those
@@ -61,6 +61,14 @@ export async function openLocalState(adapter: Files, configDir: string, data: un
   const privateSyncState = baseline === undefined ? config.privateSyncState : baseline;
   for (const key of localKeys) if (key in config && !(key in local)) local[key] = config[key];
   if (board !== undefined && !("inboxBoard" in local)) local.inboxBoard = board;
+  // Multiple legacy versions can coexist after restoring a device backup.
+  // Only retire each source after its exact contents are present locally.
+  for (const [source,value] of [["pluginData",config.inboxBoard],["legacyFile",board]] as const) {
+    if (value === undefined || JSON.stringify(value) === JSON.stringify(local.inboxBoard)) continue;
+    const key = `archivedInboxBoard_${source}`;
+    if (key in local && JSON.stringify(local[key]) !== JSON.stringify(value)) throw new Error(`旧收件箱归档冲突：${key}，已保留源文件`);
+    local[key] = value;
+  }
   if (seq !== undefined) {
     const counter = fields(seq).sequence ?? seq;
     if (typeof counter !== "number" || !Number.isSafeInteger(counter) || counter < 0) throw new Error("旧 AI 序号文件格式无效，已保留原文件");

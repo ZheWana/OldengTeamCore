@@ -24,6 +24,15 @@ function fixture() {
   return {files,adapter,get,save,open:(data:unknown)=>openLocalState(adapter,".custom",data,save)};
 }
 
+it('keeps distinct unsynced cards from restored plugin data, local state and the legacy file',async()=>{
+  const {files,open,get}=fixture();
+  files.set(root+'local-state.json',JSON.stringify({inboxBoard:{cards:[3]}}));
+  await open({inboxBoard:{cards:[4]}});
+  expect(get('local-state.json')).toMatchObject({inboxBoard:{cards:[3]},archivedInboxBoard_legacyFile:{cards:[1,2]},archivedInboxBoard_pluginData:{cards:[4]}});
+  expect(get('data.json')).not.toHaveProperty('inboxBoard');
+  expect(files.has(root+'inbox-board.json')).toBe(false);
+});
+
 it("migrates all three legacy sources once and keeps concurrent device writes independent of config",async()=>{
   const {files,adapter,get,save,open}=fixture();
   const stores=await open(old);

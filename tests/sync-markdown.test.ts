@@ -16,6 +16,17 @@ const pdf='assets/mixed.pdf',hashPath='阅读记录/'+digest(pdf).slice(0,24)+'.
 const legacy=(page:number,time:number,minutes:number,card=false)=>`---\n${card?`type: book\nebook: "[[${pdf}]]"`:`type: reading-record\nreading_source: "${pdf}"`}\nreading_progress: 0.4\nreading_position: ${page}\nreading_count: 10\nreading_updated: ${time}\nreading_minutes: ${minutes}\n---\n`;
 
 describe('Markdown on two real disks',{timeout:45000},()=>{
+  it('normalizes bare and short ebook bindings together with an open reading session',async()=>{
+    const {a}=await lab(),target=`assets/tc-sha256-${digest('PDF')}.pdf`;
+    const changes:string[]=[];a.reading.onEbookRename(map=>{if(map.has(pdf))changes.push(map.get(pdf)!);});
+    await a.edit(pdf,'PDF');
+    await a.edit('book/a.md',`---\ntype: book\nebook: ${pdf} # keep\n---\nebook: ${pdf}\n`);
+    await a.edit('book/b.md','---\ntype: book\nebook: "[[mixed.pdf]]"\n---\n[[mixed.pdf|PDF]]\n');
+    await a.sync.syncPublicNotes();
+    expect(disk(a.root,'book/a.md')?.toString(),a.notices.join()).toBe(`---\ntype: book\nebook: ${target} # keep\n---\nebook: ${pdf}\n`);
+    expect(disk(a.root,'book/b.md')?.toString()).toContain(`ebook: "[[${target}]]"\n---\n[[../${target}|PDF]]`);
+    expect(changes).toEqual([target]);expect(disk(a.root,ledgerPath)).toBeNull();
+  });
   it('protects a unique legacy card migrated at the final local ledger deletion boundary',async()=>{
     const l=await lab(false),{a,b}=l,card=p+'书库/乙.md';
     await a.reading.markdown!.save('甲.epub',undefined,undefined,1);await a.sync.syncPrivateNotes();await b.sync.syncPrivateNotes();

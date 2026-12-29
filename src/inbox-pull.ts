@@ -2,12 +2,12 @@ import { requestUrl, TFile, type App } from "obsidian";
 import { PRIVATE_FOLDER } from "./constants";
 import { assertPrivateRootCanBeCreated } from "./config";
 import { sha256Hex } from "./crypto";
-import { isKanbanBoardFrontmatter } from "./kanban-parser";
+import { isKanbanBoardFrontmatter, kanbanFooter } from "./kanban-parser";
 import type { TeamCoreSettings } from "./types";
 import { isPrivatePath, normalizeVaultPath } from "./vault";
+import { clientVersionHeaders, parseUpgradeRequiredResponse, VersionGateError } from "./version-policy";
 
 export const DEFAULT_INBOX_NOTE_PATH = `${PRIVATE_FOLDER}/灵感收件箱.md`;
-const KANBAN_SETTINGS_MARKER = "%% kanban:settings";
 
 export interface RemoteInboxItem {
   id: string;
@@ -50,9 +50,7 @@ export function isKanbanMarkdown(content: string): boolean {
 function stripFrontmatterAndSettings(content: string): string {
   let body = content.replace(/\r\n?/g, "\n");
   body = body.replace(/^---\n[\s\S]*?\n---(?:\n|$)/, "");
-  const settingsIdx = body.indexOf(KANBAN_SETTINGS_MARKER);
-  if (settingsIdx >= 0) body = body.slice(0, settingsIdx);
-  return body;
+  return kanbanFooter(body).body;
 }
 
 export function extractNoteSections(content: string): InboxNoteScanResult {
@@ -110,38 +108,45 @@ function encodeBasicAuth(username: string, password: string): string {
 export async function assertRemoteAdminPermission(
   settings: Pick<TeamCoreSettings, "gitUrl" | "gitUsername" | "gitPassword">,
   actionLabel: string,
-  requestImpl?: typeof requestUrl
+  requestImpl?: typeof requestUrl,
+  requireConfirmation = false
 ): Promise<void> {
+  const unavailable = () => {
+    if (requireConfirmation) throw new Error(`无法确认管理员身份，已停止「${actionLabel}」`);
+  };
   const baseUrl = deriveInboxApiBaseUrl(settings.gitUrl);
   const username = settings.gitUsername.trim();
   const password = settings.gitPassword;
-  if (!baseUrl || !username || !password) return;
+  if (!baseUrl || !username || !password) return unavailable();
 
   const doRequest = requestImpl ?? requestUrl;
-  let res: { status: number; text: string };
+  let res: { status: number; text: string; headers?: Record<string, string> };
   try {
     res = await doRequest({
       url: `${baseUrl}/whoami`,
       method: "GET",
-      headers: { Authorization: encodeBasicAuth(username, password), Accept: "application/json" },
+      headers: { Authorization: encodeBasicAuth(username, password), Accept: "application/json", ...clientVersionHeaders() },
       throw: false
     });
   } catch {
-    return;
+    return unavailable();
   }
 
+  const upgrade = parseUpgradeRequiredResponse(res.status, res.text, res.headers);
+  if (upgrade) throw upgrade;
   if (res.status === 401 || res.status === 403) {
     throw new Error(`无权执行「${actionLabel}」：账号密码无效或没有管理员权限（HTTP ${res.status}）`);
   }
   if (res.status < 200 || res.status >= 300) {
-    return;
+    return unavailable();
   }
   let parsed: { username?: unknown; isAdmin?: unknown };
   try {
     parsed = JSON.parse(res.text) as { username?: unknown; isAdmin?: unknown };
   } catch {
-    return;
+    return unavailable();
   }
+  if (requireConfirmation && (parsed?.isAdmin !== true || parsed.username !== username)) return unavailable();
   if (parsed.isAdmin === false) {
     const account = typeof parsed.username === "string" && parsed.username.trim() ? parsed.username.trim() : username;
     throw new Error(`仅管理员可执行「${actionLabel}」（当前账号：${account}），请联系管理员操作`);
@@ -220,9 +225,9 @@ export function formatKanbanItemsMarkdown(items: readonly RemoteInboxItem[]): st
 function insertIntoKanban(existing: string, items: readonly RemoteInboxItem[], targetSection: string): string {
   const normalized = existing.replace(/\r\n?/g, "\n");
   const cards = formatKanbanItemsMarkdown(items);
-  const settingsIdx = normalized.indexOf(KANBAN_SETTINGS_MARKER);
-  const body = settingsIdx >= 0 ? normalized.slice(0, settingsIdx) : normalized;
-  const suffix = settingsIdx >= 0 ? normalized.slice(settingsIdx) : "";
+  const {body,invalid} = kanbanFooter(normalized);
+  if (invalid) throw new Error("看板设置块格式异常，已暂停投递");
+  const suffix = normalized.slice(body.length);
 
   const lines = body.split("\n");
   const requested = targetSection.trim();
@@ -414,7 +419,7 @@ export class InboxReceipts {
 export async function pullRemoteInboxToPrivateNote(
   app: App,
   settings: Pick<TeamCoreSettings, "gitUrl" | "gitUsername" | "gitPassword"> & Partial<Pick<TeamCoreSettings, "inboxTargetNotePath" | "inboxTargetSection" | "inboxFeedbackSection" | "privateSyncState">>,
-  options: { receipts: InboxReceipts; notePath?: string; targetSection?: string; feedbackSection?: string; requestImpl?: typeof requestUrl; onReceiptCleanupError?: (error: unknown) => void }
+  options: { receipts: InboxReceipts; notePath?: string; targetSection?: string; feedbackSection?: string; requestImpl?: typeof requestUrl; refreshRoute?: () => Promise<void>; onReceiptCleanupError?: (error: unknown) => void }
 ): Promise<InboxPullResult> {
   const notePath = resolveInboxTargetPath(options.notePath ?? settings.inboxTargetNotePath);
   const targetSection = (options.targetSection ?? settings.inboxTargetSection ?? "").trim();
@@ -431,9 +436,11 @@ export async function pullRemoteInboxToPrivateNote(
   const res = await doRequest({
     url: `${baseUrl}/inbox`,
     method: "GET",
-    headers: { Authorization: auth, Accept: "application/json" },
+    headers: { Authorization: auth, Accept: "application/json", ...clientVersionHeaders() },
     throw: false
   });
+  const upgrade = parseUpgradeRequiredResponse(res.status, res.text, res.headers);
+  if (upgrade) throw upgrade;
   if (res.status < 200 || res.status >= 300) {
     throw new Error(`拉取灵感失败（HTTP ${res.status}）`);
   }
@@ -457,6 +464,11 @@ export async function pullRemoteInboxToPrivateNote(
     return { pulled: 0, feedbackPulled: 0, acknowledged: 0, notePath };
   }
 
+  await options.refreshRoute?.();
+  if (baseUrl !== deriveInboxApiBaseUrl(settings.gitUrl) || username !== settings.gitUsername.trim() || password !== settings.gitPassword ||
+      notePath !== resolveInboxTargetPath(options.notePath ?? settings.inboxTargetNotePath) ||
+      targetSection !== (options.targetSection ?? settings.inboxTargetSection ?? "").trim() ||
+      feedbackSection !== (options.feedbackSection ?? settings.inboxFeedbackSection ?? "").trim()) throw new Error("收件箱目标或账号已变更，请重新拉取");
   const uniqueItems = new Map<string, RemoteInboxItem>();
   for (const item of items) {
     if (!uniqueItems.has(item.id)) uniqueItems.set(item.id, item);
@@ -480,7 +492,10 @@ export async function pullRemoteInboxToPrivateNote(
     }
 
     if (isVaultFile(existing)) {
-      await app.vault.process(existing, applyDeliveries);
+      await app.vault.process(existing, text => {
+        if (existing.path !== notePath) throw new Error("收件箱已移动，请重新拉取");
+        return applyDeliveries(text);
+      });
     } else {
       const base = targetSection ? `# 灵感收件箱\n\n## ${targetSection}\n` : "# 灵感收件箱\n";
       await app.vault.create(notePath, applyDeliveries(base));
@@ -503,13 +518,17 @@ export async function pullRemoteInboxToPrivateNote(
       headers: {
         Authorization: auth,
         "Content-Type": "application/json",
-        Accept: "application/json"
+        Accept: "application/json",
+        ...clientVersionHeaders()
       },
       body: JSON.stringify({ ids: [...uniqueItems.keys()] }),
       throw: false
     });
+    const ackUpgrade = parseUpgradeRequiredResponse(ack.status, ack.text, ack.headers);
+    if (ackUpgrade) throw ackUpgrade;
     ackStatus = ack.status;
-  } catch {
+  } catch (error) {
+    if (error instanceof VersionGateError) throw error;
     throw new Error(`${ackFailure}（网络请求失败）`);
   }
   if (ackStatus < 200 || ackStatus >= 300) throw new Error(`${ackFailure}（HTTP ${ackStatus}）`);

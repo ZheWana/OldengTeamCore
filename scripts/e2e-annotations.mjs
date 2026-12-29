@@ -163,6 +163,7 @@ try {
     await btn('关闭批注');await btn('目录');await click('.tc-reader-toc ol ol button');await chapter('远航');
     await select(73,73);await btn('写想法');await save('第二条');
     assert.ok(!exists(priv)&&read(pub).includes('第二条'));
+    assert.deepEqual(read(pub).match(/^authors:.*$/gm),['authors: ["Alice"]']);
     assert.equal(read(pub).match(/team-core-loc:/g).length,2);
   });
   await run('drawer-jumps-between-chapters-and-retracts',async()=>{

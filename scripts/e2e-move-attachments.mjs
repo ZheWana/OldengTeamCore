@@ -186,7 +186,7 @@ const server = createServer((req, res) => {
   if (!image || !['GET','HEAD'].includes(req.method)) { res.writeHead(404).end(); return; }
   if (req.method==='HEAD') { res.writeHead(200,{'Content-Length':image.data.length}).end();return; }
   const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '');
-  const record = {hash, released:false, release:respond};
+  const record = {hash, range:entry.range, released:false, release:respond};
   function respond() {
     if(record.released)return;
     record.released = true;
@@ -376,7 +376,11 @@ async function runPrivatization(test) {
       assert.ok(read(target).includes(expected),read(target));
       await until(() => evaluate(`app.metadataCache.getFirstLinkpathDest(${JSON.stringify(copy)},${JSON.stringify(target)})?.path===${JSON.stringify(copy)}`),'private copy resolves');
     }
-    if (hook!=='retry') assert.equal(calls(hash).length,test.large?2:1,'one GET per uncached object or range');
+    if (test.large) {
+      const size=images.get(hash).data.length, chunk=2*1024*1024;
+      const ranges=Array.from({length:Math.ceil(size/chunk)},(_,i)=>`bytes=${i*chunk}-${Math.min((i+1)*chunk,size)-1}`);
+      assert.deepEqual(calls(hash).map(r=>r.range).sort(),ranges.sort(),'each 2 MiB range exactly once');
+    } else if (hook!=='retry') assert.equal(calls(hash).length,1,'one GET per uncached object');
   } finally {
     for (const request of [...calls(hash), ...calls(failed.hash)]) request.release();
   }

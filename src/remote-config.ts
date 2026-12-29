@@ -1,6 +1,7 @@
 import { requestUrl } from "obsidian";
 import { exportSettings, importSettings } from "./config";
 import { base64UrlDecodeBytes, base64UrlEncodeBytes, copyToArrayBuffer } from "./crypto";
+import { clientVersionHeaders, parseUpgradeRequiredResponse } from "./version-policy";
 import type { TeamCoreSettings } from "./types";
 
 export const ENCRYPTED_CONFIG_FORMAT = "tc-enc-v1" as const;
@@ -183,9 +184,11 @@ export async function fetchRemoteTeamConfig(
   const response = await requestUrl({
     url,
     method: "GET",
-    headers: { Authorization: auth, Accept: "application/json" },
+    headers: { Authorization: auth, Accept: "application/json", ...clientVersionHeaders() },
     throw: false
   });
+  const upgrade = parseUpgradeRequiredResponse(response.status, response.text, response.headers);
+  if (upgrade) throw upgrade;
   if (response.status < 200 || response.status >= 300) {
     throw new Error(`拉取服务器配置失败：${parseServerError(response.status, response.text)}`);
   }
@@ -221,11 +224,14 @@ export async function pushRemoteTeamConfig(
     headers: {
       Authorization: auth,
       "Content-Type": "application/json",
-      Accept: "application/json"
+      Accept: "application/json",
+      ...clientVersionHeaders()
     },
     body: JSON.stringify(envelope),
     throw: false
   });
+  const upgrade = parseUpgradeRequiredResponse(response.status, response.text, response.headers);
+  if (upgrade) throw upgrade;
   if (response.status < 200 || response.status >= 300) {
     throw new Error(`推送服务器配置失败：${parseServerError(response.status, response.text)}`);
   }

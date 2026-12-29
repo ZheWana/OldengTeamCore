@@ -788,7 +788,7 @@ describe("AI workspace config & local MCP bridge", () => {
     });
     expect((truncatedRes?.result as { isError?: boolean }).isError).toBe(true);
     expect((truncatedRes?.result as { content: Array<{ text: string }> }).content[0].text).toContain("防截断护栏");
-    expect(files.get("技术笔记/长文.md")?.content).toBe(longBody);
+    expect(files.get("技术笔记/长文.md")?.content).toBe('---\nauthors: ["王哲"]\n---\n'+longBody);
 
     const allowedShrink = await handleAiMcpRequest(ctx, {
       jsonrpc: "2.0",
@@ -875,8 +875,30 @@ describe("AI workspace config & local MCP bridge", () => {
     expect((okWrite?.result as { isError?: boolean }).isError).toBeUndefined();
   });
 
+  it('attributes only new public MCP notes and preserves existing authors on overwrite and publication',async()=>{
+    const {ctx,files}=createMockAiContext({aiBridgeAllowPrivateNotes:true});
+    const call=async(name:string,args:Record<string,string>)=>{
+      const res=await handleAiMcpRequest(ctx,{jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}});
+      expect(res?.result).toBeDefined();
+      expect((res?.result as {isError?:boolean}).isError).toBeUndefined();
+    };
+    const old='---\nauthors: ["原作者"]\n---\n';
+    await call('write_note',{path:'new.md',content:'body'});
+    expect(files.get('new.md')?.content).toBe('---\nauthors: ["王哲"]\n---\nbody');
+    await call('write_note',{path:'old.md',content:old+'body'});
+    await call('write_note',{path:'old.md',content:'---\nauthors: ["别人"]\n---\nedit'});
+    expect(files.get('old.md')?.content).toBe(old+'edit');
+    for(const path of ['技术笔记/DDR.md','CLAUDE.md']){
+      await call('write_note',{path,content:'edited'});
+      expect(files.get(path)?.content).toBe('edited');
+    }
+    await call('write_private_note',{path:'私人笔记/old.md',content:old+'draft'});
+    await call('publish_private_note',{source_path:'私人笔记/old.md',target_path:'public.md'});
+    expect(files.get('public.md')?.content).toBe(old+'draft');
+  });
+
   it("exempts private note drafts and publish_private_note from public burst and shrink guards", async () => {
-    const { ctx } = createMockAiContext({ aiBridgeAllowWrite: true, aiBridgeAllowPrivateNotes: true });
+    const { ctx, files } = createMockAiContext({ aiBridgeAllowWrite: true, aiBridgeAllowPrivateNotes: true });
 
     // 1. Overwrite a long private note with a short version -> allowed without allow_large_shrink
     const longDraft = `# 长草稿\n\n${"这是一段私人草稿内容。".repeat(80)}\n`;
@@ -915,5 +937,6 @@ describe("AI workspace config & local MCP bridge", () => {
       }
     });
     expect((publishRes?.result as { isError?: boolean }).isError).toBeUndefined();
+    expect(files.get('技术笔记/已发布文章.md')?.content).toBe('---\nauthors: ["王哲"]\n---\n# Draft 0\n');
   });
 });

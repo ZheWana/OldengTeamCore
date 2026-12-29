@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0 - 2026-12-29
+
+- Store authors in public note frontmatter and inbox routes in private boards. Preserve unresolved legacy assignments and local receipts.
+- Distribute administrator snapshots through S3 or WebDAV. Keep personal settings on reinstall unless a new override revision is published.
+- Track renamed books, restore sleeping reader tabs, add narration controls, and support companion version policy and upgrade notices.
+
 ## 0.3.6 - 2026-12-25
 
 - Hide Obsidian mobile's native floating navigation chrome cleanly when the full-screen book reader is active (`data-covers-native-chrome`), restoring edge-to-edge reading space and automatically restoring native navigation on exit.

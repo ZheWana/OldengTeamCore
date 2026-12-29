@@ -1,4 +1,5 @@
 import { Notice, TFile, TFolder, type App } from "obsidian";
+import { currentAuthorName, newNoteText } from './file-authors';
 import { PRIVATE_FOLDER } from "./constants";
 import { sha256Hex } from "./crypto";
 import { extractNoteSections, insertInboxItemsIntoMarkdown, isKanbanMarkdown, resolveInboxTargetPath } from "./inbox-pull";
@@ -75,6 +76,7 @@ export interface ClipperSaveResponse {
 }
 
 export interface ClipperBridgeDeps {
+  refreshInboxRoute?: () => Promise<void>;
   app: App;
   getSettings: () => TeamCoreSettings;
   getDisplayName: (username: string) => string;
@@ -200,6 +202,7 @@ function collectVaultFolders(app: App): { publicFolders: string[]; privateFolder
 }
 
 export async function buildClipperContext(deps: ClipperBridgeDeps): Promise<ClipperContextResponse> {
+  await deps.refreshInboxRoute?.();
   const settings = deps.getSettings();
   const { publicFolders, privateFolders } = collectVaultFolders(deps.app);
   const inboxTargetNotePath = resolveInboxTargetPath(settings.inboxTargetNotePath);
@@ -272,6 +275,7 @@ export async function handleClipperSave(
   deps: ClipperBridgeDeps,
   payload: ClipperSavePayload
 ): Promise<ClipperSaveResponse> {
+  if (payload.addToKanban && !payload.linkTargetNotePath?.trim()) await deps.refreshInboxRoute?.();
   const settings = deps.getSettings();
   const scope: "private" | "public" = payload.scope === "public" ? "public" : "private";
   const book = payload.bookMeta;
@@ -392,7 +396,7 @@ export async function handleClipperSave(
     ? `${fmLines.join("\n")}${body}\n`
     : `${fmLines.join("\n")}# ${headingTitle}\n\n${body}\n`;
 
-  const createdFile = await deps.app.vault.create(notePath, fullMarkdown);
+  const createdFile = await deps.app.vault.create(notePath,newNoteText(notePath,fullMarkdown,currentAuthorName(settings)));
 
   let addedToKanban = false;
   if (addLink) {
@@ -410,9 +414,10 @@ export async function handleClipperSave(
     };
     const targetFile = deps.app.vault.getAbstractFileByPath(targetNotePath);
     if (isVaultFile(targetFile)) {
-      const current = await deps.app.vault.read(targetFile);
-      const updated = insertInboxItemsIntoMarkdown(current, [inboxItem], targetSection);
-      await deps.app.vault.modify(targetFile, updated);
+      await deps.app.vault.process(targetFile, current => {
+        if (targetFile.path !== targetNotePath) throw new Error("剪藏目标已移动，未添加链接");
+        return insertInboxItemsIntoMarkdown(current, [inboxItem], targetSection);
+      });
       addedToKanban = true;
     }
   }

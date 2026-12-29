@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
+import type {Vault} from 'obsidian';
 import { UNCLAIMED_AUTHOR } from "../src/constants";
-import { FileAuthorService, writeFileAuthorRegistry } from "../src/file-authors";
-import { GitRepository } from "../src/git";
+import { currentAuthorName, documentAuthors, FileAuthorService, matchesAuthorFilter, newNoteText, readFileAuthorRegistry, writeFileAuthorRegistry } from "../src/file-authors";
+import { writeSharedPluginIds, writeSharedPluginManifestV2, writeSharedPluginState } from "../src/shared-plugins";
+import { GitRepository, weeklyArticles } from "../src/git";
 import { PluginLogger } from "../src/logger";
 import { DEFAULT_SETTINGS, type TeamCoreSettings } from "../src/types";
 import type { BinaryVault } from "../src/vault";
@@ -92,6 +94,132 @@ function makeSettings(username: string): TeamCoreSettings {
 }
 
 describe("FileAuthorService rename tracking", () => {
+  it('preserves BOM through a process callback that strips it, skips unclaimed and retires stale paths',async()=>{
+    const vault = new MemoryBinaryVault();
+    const body='\uFEFF---\r\ntitle: 01\r\n---\r\n正文';
+    vault.writeText('note.md',body);vault.writeText('waiting.md','pending');
+    await writeFileAuthorRegistry(vault,{version:1,files:{'note.md':['alice'],'deleted.md':['bob']}});
+    const notes = {getMarkdownFiles:()=>[],getFileByPath:(path:string)=>({path}),
+      process:async({path}:{path:string},apply:(text:string)=>string)=>vault.writeText(path,apply(new TextDecoder().decode(await vault.read(path))))} as unknown as Vault;
+    const service = new FileAuthorService(vault,{exists:async()=>true,fileAuthors:async()=>[],
+      fileAuthorsIndex:async()=>new Map([['waiting.md',[UNCLAIMED_AUTHOR]]])},undefined,undefined,notes);
+    expect(await service.migrateDocuments(['waiting.md'])).toEqual({migrated:['note.md'],skipped:['deleted.md']});
+    expect(new TextDecoder('utf8',{ignoreBOM:true}).decode(await vault.read('note.md'))).toBe(body.replace('01','01\r\nauthors: ["alice"]'));
+    expect(new TextDecoder().decode(await vault.read('waiting.md'))).toBe('pending');
+    await service.clearAuthors(['deleted.md']);
+    expect(await vault.exists('.team/file-authors.json')).toBe(false);
+  });
+
+  it('fills absent authors only, preserving templates, private notes and guide files',()=>{
+    const name=(gitUsername:string)=>currentAuthorName({gitUsername,authorDisplayMappings:{alice:'小艾'}});
+    const body='\uFEFF---\r\ntags: [test] # keep\r\n---\r\n正文';
+    const signed=newNoteText('a.md',body,name(' alice '));
+    expect(signed).toBe(body.replace('# keep','# keep\r\nauthors: ["小艾"]'));
+    expect(newNoteText('a.md',signed,'bob')).toBe(signed);
+    expect(newNoteText('a.md',body,name(' '))).toBe(body);
+    expect(name(' bob ')).toBe('bob');
+    for(const path of ['私人笔记/a.md','AGENTS.md','CLAUDE.md','.team/x.md','assets/x.md']) expect(newNoteText(path,body,'bob')).toBe(body);
+    for(const field of ['authors:','authors: []','authors: old']){
+      const text=`---\n${field}\n---\nbody`;
+      expect(newNoteText('a.md',text,'bob')).toBe(text);
+    }
+  });
+  it('filters unset properties independently of historical and legacy names',async()=>{
+    const vault=new MemoryBinaryVault();
+    vault.writeText('A.md','---\nauthors: ["甲"]\n---\n');vault.writeText('B.md','body');
+    await writeFileAuthorRegistry(vault,{version:1,files:{'B.md':['乙']}});
+    const service=new FileAuthorService(vault,{exists:async()=>true,fileAuthors:async()=>['乙']});
+    const registry=await service.getRegistry(['A.md','B.md'],true);
+    expect(matchesAuthorFilter('A.md',registry,'a',true)).toBe(false);
+    expect(matchesAuthorFilter('A.md',registry,'a',false)).toBe(true);
+    expect(matchesAuthorFilter('B.md',registry,' b ',true)).toBe(true);
+    expect(matchesAuthorFilter('B.md',registry,'a',true)).toBe(false);
+  });
+  it('uses real commits plus local edits, keeps pins, and falls back to mtime only without Git',async()=>{
+    const vault=new MemoryBinaryVault(), repo=new GitRepository(vault,makeSettings('writer'),new PluginLogger(),'.obsidian');
+    expect((await repo.dashboardActivity(0,0)).initialized).toBe(false);
+    await repo.init();
+    for(const path of ['a.md','b.md','置顶-x.md'])vault.writeText(path,'text');
+    await repo.commit('initial');
+    vault.writeText('a.md','---\nauthors: ["甲"]\n---\ntext');
+    vault.writeText('b.md','real edit');
+    await repo.commit('Migrate file authors to frontmatter');
+    const activity=await repo.dashboardActivity(0,0);
+    expect(activity.commits).toHaveLength(2);
+    vault.writeText('a.md','local');vault.writeText('new.md','new');
+    const paths=['a.md','b.md','置顶-x.md','new.md','clean.md'];
+    const local=await repo.localArticleChanges(paths);
+    expect(local).toEqual(new Set(['a.md','new.md']));
+    const files=paths.map(path=>({path,basename:path,stat:{mtime:100}}));
+    expect(weeklyArticles(files,50,new Map([['b.md',70]]),local).map(row=>row.file.path)).toEqual(['置顶-x.md','a.md','new.md','b.md']);
+    expect(weeklyArticles(files,50,undefined,new Set())).toHaveLength(5);
+  });
+  it('retires only completed batch writes and never attributes a pure migration to the operator',async()=>{
+    const vault=new MemoryBinaryVault(),logger=new PluginLogger();
+    const writer=new GitRepository(vault,makeSettings('writer'),logger,'.obsidian');
+    await writer.init();vault.writeText('a.md','text');vault.writeText('b.md','other');
+    await writeFileAuthorRegistry(vault,{version:1,files:{'a.md':['first'],'b.md':['second']}});
+    await writer.commit('create');
+    const repo=new GitRepository(vault,makeSettings('admin'),logger,'.obsidian');
+    const service=new FileAuthorService(vault,repo),expected=new Map<string,string|undefined>();
+    await service.migrateDocuments([], (path,text)=>expected.set(path,text));
+    await repo.commitAuthorMigration((await repo.headOid())!,expected);
+    const activity=await repo.dashboardActivity(0,0);
+    expect(activity.commits.map(commit=>commit.message)).toEqual(['create']);
+    expect(activity.latest.get('a.md')).toBe(activity.commits[0].timestamp);
+    expect(await repo.fileAuthors('a.md')).toEqual(['writer']);
+    expect((await repo.fileAuthorsIndex()).get('a.md')).toEqual(['writer']);
+    vault.writeText('a.md','---\nauthors: ["first"]\n---\nreal edit');
+    await repo.commit('Migrate file authors to frontmatter');
+    expect(await repo.fileAuthors('a.md')).toContain('admin');
+    expect((await repo.fileAuthorsIndex()).get('a.md')).toContain('admin');
+    await writeFileAuthorRegistry(vault,{version:1,files:{'a.md':['old'],'gone.md':['old']}});
+    await expect(service.setAuthors(['a.md','gone.md'],['new'])).rejects.toThrow(/ENOENT/);
+    expect((await readFileAuthorRegistry(vault)).files).toEqual({'gone.md':['old']});
+  });
+  it("retires only verified authors and preserves BOM, CRLF, comments, and conflicting assignments", async () => {
+    const vault = new MemoryBinaryVault();
+    const repo = new GitRepository(vault, makeSettings("alice"),new PluginLogger(),".obsidian");
+    const service = new FileAuthorService(vault,repo);
+    const body = '\uFEFF---\r\ntitle: "01" # keep\r\n---\r\n正文\r\n---\r\n';
+    vault.writeText('a.md',body);
+    vault.writeText('b.md','---\nauthors: [bob]\n---\nuntouched');
+    await writeFileAuthorRegistry(vault,{version:1, files:{'a.md':['a: b','林'], 'b.md':['old'], 'missing.md':['joe']}});
+    const text = async () => new TextDecoder('utf8',{ignoreBOM:true}).decode(await vault.read('a.md'));
+    expect((await service.migrateDocuments([])).skipped).toEqual(['b.md','missing.md']);
+    expect(documentAuthors(await text())).toEqual(['a: b','林']);
+    expect((await readFileAuthorRegistry(vault)).files).toEqual({'b.md':['old'],'missing.md':['joe']});
+    await service.clearAuthors(['a.md']);
+    expect(await text()).toBe(body);
+    await service.setAuthors(['b.md'],['王']);
+    vault.writeText('missing.md','new');
+    await service.migrateDocuments([]);
+    expect(await vault.exists('.team/file-authors.json')).toBe(false);
+    expect(await service.getAuthors('missing.md')).toEqual(['joe']);
+  });
+
+  it('commits the V1 to V2 index transition without deleting or resubmitting personal files',async()=>{
+    const vault=new MemoryBinaryVault(), dir='.obsidian', path=dir+'/plugins/example/data.json';
+    const repo=new GitRepository(vault,makeSettings('admin'),new PluginLogger(),dir);
+    await repo.init();
+    await writeSharedPluginIds(vault,dir,['example']);
+    await writeSharedPluginState(vault,['example']);
+    vault.writeText(path,'{"theme":"original"}');
+    await repo.commit('legacy');
+    expect(await repo.readHeadFile(path)).toBeDefined();
+    await writeSharedPluginManifestV2(vault,{version:2,plugins:{}});
+    await writeSharedPluginIds(vault,dir,[]);
+    await repo.untrackLegacySharedPlugins();
+    await repo.stageManagedEventPath('.gitignore');
+    await repo.stageManagedEventPath('.team/shared-plugins.json');
+    await repo.commitStaged('migration');
+    expect(await repo.readHeadFile(path)).toBeUndefined();
+    expect(await vault.exists(path)).toBe(true);
+    vault.writeText(path,'{"theme":"mine"}');
+    expect(await repo.stageSharedPluginWorktreeChanges()).toEqual([]);
+    expect(await repo.commit('no changes')).toBeUndefined();
+    await expect(writeSharedPluginState(vault,[])).rejects.toThrow(/不能/);
+  });
   it("preserves original authors and UNCLAIMED status across uncommitted and committed moves without attributing the mover", async () => {
     const vault = new MemoryBinaryVault();
     const logger = new PluginLogger();

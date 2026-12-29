@@ -1,4 +1,5 @@
 import { EditorSuggest, Notice, TFile, TFolder, setIcon, type App, type Editor, type EditorPosition, type EditorSuggestContext, type EditorSuggestTriggerInfo } from "obsidian";
+import { newNoteText } from './file-authors';
 import { PRIVATE_FOLDER } from "./constants";
 import { isAssetPath, normalizeVaultPath } from "./vault";
 
@@ -128,7 +129,7 @@ export function tryExpandWikiLinkToFolderOnTab(app: App, editor: Editor): boolea
 }
 
 export class WikiLinkCreateSuggest extends EditorSuggest<WikiLinkSuggestion> {
-  constructor(app: App) {
+  constructor(app: App, private readonly noteAuthor:()=>string = ()=>'') {
     super(app);
   }
 
@@ -234,7 +235,7 @@ export class WikiLinkCreateSuggest extends EditorSuggest<WikiLinkSuggestion> {
           await this.app.vault.createFolder(folder).catch(() => undefined);
         }
         if (!this.app.vault.getAbstractFileByPath(item.targetPath)) {
-          await this.app.vault.create(item.targetPath, `# ${item.title}\n\n`);
+          await this.app.vault.create(item.targetPath, newNoteText(item.targetPath,`# ${item.title}\n\n`,this.noteAuthor()));
           new Notice(`已新建并引用：${item.targetPath}`);
         }
       } catch (error) {

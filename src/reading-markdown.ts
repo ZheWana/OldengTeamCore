@@ -1,5 +1,5 @@
 import { parseYaml } from "obsidian";
-import { linkPath } from "./book-index";
+import { linkPath, parseBookCard } from "./book-index";
 import { mergeProgress, type ReadingProgress } from "./reading-state";
 import { normalizeVaultPath } from "./vault";
 
@@ -89,6 +89,19 @@ export function readingDocument(text: string, resolvedSource?: string) {
     return header + yaml + (fields.length ? fields.join(eol) + eol : "") + rest;
   }
   return {fm, source, record, plain, render, body:rest, yaml, metadata:Object.fromEntries(Object.entries(fm).filter(([key])=>!readingKeys.includes(key)))};
+}
+
+/** Book bindings use vault paths even for a nested card. Preserve quotes, comments and link suffixes. */
+export function rewriteEbookBinding(text:string, path:string, renames:ReadonlyMap<string,string>, resolve:(target:string, source:string)=>string | undefined) {
+  const doc = readingDocument(text);
+  const old = doc && parseBookCard(path,doc.fm,resolve)?.ebook;
+  const next = old && renames.get(old);
+  if (!doc || !next || typeof doc.source !== "string") return text;
+  const raw = doc.source.replace(/^!?\[\[/,"").split(/[|#\]]/,1)[0].trim();
+  const head = text.slice(0,text.length-doc.body.length);
+  const updated = head.replace(/^(?:ebook|"ebook"|'ebook')[ \t]*:[^\r\n]*/m, line => line.replace(raw, () => next)) + doc.body;
+  if (parseBookCard(path,readingDocument(updated)?.fm)?.ebook !== next) throw new Error(`无法安全更新电子书绑定：${path}`);
+  return updated;
 }
 
 export function readingOnlyChange(base: string, next: string): boolean {

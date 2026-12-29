@@ -64,7 +64,8 @@ try {
   desktop.put(privateNote, privateText);
   desktop.put(collision, '# Existing public note\n');
   desktop.put('References.md', '# References\n\n#fixturePromptTag\n');
-  const { evaluate, send } = await desktop.start({ aiBridgeAllowWrite: false, aiBridgeAllowPrivateNotes: false });
+  const { evaluate, send } = await desktop.start({ gitUsername:'fixture-member',authorDisplayMappings:{'fixture-member':'测试成员'},aiBridgeAllowWrite: false, aiBridgeAllowPrivateNotes: false });
+  const authorHeader = '---\nauthors: ["测试成员"]\n---\n';
   const settings = `app.plugins.plugins['team-core'].teamCoreSettings`;
   mcp = await startMcp(desktop);
   await run('external-ai-prompt-command-gating-and-clipboard', async () => {
@@ -228,7 +229,7 @@ try {
       assert.equal((await tool('write_note', { path: seed, content: `# Write ${i}\n` })).path, seed);
     }
     await tool('write_note', { path: seed, content: '# Blocked\n' }, /防暴走熔断/);
-    assert.equal(readText(seed), '# Write 13\n');
+    assert.equal(readText(seed), authorHeader+'# Write 13\n');
   }, [seed]);
 
   const shortDraft = '# 短草稿\n';
@@ -257,8 +258,9 @@ try {
     assert.equal(result.published_from, privateNote);
     assert.equal(result.published_to, published);
     assert.equal(readText(privateNote), null);
-    assert.equal(readText(published), shortDraft);
-    assert.equal((await tool('read_note', { path: published })).content, shortDraft);
+    assert.deepEqual(result.authors,['测试成员']);
+    assert.equal(readText(published), authorHeader+shortDraft);
+    assert.equal((await tool('read_note', { path: published })).content, authorHeader+shortDraft);
     assert.equal((await tool('get_vault_overview', {})).last_sync_at, null);
   }, [privateNote, collision, published]);
 
@@ -294,10 +296,11 @@ try {
     assert.deepEqual(created.authors, ['Fixture Author']);
     assert.equal((await tool('write_note', { path: modeTarget, content: '追加\n', mode: 'append' })).action, 'appended');
     assert.equal((await tool('write_note', { path: modeTarget, content: '# 更新\n' })).action, 'updated');
-    assert.equal(readText(modeTarget), '# 更新\n');
+    assert.equal(readText(modeTarget), '---\nauthors: ["Fixture Author"]\n---\n# 更新\n');
     const info = await tool('get_note_info', { path: modeTarget });
     assert.deepEqual(info.authors, ['Fixture Author']);
     assert.deepEqual(await tool('clear_note_authors', { paths: [modeTarget] }), { cleared_paths: [modeTarget] });
+    assert.equal(readText(modeTarget), '# 更新\n');
     assert.deepEqual(await tool('set_note_authors', { paths: [modeTarget], authors: ['Fixture Author'] }), {
       updated_paths: [modeTarget], authors: ['Fixture Author'],
     });
@@ -308,7 +311,7 @@ try {
       moved_from: moveSource, moved_to: moveTarget, affected_backlinks: 0,
     });
     assert.equal(readText(moveSource), null);
-    assert.equal(readText(moveTarget), '# Move me\n');
+    assert.equal(readText(moveTarget), authorHeader+'# Move me\n');
 
     await tool('write_note', { path: trashTarget, content: '# Trash me\n', mode: 'create_only' });
     const trash = await tool('trash_note', { path: trashTarget });
@@ -357,7 +360,7 @@ try {
     await send('Input.dispatchKeyEvent', { type:'keyUp', ...key });
   };
   const note = '正弦函数.md';
-  const waveText = '# 正弦函数与周期\n\n在振幅固定时，频率决定了单位区间内的振荡次数。\n\n频率越高，波形就越密。\n\n## 观察与思考\n\n保持振幅不变，比较不同频率下的波峰间距。\n';
+  const waveText = authorHeader+'# 正弦函数与周期\n\n在振幅固定时，频率决定了单位区间内的振荡次数。\n\n频率越高，波形就越密。\n\n## 观察与思考\n\n保持振幅不变，比较不同频率下的波峰间距。\n';
   const selected = '频率越高，波形就越密。';
   const replacement = '频率越高，周期就越短。\n例如，频率加倍时，相邻波峰的距离减半。';
   const settled = () => until(()=>evaluate(`!!document.querySelector('.workspace-leaf.mod-active .tc-ai-card:not(.is-entering):not(.is-closing)')`),'card entrance finished');
@@ -369,7 +372,20 @@ try {
       console.error('iframe diagnostic',await evaluate(`[...document.querySelectorAll('.tc-ai-frame')].map(f=>({curve:window.tcCurve,height:f.clientHeight,style:f.style.cssText,parent:f.parentElement.className,src:f.srcdoc.slice(-180)}))`));
       throw error;
     }
-    await evaluate(`new Promise(resolve=>{tcFrame.scrollIntoView({block:'center',behavior:'instant'}); requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true)))})`);
+    // Reading mode can replace the iframe or restore its scroll position after
+    // first paint. Sample the final hit target before sending pointer events.
+    let previous, stableSince;
+    await until(async()=>{
+      const position=await evaluate(`(()=>{
+        if (!window.tcCurve || !window.tcFrame) return null;
+        tcFrame.scrollIntoView({block:'center',behavior:'instant'});
+        const r=tcFrame.getBoundingClientRect();
+        return [r.left,r.top,r.width,r.height,tcCurve.x,tcCurve.y,tcCurve.w];
+      })()`);
+      const key=JSON.stringify(position);
+      if (!position || previous!==key) {previous=key;stableSince=performance.now();return false;}
+      return performance.now()-stableSince>=200;
+    },'stable slider geometry');
     const point=await evaluate(`(()=>{const r=tcFrame.getBoundingClientRect();return {...tcCurve,left:r.left,top:r.top,sandbox:tcFrame.getAttribute('sandbox')}})()`);
     assert.equal(point.sandbox,'allow-scripts');
     assert.equal(point.k,2,'freshly rendered curve');
@@ -392,7 +408,7 @@ try {
     assert.ok(script && existsSync(script));
     const wake = promisify(execFile)(process.execPath, [script, '--timeout', '10'], {timeout: 12000}).catch(e=>({error:e.message}));
     await until(()=>evaluate(`${plugin}.aiBridge.streams.size===1`),'authenticated event stream');
-    await evaluate(`(async()=>{const leaf=app.workspace.getLeaf(true);await leaf.openFile(app.vault.getAbstractFileByPath(${JSON.stringify(note)}),{state:{mode:'source'}});leaf.view.editor.setSelection({line:4,ch:0},{line:4,ch:${selected.length}});return app.commands.executeCommandById('team-core:send-to-ai')})()`);
+    await evaluate(`(async()=>{const leaf=app.workspace.getLeaf(true);await leaf.openFile(app.vault.getAbstractFileByPath(${JSON.stringify(note)}),{state:{mode:'source'}});leaf.view.editor.setSelection({line:7,ch:0},{line:7,ch:${selected.length}});return app.commands.executeCommandById('team-core:send-to-ai')})()`);
     await focused();
     await send('Input.insertText', { text:'**解释频率**' });
     await until(()=>evaluate(`!!document.querySelector('${editor} .cm-strong')`),'Markdown emphasis highlighted');

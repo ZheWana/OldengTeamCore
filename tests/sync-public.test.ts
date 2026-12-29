@@ -2,6 +2,7 @@ import {describe,it,expect,vi} from 'vitest';
 import {join} from 'node:path';
 import {DOMParser} from 'linkedom';
 import {GitRepository} from '../src/git';
+import {FileAuthorService} from '../src/file-authors';
 import {logger} from './sync-fixtures';
 import {writeFileSync,utimesSync,renameSync} from 'node:fs';
 import {lab} from './sync-lab/lab';
@@ -10,6 +11,92 @@ import {digest,disk,exact,dir,json,oid,pending,publicTree,statePath,tree,git} fr
 import {plugin,privateRoot as p} from './device-pair';
 
 describe('Git confirmation, index recovery and joint command boundaries',{timeout:60000},()=>{
+  it('attributes local create and private publication, never delayed clone, pull or restore events',async()=>{
+    const {a,b}=await lab();
+    b.config.authorDisplayMappings={[b.config.gitUsername]:'本机作者'};
+    const created=async(path:string)=>{b.sync.markFileCreated(b.app.vault.getFileByPath(path)!);await b.sync.awaitStaging();};
+    await created('base.md');
+    expect(disk(b.root,'base.md')?.toString()).toBe('base');
+    await a.edit('peer.md','unclaimed');await a.sync.syncPublicNotes();await b.sync.syncPublicNotes();
+    await created('peer.md');expect(disk(b.root,'peer.md')?.toString()).toBe('unclaimed');
+    await b.sync['createVault']().write('restore.md',new TextEncoder().encode('saved').buffer);
+    await created('restore.md');expect(disk(b.root,'restore.md')?.toString()).toBe('saved');
+    for(const command of ['public-import','public-sync','public-reset','resolve','recover','public-undo'] as const){
+      const path=command+'.md';
+      writeFileSync(join(b.root,path),'unclaimed');
+      await b.sync['runCommand'](command,async(id,settle)=>{
+        if(command==='public-sync'){
+          b.sync['machine'].advance(id,'pulling');
+          settle('deferred');
+        }
+        b.sync.markFileCreated(b.app.vault.getFileByPath(path)!);
+      });
+      await b.sync.awaitStaging();
+      expect(disk(b.root,path)?.toString()).toBe('unclaimed');
+    }
+    writeFileSync(join(b.root,'new.md'),'---\ntags: [one]\n---\nbody');await created('new.md');
+    expect(disk(b.root,'new.md')?.toString()).toBe('---\ntags: [one]\nauthors: ["本机作者"]\n---\nbody');
+    await b.edit(p+'draft.md','draft');await b.move(p+'draft.md','published.md');
+    expect(disk(b.root,'published.md')?.toString()).toBe('---\nauthors: ["本机作者"]\n---\ndraft');
+    const signed='---\nauthors: ["原作者"]\n---\ntext';
+    await b.edit(p+'signed.md',signed);await b.move(p+'signed.md','signed.md');
+    expect(disk(b.root,'signed.md')?.toString()).toBe(signed);
+  });
+  it('isolates a clean author migration and leaves unrelated changes untouched on refusal',async()=>{
+    const {a,bare}=await lab(),repo=new GitRepository(a.vault,a.config,logger,'.obsidian');
+    const service=new FileAuthorService(a.vault,repo,undefined,undefined,a.app.vault);
+    const path='.team/file-authors.json';
+    await a.edit(path,JSON.stringify({version:1,files:{'base.md':['alice']}}));
+    await expect(a.sync.migrateNoteAuthors(service)).rejects.toThrow(/请先同步/);
+    expect(disk(a.root,'base.md')?.toString()).toBe('base');
+    await a.sync.syncPublicNotes();const before=oid(bare,'main');
+    await a.sync.migrateNoteAuthors(service);
+    expect(oid(bare,'main')).toBe(before);expect(oid(a.root,'HEAD^')).toBe(before);
+    expect(git(a.root,['log','-1','--format=%s']).toString().trim()).toBe('Migrate file authors to frontmatter');
+    expect(tree(a.root,'HEAD').has(path)).toBe(false);
+    expect(disk(a.root,'base.md')?.toString()).toContain('authors: ["alice"]');
+    await a.sync.syncPublicNotes();expect(oid(bare,'main')).toBe(oid(a.root));
+  });
+  it('does not download or restart the publisher after an upgrade with forced config',async()=>{
+    const {a,dav}=await lab(),root=plugin.slice(0,-'data.json'.length);
+    Object.assign(a.config,{attachmentStorageProvider:'webdav',attachmentWebdavUrl:dav.url});
+    await a.edit(root+'main.js','//calendar');
+    await a.edit(root+'manifest.json',JSON.stringify({id:'calendar',name:'Calendar',version:'1.0.0'}));
+    await a.sync.migrateSharedPluginsToV2();await a.sync.syncPublicNotes();
+    const restart=vi.spyOn(a.sync['callbacks'],'onRestartRequired');
+    await a.edit(root+'main.js','//new calendar');
+    await a.sync.publishSharedPluginV2('calendar',{enabled:false,forceConfigOverride:true});
+    const start=dav.requests.length;
+    await a.edit(plugin,'{"changed":true}');
+    await a.sync.syncPublicNotes();
+    expect(a.sync.snapshot().areas.public.state).not.toMatch(/error|conflict/);
+    expect(dav.requests.slice(start).filter(r=>r.method==='GET'&&r.path.includes('shared-plugins'))).toEqual([]);
+    expect(json(a.root,plugin)).toEqual({changed:true});expect(restart).not.toHaveBeenCalled();
+  });
+  it.each([true,false])('upgrades two V1 checkouts without losing offline preferences (staged: %s)',async staged=>{
+    const {a,b,bare,dav,account}=await lab();
+    const root=plugin.slice(0,-'data.json'.length);
+    for(const d of [a,b])Object.assign(d.config,{attachmentStorageProvider:'webdav',attachmentWebdavUrl:dav.url});
+    await a.edit(root+'main.js','//calendar');
+    await a.edit(root+'manifest.json',JSON.stringify({id:'calendar',name:'Calendar',version:'1.0.0'}));
+    await a.sync.migrateSharedPluginsToV2();
+    await expect(a.sync.syncSharedPluginsV2Now()).rejects.toThrow(/请先同步/);
+    await a.sync.syncPublicNotes();
+    const published=oid(bare,'main');
+    expect(tree(bare,published).has(plugin)).toBe(false);
+    account!.admin=false;
+    const start=dav.requests.length;
+    writeFileSync(join(b.root,plugin),'{"offline":true}');
+    if(staged) await new GitRepository(b.vault,b.config,logger,'.obsidian').stageSharedPluginWorktreeChanges();
+    await b.sync.syncPublicNotes();
+    expect(b.sync.snapshot().areas.public.state).not.toMatch(/error|conflict/);
+    expect(oid(b.root)).toBe(published);
+    expect(tree(b.root,':index')).toEqual(tree(bare,published));
+    expect(json(b.root,plugin)).toEqual({offline:true});
+    expect(disk(b.root,root+'main.js')?.toString()).toBe('//calendar');
+    expect(oid(bare,'main')).toBe(published);
+    expect(dav.requests.slice(start).every(req=>req.method==='GET')).toBe(true);
+  });
   it.each(['delete','rename'])('reverse G2: direct sync cannot resurrect a peer %s from a stale index',async action=>{
     const {a,b,bare}=await lab(),old=disk(b.root,'.git/index')!;
     if(action==='delete')await a.edit('base.md',null);else await a.move('base.md','renamed.md');

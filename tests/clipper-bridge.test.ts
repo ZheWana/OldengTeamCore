@@ -39,6 +39,11 @@ function createClipperTestApp() {
       getMarkdownFiles: () => [...textFiles.values()].map((e) => e.file),
       getAbstractFileByPath: (p: string) => textFiles.get(p)?.file ?? null,
       read: async (f: TFile) => textFiles.get(f.path)?.content ?? "",
+      process: async (f:TFile, apply:(text:string)=>string) => {
+        const content=apply(textFiles.get(f.path)!.content);
+        textFiles.set(f.path,{file:f,content});
+        return content;
+      },
       create: async (p: string, content: string) => {
         const created = makeTFile(p);
         textFiles.set(p, { file: created, content });
@@ -69,6 +74,18 @@ function createClipperTestApp() {
 }
 
 describe("Clipper bridge", () => {
+  it('refreshes the default board and column before context and save',async()=>{
+    const {app,textFiles}=createClipperTestApp();
+    const settings={...DEFAULT_SETTINGS},path=`${PRIVATE_FOLDER}/个人看板.md`;
+    const deps={app,getSettings:()=>settings,getDisplayName:(s:string)=>s,refreshInboxRoute:async()=>{
+      settings.inboxTargetNotePath=path;settings.inboxTargetSection='灵感';
+    }};
+    expect((await buildClipperContext(deps)).inboxTargetNotePath).toBe(path);
+    settings.inboxTargetNotePath='私人笔记/旧.md';settings.inboxTargetSection='旧列';
+    await handleClipperSave(deps,{scope:'private',title:'换板测试',url:'https://example.org',markdown:'test',addToKanban:true});
+    expect(textFiles.get(path)?.content).toContain('换板测试');
+    expect(textFiles.get(path)?.content).not.toContain('旧列');
+  });
   const bookMeta = { title: "潮汐", authors: ["林一", "林二"], categories: ["自然", "随笔"],
     coverUrl: "https://example.org/cover.jpg", isbn: "0123456789", rating: 8.6, publisher: "海岸出版社",
     sourceUrl: "https://book.douban.com/subject/123456/" };

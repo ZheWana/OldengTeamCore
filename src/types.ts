@@ -117,6 +117,7 @@ export interface TeamCoreSettings {
   remoteConfigUrl: string;
   /** Local-only private note path where pulled inbox items are inserted. */
   inboxTargetNotePath: string;
+  inboxTargetMode?: "note" | "board";
   /** Local-only target heading or Kanban column name inside inboxTargetNotePath (empty = append to end). */
   inboxTargetSection: string;
   /** Local-only target heading or Kanban column name for `/反馈` items (empty = follow inboxTargetSection). */
@@ -125,6 +126,12 @@ export interface TeamCoreSettings {
   kanbanPreferredModes: Record<string, "kanban" | "markdown">;
   /** Local-only persistent bearer token for browser Clipper extension pairing. */
   clipperToken: string;
+  /** Optional custom OpenAI-compatible TTS endpoint (empty = auto companion Edge-TTS or system voice). */
+  ttsEndpoint: string;
+  /** Optional API key for custom TTS endpoint. */
+  ttsApiKey: string;
+  /** Optional model name for custom OpenAI-compatible TTS endpoint. */
+  ttsModel: string;
 }
 
 export const DEFAULT_SETTINGS: TeamCoreSettings = {
@@ -176,7 +183,10 @@ export const DEFAULT_SETTINGS: TeamCoreSettings = {
   inboxTargetSection: "",
   inboxFeedbackSection: "",
   kanbanPreferredModes: {},
-  clipperToken: ""
+  clipperToken: "",
+  ttsEndpoint: "",
+  ttsApiKey: "",
+  ttsModel: ""
 };
 
 export interface PendingPublicMove {

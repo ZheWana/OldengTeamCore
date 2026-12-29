@@ -55,6 +55,25 @@ function receiptDisk() {
 }
 
 describe("Minimal QQ inbox pull (no Kanban UI)", () => {
+  it('propagates an ACK upgrade and preserves receipts across retry',async()=>{
+    const {app,files}=createMockApp(),disk=receiptDisk(),settings={gitUrl:'https://example.com/git',gitUsername:'alice',gitPassword:'test'};
+    let status=426;
+    const requestImpl=vi.fn(async({method}:RequestUrlParam)=>method==='GET'?{status:200,text:JSON.stringify({items:[{id:'1',text:'only once'}]})}:{status,text:'{}'}) as unknown as typeof import('obsidian').requestUrl;
+    await expect(pullRemoteInboxToPrivateNote(app,settings,{receipts:disk.load(),requestImpl})).rejects.toMatchObject({name:'VersionGateError'});
+    status=200;
+    expect((await pullRemoteInboxToPrivateNote(app,settings,{receipts:disk.load(),requestImpl})).pulled).toBe(0);
+    expect(files.get(DEFAULT_INBOX_NOTE_PATH)?.match(/only once/g)).toHaveLength(1);
+  });
+  it('inserts after a literal settings example and before the actual footer',()=>{
+    const footer='%% kanban:settings\n```\n{"theme":"x"}\n```\n%%\n';
+    const body='---\nkanban-plugin: board\n---\n```\n%% kanban:settings\n```\n## Ideas\n';
+    expect(extractNoteSections(body+footer).sections).toEqual(['Ideas']);
+    const result=insertInboxItemsIntoMarkdown(body+footer,[{id:'a',text:'new card'}],'Ideas');
+    expect(result.indexOf('new card')).toBeGreaterThan(result.indexOf('## Ideas'));
+    expect(result).toContain(footer);
+    const example='---\nkanban-plugin: board\n---\n## Ideas\n~~~\n%% kanban:settings\n~~~\n';
+    expect(insertInboxItemsIntoMarkdown(example,[{id:'b',text:'after code'}],'Ideas')).toContain('~~~\n- [ ] after code');
+  });
   it("derives inbox API URL from gitUrl", () => {
     expect(deriveInboxApiBaseUrl("https://zhewana.cn/git/knowledge.git")).toBe("https://zhewana.cn/team-core-inbox/api");
     expect(deriveInboxApiBaseUrl("not-a-url")).toBeUndefined();

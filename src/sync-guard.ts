@@ -3,7 +3,7 @@ import { parseFileAuthorRegistry } from "./file-authors";
 import { parseAssetManifest } from "./manifest";
 import { maskMarkdownCode } from "./markdown-code";
 import { hasPersonalReading } from "./reading-markdown";
-import { parseSharedPluginState, SHARED_PLUGIN_STATE_PATH } from "./shared-plugins";
+import { parseSharedPluginDocument, SHARED_PLUGIN_STATE_PATH } from "./shared-plugins";
 import type { TeamCoreSettings } from "./types";
 import { collectPrivateAttachmentReferences, isAssetPath, isConfigPath, isImageAttachmentPath, normalizeVaultPath, type BinaryVault } from "./vault";
 
@@ -76,7 +76,7 @@ export async function validatePublicChangesBeforeCommit(
         if (rawPath === MANIFEST_PATH) {
           parseAssetManifest(text);
         } else if (rawPath === SHARED_PLUGIN_STATE_PATH) {
-          parseSharedPluginState(text);
+          parseSharedPluginDocument(text);
         } else {
           parseFileAuthorRegistry(text);
         }

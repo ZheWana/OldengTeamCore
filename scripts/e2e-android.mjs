@@ -11,6 +11,7 @@ import { fixturePdf } from './e2e/pdf-fixture.mjs';
 import { bookBoundaries } from './e2e/book-boundaries.mjs';
 import { pdfComfort } from './e2e/pdf-comfort.mjs';
 import { androidS3, digest } from './e2e/android-s3.mjs';
+import { exerciseSpeech, speechFixture } from './e2e/speech.mjs';
 
 const serial = '127.0.0.1:16384';
 const root = '/storage/emulated/0/Documents/TestVault';
@@ -20,7 +21,11 @@ mkdirSync(shots, { recursive:true });
 const adbBytes = (...args) => execFileSync('adb', ['-s', serial, ...args], { maxBuffer:32*1024*1024, timeout:30000 });
 const adb = (...args) => adbBytes(...args).toString().trim();
 const shell = command => adb('shell', command);
-const report = { serial, errors:[], screenshots:[], probes:[] };
+const report = { serial, errors:[], screenshots:[], probes:[],cases:[],started:new Date().toISOString() };
+async function test(id,fn) {
+  const entry={id,pass:false};report.cases.push(entry);
+  await fn();entry.pass=true;console.log('PASS',id);
+}
 const boardOnly = process.argv.includes('--kanban');
 const epub = Buffer.from(fixtureEpub({padding:9500000}));
 const pdf = Buffer.from(fixturePdf());
@@ -224,7 +229,7 @@ async function prepare() {
   assert.ok(size, 'MuMu display size');
   report.screen = size.slice(1).map(Number);
   if (boardOnly) assert.ok(report.screen[0] >= 1080 && report.screen[1] >= 1920 && report.screen[1] > report.screen[0]);
-  else assert.deepEqual(report.screen, [1080,1920]);
+  else assert.ok(report.screen[0]===1080 && [1920,2344].includes(report.screen[1]),JSON.stringify(report.screen));
   const pkg = shell('dumpsys package md.obsidian');
   assert.match(pkg,/versionCode=404\b/);
   assert.match(pkg,/versionName=1\.15\.1\b/);
@@ -234,7 +239,13 @@ async function prepare() {
   if (names.includes(marker)) {
     assert.equal(shell(`cat ${root}/${marker}`),'mumu-v1');
     // Obsidian retains the previous deletion fixture in its local trash.
-    assert.ok(names.every(n=>[marker,'.obsidian','.trash','AGENTS.md','书库','私人笔记','assets'].includes(n)),'Unexpected files in TestVault');
+    assert.ok(names.every(n=>[marker,'.obsidian','.trash','.team','迁移验收.md','AGENTS.md','书库','私人笔记','assets'].includes(n)),'Unexpected files in TestVault');
+    if (names.includes('.team')) {
+      const files = shell(`ls -A ${root}/.team`);
+      assert.ok(!files || files==='file-authors.json');
+      if (files) assert.deepEqual(JSON.parse(shell(`cat ${root}/.team/file-authors.json`)),{version:1,files:{'迁移验收.md':['MuMu']}});
+    }
+    if (names.includes('迁移验收.md')) assert.match(shell(`cat ${root}/迁移验收.md`).replace(/\r\n/g,'\n'),/^---\ntitle: 测试 # 保留\n(?:authors: \["MuMu"\]\n)?---\n原始正文$/);
     if (names.includes('.trash')) assert.equal(shell(`test -d ${root}/.trash && realpath ${root}/.trash`),`${root}/.trash`);
     assert.equal(shell(`ls -A ${root}/.obsidian/plugins`),'team-core');
   } else {
@@ -271,7 +282,13 @@ async function prepare() {
       JSON.stringify({'team-core-lane-colors':['#e59632','#139780','#805ad5','#65829f'],'list-collapse':[false,true,false,false],'lane-widths':{'在读':900}}),'```','%%',''
     ].join('\n'));
     put('.obsidian/community-plugins.json',JSON.stringify(['team-core']));
+    if (!boardOnly) {
+      put('迁移验收.md','---\ntitle: 测试 # 保留\n---\n原始正文\n');
+      put('.team/file-authors.json',JSON.stringify({version:1,files:{'迁移验收.md':['MuMu']}}));
+      put('私人笔记/路由验收.md','---\nkanban-plugin: board\n---\n## 灵感\n\n- [ ] 原卡片\n');
+    }
     put(`${pluginDir}/data.json`,JSON.stringify({autoSync:false,aiBridgeEnabled:false,gitUrl:'',gitUsername:'MuMu',privateSyncEnabled:true,
+      ...(!boardOnly ? {inboxTargetNotePath:'私人笔记/路由验收.md',inboxTargetSection:'灵感',inboxFeedbackSection:'反馈'} : {}),
       ...(boardOnly ? {readingProgress:{'assets/ocean.epub':{spineIndex:1,spineCount:4,ratio:.52,updatedAt:Date.now()}}} : {}),
       privateSyncProvider:'s3',privateS3Endpoint:endpoint,privateS3Region:'us-east-1',privateS3Bucket:'fixture',
       privateS3Prefix:'',privateS3AccessKey:'fixture',privateS3SecretKey:'fixture-secret'}));
@@ -289,6 +306,18 @@ async function prepare() {
     if(names.includes(marker)) {
       for(const path of downloads.keys()) shell(`rm -f '${root}/私人笔记/${path}'`);
       shell(`rm -f ${root}/.obsidian/workspace-mobile.json`);
+      // Each run uses a new mock endpoint. Never reuse a previous fixture's
+      // target binding or progress journal against this empty store.
+      const previous = `/storage/emulated/0/Documents/.tc-mumu-state-${Date.now()}`;
+      shell(`mkdir '${previous}'`);
+      for(const folder of ['书库','私人笔记']) for(const name of ['新建','公开','原作']) {
+        const file=`${root}/${folder}/${name}验收.md`;
+        shell(`if test -f '${file}'; then mv '${file}' '${previous}/${folder}-${name}.md'; fi`);
+      }
+      // Repeated fixture swipes at identical coordinates otherwise stack opaque highlights.
+      for (const file of ['private-sync-state.json','local-state.json','reading-write.json','diagnostic-logs.json'].map(name=>`${pluginDir}/${name}`).concat('私人笔记/阅读记录.md','私人笔记/读书批注/《潮汐观察》- MuMu.md')) {
+        shell(`if test -f '${root}/${file}'; then mv '${root}/${file}' '${previous}/'; fi`);
+      }
     }
     adb('push',`${stage}/.`,`${root}/`);
     adb('shell','am','start','-W','-n','md.obsidian/.MainActivity','-a','android.intent.action.VIEW','-d','obsidian://open?vault=TestVault');
@@ -307,6 +336,22 @@ async function prepare() {
   assert.equal(decodeURIComponent(resource).split('?')[0],`http://localhost/_capacitor_file_${root}/probe.epub`);
   await wait(`!!app.commands.commands['team-core:open-bookshelf']`,'Enable the fixture plugin in Documents/TestVault',20000);
   report.viewport = await evaluate('[innerWidth,innerHeight,devicePixelRatio]');
+  if (!boardOnly) {
+    await wait(`app.vault.adapter.read('私人笔记/路由验收.md').then(s=>s.includes('team-core-inbox') && s.includes('原卡片') && s.includes('反馈'))`,'migrate private board route');
+    // This private-sync fixture has no public Git baseline. Verify refusal first,
+    // then exercise Android Vault.process directly on the seeded legacy entry.
+    const refused=await evaluate(`(async()=>{
+      const p=app.plugins.plugins['team-core'],a=app.vault.adapter;
+      try {await p.coordinator.migrateNoteAuthors(p.authorService);} catch (error) {
+        return [String(error),await a.read('迁移验收.md'),await a.exists('.team/file-authors.json')];
+      }
+    })()`);
+    assert.match(refused[0],/请先同步/);
+    assert.deepEqual(refused.slice(1),['---\ntitle: 测试 # 保留\n---\n原始正文\n',true]);
+    const migrated=await evaluate(`(async()=>{const p=app.plugins.plugins['team-core'];await p.authorService.migrateDocuments(['迁移验收.md']);const a=app.vault.adapter;return [await a.read('迁移验收.md'),await a.exists('.team/file-authors.json')]})()`);
+    assert.deepEqual(migrated,['---\ntitle: 测试 # 保留\nauthors: ["MuMu"]\n---\n原始正文\n',false]);
+    report.migration={authors:true,inbox:true};
+  }
 }
 
 async function probe(path, bytes) {
@@ -413,6 +458,8 @@ async function shelf(scope) {
   }})()`);
   assert.ok(toolbar.content<=toolbar.width && toolbar.search>=140,JSON.stringify(toolbar));
   report.toolbar = toolbar;
+  const filter='.tc-books-filter-toggle';
+  if (await evaluate(`${q(filter)}?.getAttribute('aria-expanded')==='false'`)) await tapAt(filter);
   await shot(scope==='私人'?'private':'public',['.tc-books-tools label span','.tc-books-layout button:last-child']);
 }
 
@@ -604,8 +651,10 @@ async function formatButton(name) {
 
 async function fullDrawer(selector,name) {
   await wait(`!!${q(selector)}?.offsetHeight && !!${q('.tc-thumb')}?.offsetHeight`,name+' and thumb controls visible');
-  const layout=await evaluate(`(()=>{const d=${q(selector)},r=d.getBoundingClientRect(),bar=${q('.tc-thumb')};return {top:r.top,bottom:r.bottom,width:r.width,footer:bar.getBoundingClientRect().top,covered:[1,innerWidth/2,innerWidth-2].every(x=>d.contains(document.elementFromPoint(x,2))),keys:[...bar.querySelectorAll('button')].filter(b=>{const p=b.getBoundingClientRect();return b.contains(document.elementFromPoint(p.x+p.width/2,p.y+p.height/2))}).length}})()`);
-  assert.ok(layout.top===0 && layout.width===report.viewport[0] && layout.bottom===layout.footer && layout.covered && layout.keys===5,JSON.stringify(layout));
+  const layout=await evaluate(`(()=>{const d=${q(selector)},r=d.getBoundingClientRect(),bar=${q('.tc-thumb')},root=d.closest('.tc-reader');
+    const start=root.getBoundingClientRect().top,safe=parseFloat(getComputedStyle(root).getPropertyValue('--safe-area-inset-top'));
+    return {start,safe,top:r.top,bottom:r.bottom,width:r.width,footer:bar.getBoundingClientRect().top,covered:[1,innerWidth/2,innerWidth-2].every(x=>d.contains(document.elementFromPoint(x,start+2))),keys:[...bar.querySelectorAll('button')].filter(b=>{const p=b.getBoundingClientRect();return b.contains(document.elementFromPoint(p.x+p.width/2,p.y+p.height/2))}).length}})()`);
+  assert.ok((layout.start===0||Math.abs(layout.start-layout.safe)<.01) && layout.top===layout.start && layout.width===report.viewport[0] && Math.abs(layout.bottom-layout.footer)<.01 && layout.covered && layout.keys===5,JSON.stringify(layout));
   (report.fullDrawers??={})[name]=layout;
 }
 
@@ -665,7 +714,8 @@ async function phaseB(){
   await wait(`document.querySelectorAll('.tc-notes-chapter').length===2`,'both chapters');
   const tools=report.noteTools=await evaluate(`(()=>{const t=${q('.tc-thought-tools')},quote=getComputedStyle(${q('.tc-quote')}),meta=${q('.tc-note-meta')};return {labels:[...t.children].map(b=>b.textContent),rows:[...t.children].map(b=>b.offsetTop),overflow:t.scrollWidth-t.clientWidth,radius:quote.borderRadius,line:quote.borderLeftWidth,author:meta.innerText,actions:[...meta.querySelectorAll('button')].map(b=>[b.offsetWidth,b.offsetHeight])}})()`);
   assert.deepEqual(tools.labels,['仅看想法','起草长文','共享批注']);
-  assert.ok(new Set(tools.rows).size===1 && !tools.overflow && tools.radius==='0px' && tools.line==='3px' && tools.author.includes('MuMu'),JSON.stringify(tools));
+  // CSS borders are snapped to physical pixels at fractional Android densities.
+  assert.ok(new Set(tools.rows).size===1 && !tools.overflow && tools.radius==='0px' && Math.abs(parseFloat(tools.line)-3)*report.viewport[2]<1 && tools.author.includes('MuMu'),JSON.stringify(tools));
   assert.deepEqual(tools.actions,[[28,28],[28,28]]);
   await shot('v030-notes-tabs',['.tc-notes-tabs button:last-child','.tc-quote','.tc-note-meta button','.tc-thought-tools button:last-child','.tc-thumb [aria-label="目录"]']);
   await tapAt('.tc-thought-list .tc-thought small');
@@ -690,7 +740,80 @@ async function phaseB(){
   report.phaseB={threads:2,chapters:2,paper:'paper'};
 }
 
+async function mobileAuthors() {
+  const result=await evaluate(`(async()=>{
+    const p=app.plugins.plugins['team-core'],v=app.vault,settings=p.teamCoreSettings,original=settings.authorDisplayMappings;
+    settings.authorDisplayMappings={mumu:'沐沐'};
+    const create=async(path,text)=>{const file=await v.create(path,text);await p.coordinator.awaitStaging();return file};
+    const records=[];
+    try {
+      const note=await create('书库/新建验收.md','---\\ntags: [测试]\\n---\\n海岸');
+      records.push(await v.read(note));
+      for(const [name,body] of [['公开验收','草稿'],['原作验收','---\\nauthors: ["小林"]\\n---\\n原作']]){
+        const file=await create('私人笔记/'+name+'.md',body);
+        records.push(await v.read(file));
+        await app.fileManager.renameFile(file,'书库/'+name+'.md');await p.coordinator.awaitStaging();
+        records.push(await v.read(file));
+      }
+      return records;
+    } finally {settings.authorDisplayMappings=original;}
+  })()`);
+  const signed='---\nauthors: ["小林"]\n---\n原作';
+  assert.deepEqual(result,['---\ntags: [测试]\nauthors: ["沐沐"]\n---\n海岸','草稿','---\nauthors: ["沐沐"]\n---\n草稿',signed,signed]);
+  report.authors=result;
+}
+
+async function mobileDashboard() {
+  const row='.team-core-weekly-table tr[title="书库/新建验收.md"]',manager='.team-core-author-assignments button';
+  const scroll=async selector=>{await visible(selector);await evaluate(`${q(selector)}.scrollIntoView({block:'center'})`);};
+  const check=async selectors=>{
+    const sizes=await evaluate(`(${JSON.stringify(selectors)}).map(sel=>{const el=document.querySelector(sel),r=el.getBoundingClientRect();return {sel,x:r.left,right:r.right,overflow:el.scrollWidth-el.clientWidth}})`);
+    (report.dashboardLayouts??=[]).push(sizes);
+    assert.ok(sizes.every(b=>b.x>=-1&&b.right<=report.viewport[0]+1&&b.overflow<=1),JSON.stringify(sizes));
+  };
+  await evaluate(`app.commands.executeCommandById('team-core:open-dashboard')`);
+  await scroll(row);
+  await wait(`!document.querySelector('.notice')`,'dashboard notices cleared');
+  await shot('v040-dashboard',[row,'.team-core-weekly-refresh']);
+  await check(['.team-core-history-content','.team-core-weekly-table-wrap']);
+  await scroll(manager);await tapAt(manager);
+  const modal='.team-core-file-authors-modal',filter=modal+' label:not(.team-core-file-author-item) input',save=modal+' .mod-cta',clear=modal+' .team-core-file-authors-actions button:first-child';
+  await visible(filter);
+  const paths=`[...document.querySelectorAll('.team-core-file-author-path')].map(e=>e.textContent)`;
+  assert.ok((await evaluate(paths)).includes('书库/新建验收.md'));
+  await tapAt(filter);
+  await wait(`${q(filter)}.checked && !${paths}.includes('书库/新建验收.md')`,'unset authors only');
+  const target='书库/海岸航记.md',read=`app.vault.adapter.read('${target}')`;
+  const before=await evaluate(read);
+  assert.ok((await evaluate(paths)).includes(target));
+  await check([modal+' .modal-content','.team-core-file-authors-controls','.team-core-file-authors-editor']);
+  await shot('v040-author-filter',[filter,save,clear]);
+  const select=()=>evaluate(`(()=>{const item=[...document.querySelectorAll('.team-core-file-author-item')].find(el=>el.querySelector('.team-core-file-author-path').textContent==='${target}');item.querySelector('input').click();return true})()`);
+  await select();
+  await evaluate(`document.querySelector('.team-core-file-authors-editor input').value='沐沐';true`);
+  await tapAt(save);
+  await wait(`!${paths}.includes('${target}')`,'claimed article leaves filter');
+  assert.equal(await evaluate(read),before.replace('\n---\n','\nauthors: ["沐沐"]\n---\n'));
+  await tapAt(filter);await wait(`${paths}.includes('${target}')`,'show assigned note');
+  await select();await tapAt(clear);
+  await wait(`${read}.then(s=>s===${JSON.stringify(before)})`,'cleared property preserves entire book card');
+  shell('input keyevent KEYCODE_BACK');
+  await wait(`!${q(modal)}`,'author modal closed');
+  await evaluate(`(async()=>{const v=app.vault;for(const n of ['新建','公开','原作'])await v.delete(v.getFileByPath('书库/'+n+'验收.md'));return true})()`);
+}
+
+async function mobileSpeech(){
+  const fixture=await speechFixture(),port='tcp:'+fixture.port;
+  let bound=false;
+  try {
+    adb('reverse','--no-rebind',port,port);bound=true;
+    report.speech=await exerciseSpeech({fixture,evaluate,mobile:true,press:label=>tapAt(`.tc-reader button[aria-label="${label}"]`),capture:(name,selectors)=>shot('v040-'+name,selectors)});
+  }finally{fixture.close();if(bound)adb('reverse','--remove',port);}
+}
+
 async function readers() {
+  const navigation=await evaluate(`document.body.classList.contains('is-phone')?'.mobile-navbar':'.workspace-tabs.mod-top > .workspace-tab-header-container'`);
+  await visible(navigation);
   await fromMarkdown('EPUB');
   await shelf('公共');
   await bookInputs();
@@ -707,6 +830,7 @@ async function readers() {
   await wait(`${viewport}.scrollWidth>${viewport}.clientWidth`);
   await shot('epub');
   await touchReader('EPUB');
+  await test('wav-playback-hide-reopen-skip-speed-stop',mobileSpeech);
   await readerTools('EPUB');
   await phaseB();
   await checkPaging('EPUB');
@@ -774,7 +898,7 @@ async function readers() {
   await checkKeyboard('EPUB cancel');
   await btn('关闭批注');
   await btn('关闭阅读');
-  await visible('.mobile-navbar');
+  await visible(navigation);
   await fromMarkdown('PDF');
   await shelf('私人');
   await openFromSearch('PDF','.tc-book[data-path="私人笔记/书库/潮汐观察.md"] .tc-book-title');
@@ -858,7 +982,7 @@ async function readers() {
   await delay(550);
   await tapAt('.tc-compose .cm-content');
   await checkKeyboard('PDF thought','.tc-compose .cm-content');
-  // The isolated vault retains earlier notes, including old low-resolution crops.
+  // Identify this run's crop independently of any other notes.
   const thought = `观察潮汐变化。${Date.now()}`;
   const newClip = `[...document.querySelectorAll('.tc-thoughts .tc-clip')].find(img=>img.parentElement.parentElement.textContent.includes(${JSON.stringify(thought)}))`;
   await cdp.send('Input.insertText',{text:thought});
@@ -886,7 +1010,7 @@ async function readers() {
   await checkKeyboard('edit done');
   await bookInputs(true);
   await btn('关闭阅读');
-  await visible('.mobile-navbar');
+  await visible(navigation);
   await shelf('私人');
   const path='私人笔记/书库/潮汐观察.md',item=`.tc-book[data-path="${path}"]`;
   const more=item+' .tc-book-more';
@@ -955,10 +1079,10 @@ async function mobileProgress() {
     })()`);
     await tapAt(button);
     await wait(`!${q(modal)} && !fixtureSyncFinished`,'background immediately closes');
-    assert.equal(await evaluate(`${plugin}.mobileSession.dismissedForCurrentSync`),true);
+    assert.equal(await evaluate(`${plugin}.mobileSession.session.dismissedForCurrentSync`),true);
   } finally { release(); }
   await wait('fixtureSyncFinished','background transfer finishes',60000);
-  report.mobileProgress.completion=await evaluate(`({notices:fixtureNotices,session:${plugin}.mobileSession,snapshot:${plugin}.coordinator.snapshot(),visible:document.querySelector('.notice-container')?.innerText})`);
+  report.mobileProgress.completion=await evaluate(`({notices:fixtureNotices,session:${plugin}.mobileSession.session,snapshot:${plugin}.coordinator.snapshot(),visible:document.querySelector('.notice-container')?.innerText})`);
   console.log('Mobile completion',JSON.stringify(report.mobileProgress.completion));
   const completion=report.mobileProgress.completion.snapshot;
   assert.notEqual(completion.state,'error',completion.lastError || '私人笔记同步失败');
@@ -973,17 +1097,19 @@ async function mobileProgress() {
 
 try {
   enableKeyboard();
-  await prepare();
+  await test('prepare-isolated-vault',prepare);
+  report.version=await evaluate(`app.plugins.plugins['team-core'].manifest.version`);
+  assert.equal(report.version,'0.4.0');
   if (boardOnly) {
-    await phoneBoard();
-    await kanbanInputs();
+    await test('phone-board-move-color-focus',phoneBoard);
+    await test('kanban-ime',kanbanInputs);
     assert.deepEqual(report.errors,[]);
     console.log('PASS MuMu Android 15 phone board, restored focus, entry visibility and IME');
   } else {
-    await probe('私人笔记/assets/ocean.epub',epub);
-    await probe('私人笔记/assets/tide.pdf',pdf);
+    await test('epub-bytes',()=>probe('私人笔记/assets/ocean.epub',epub));
+    await test('pdf-bytes',()=>probe('私人笔记/assets/tide.pdf',pdf));
     try {
-      await mobileProgress();
+      await test('private-sync-progress-background-reset',mobileProgress);
       mock.verify(uploads);
       for(const [path,data] of downloads) assert.equal(digest(adbBytes('exec-out',`cat '${root}/私人笔记/${path}'`)),digest(data),path);
     } catch(error) {
@@ -991,10 +1117,12 @@ try {
       console.error(error.message,await evaluate(`document.querySelector('.notice-container')?.innerText`));
       throw error;
     }
-    await readers();
-    await kanbanInputs();
-    report.boundaries=await bookBoundaries(evaluate);
-    for (const {cold,warm} of Object.values(report.reopen)) verifyReopen(cold,warm);
+    await test('new-public-and-published-draft-authors',mobileAuthors);
+    await test('weekly-dashboard-and-author-management',mobileDashboard);
+    await test('epub-pdf-navigation-drawers-annotations',readers);
+    await test('kanban-ime',kanbanInputs);
+    await test('book-import-boundaries',async()=>{report.boundaries=await bookBoundaries(evaluate);});
+    for (const [format,{cold,warm}] of Object.entries(report.reopen)) await test(format+'-warm-reopen',()=>verifyReopen(cold,warm));
     assert.ok(!report.syncFailure,report.syncFailure);
     assert.deepEqual(report.errors,[]);
     console.log('Verified Android readers and private sync',mock.stats);
@@ -1018,6 +1146,8 @@ try {
       assert.equal(shell('settings get secure show_ime_with_hard_keyboard'),originalImeSetting);
     }
   }
+  report.finished=new Date().toISOString();
+  console.log('MuMu cases',report.cases.filter(c=>c.pass).length,'/',report.cases.length);
   writeFileSync(join(reports,boardOnly?'mumu-kanban-355.json':'mumu-android.json'),JSON.stringify(report,null,2));
   if(forward) adb('forward','--remove',`tcp:${forward}`);
   if(reverse) adb('reverse','--remove',reverse);

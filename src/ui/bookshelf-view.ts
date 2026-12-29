@@ -436,7 +436,19 @@ export class BookshelfView extends ItemView {
     const cell = () => this.table ? item.createEl("td") : item;
     const main = cell();
     const open = () => void this.openFile(book.path).catch(showError);
-    const read = () => book.ebook ? void openBookReader(this.app,{path:book.path,title:book.title,ebook:book.ebook}).catch(showError) : open();
+    const read = () => {
+      // A rename may have reached the metadata cache before the debounced shelf rebuild.
+      const current = this.library.annotations.book(book.path);
+      if (!current) return open();
+      // Android lays out both the outgoing grid and tab strip while creating
+      // the empty leaf. Skip that intermediate layout before full-screen mode.
+      const tabs = Platform.isAndroidApp && item.closest<HTMLElement>(".workspace-tabs");
+      if (tabs) {
+        tabs.addClass("tc-opening-reader");
+        tabs.win.requestAnimationFrame(() => tabs.removeClass("tc-opening-reader"));
+      }
+      void openBookReader(this.app,current).catch(showError);
+    };
     const personal = isPrivatePath(book.path);
     if (!this.table) {
       const cover = main.createDiv({ cls: "tc-book-cover", attr: { "aria-hidden": "true" } });

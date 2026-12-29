@@ -94,27 +94,101 @@ export class ReadingStore {
   }
 
   position(path:string,fallback?:ReadingProgress):ReadingProgress|undefined {
-    let best=latestPosition(fallback,this.rows.get(ebookKey(path) ?? path)?.progress);
-    for (const item of this.legacy.values()) if (item.ebook===path) best=latestPosition(best,item.progress);
+    const keys = [ebookKey(path) ?? path, ...this.state.renamedSources(path).map(s => ebookKey(s) ?? s)];
+    let best = fallback;
+    for (const key of keys) {
+      best = latestPosition(best, this.rows.get(key)?.progress);
+    }
+    const rawSet = new Set([path, ...this.state.renamedSources(path)]);
+    for (const item of this.legacy.values()) if (rawSet.has(item.ebook)) best=latestPosition(best,item.progress);
     return best;
   }
 
   minutes(path:string):number {
-    let best=this.rows.get(ebookKey(path) ?? path)?.minutes ?? 0;
-    for (const item of this.legacy.values()) if (item.ebook===path) best=Math.max(best,item.minutes);
+    const keys = [ebookKey(path) ?? path, ...this.state.renamedSources(path).map(s => ebookKey(s) ?? s)];
+    let best = 0;
+    for (const key of keys) {
+      best = Math.max(best, this.rows.get(key)?.minutes ?? 0);
+    }
+    const rawSet = new Set([path, ...this.state.renamedSources(path)]);
+    for (const item of this.legacy.values()) if (rawSet.has(item.ebook)) best=Math.max(best,item.minutes);
     return best;
   }
 
   async migrateAll():Promise<void> {
     this.initialized=true;
-    await this.enqueue(()=>this.importRecords());
+    await this.enqueue(async()=>{
+      await this.importRecords();
+      await this.applyPendingEbookRenames();
+    });
   }
 
   migrate(ebook:string,card:string):Promise<void> {
-    return this.enqueue(()=>this.importRecords(ebook,card));
+    return this.enqueue(async()=>{
+      const imported=await this.importRecords(ebook,card);
+      // A normal reopen already read and validated the ledger in this queue.
+      // Only read it again for a pending rename or an old key for this card.
+      if (imported && !this.state.ebookRenameEntries().some(([,to])=>to===ebook) &&
+          ![...imported].some(([key,row])=>row.card===card && key!==ebookKey(ebook))) return;
+      await this.applyPendingEbookRenames(ebook, card);
+    });
   }
 
-  private async importRecords(only?:string,card?:string) {
+  reconcileRenames(onlyTarget?: string, card?: string): Promise<void> {
+    return this.enqueue(() => this.applyPendingEbookRenames(onlyTarget, card));
+  }
+
+  private async applyPendingEbookRenames(onlyTarget?: string, cardHint?: string): Promise<void> {
+    const { vault } = this.app;
+    const entries = this.state.ebookRenameEntries().filter(([, to]) => !onlyTarget || to === onlyTarget);
+    const hasLedger = !!vault.getFileByPath(ledgerPath);
+    const relocations: Array<{ from: string; to: string; fromKey: string; toKey: string; card?: string }> = [];
+    for (const [from, to] of entries) {
+      const fromKey = ebookKey(from);
+      const toKey = ebookKey(to);
+      if (!fromKey || !toKey || fromKey === toKey) {
+        await this.state.clearEbookRename(from);
+        continue;
+      }
+      if (vault.getFileByPath(from)) continue;
+      if (!vault.getFileByPath(to)) continue;
+      const legacyProgress = this.state.snapshot().readingProgress?.[from];
+      if (legacyProgress) {
+        await this.state.relocate(from, to, false);
+      }
+      relocations.push({ from, to, fromKey, toKey, card: cardHint });
+    }
+    if (hasLedger && (relocations.length || (onlyTarget && cardHint))) {
+      await this.change(rows => {
+        for (const rel of relocations) {
+          const row = rows.get(rel.fromKey);
+          if (!row) continue;
+          const nextRow = combineRows(rows.get(rel.toKey), row);
+          if (rel.card && !nextRow.card) nextRow.card = rel.card;
+          rows.set(rel.toKey, nextRow);
+          rows.delete(rel.fromKey);
+        }
+        // Also carry over a card-backed ebook row if another device normalized a non-hashed
+        // public attachment (assets/mixed.pdf -> assets/tc-sha256-*.pdf) while this ledger still holds the old key.
+        if (onlyTarget && cardHint) {
+          const targetKey = ebookKey(onlyTarget);
+          if (targetKey) {
+            for (const [oldKey, row] of [...rows.entries()]) {
+              if (oldKey === targetKey || row.card !== cardHint) continue;
+              if (vault.getFileByPath(oldKey)) continue;
+              rows.set(targetKey, { ...combineRows(rows.get(targetKey), row), card: cardHint });
+              rows.delete(oldKey);
+            }
+          }
+        }
+      });
+    }
+    for (const rel of relocations) {
+      await this.state.clearEbookRename(rel.from);
+    }
+  }
+
+  private async importRecords(only?:string,card?:string):Promise<Ledger|undefined> {
     const {vault,metadataCache}=this.app;
     const sources:Ledger=new Map(), retire:Retirement[]=[], links=new Map<string,{card:string;title:string}>();
     const local=Object.entries(this.state.snapshot().readingProgress ?? {});
@@ -158,7 +232,7 @@ export class ReadingStore {
       for (const [key,record] of sources) rows.set(key,{...combineRows(rows.get(key),record),...links.get(key)});
       if (only && rows.has(only) && links.has(only)) Object.assign(rows.get(only)!,links.get(only));
     });
-    if (!sources.size) return;
+    if (!sources.size) return saved;
     for (const item of retire) {
       const {file,path,text,plain}=item;
       if (file.path!==path || vault.getFileByPath(path)!==file || !saved.has(item.ebook)) continue;
@@ -174,6 +248,7 @@ export class ReadingStore {
       const key=ebookKey(path), progress=key && sources.has(key) && saved.get(key)?.progress;
       if (progress) await this.state.retireLegacy(path,progress.updatedAt);
     }
+    return undefined;
   }
 
   /** Compatibility for a legacy card dragged across zones before startup migration. */
@@ -192,7 +267,9 @@ export class ReadingStore {
       await this.change(rows=>{
         const row=rows.get(from);
         if (!row) return;
-        rows.set(to,{...combineRows(rows.get(to),row),card});
+        const merged = combineRows(rows.get(to), row);
+        if (card) merged.card = card;
+        rows.set(to, merged);
         if (from!==to) {
           if (keep) rows.set(from,{...row,card:undefined,title:undefined});
           else rows.delete(from);
@@ -205,6 +282,7 @@ export class ReadingStore {
     return this.enqueue(async()=>{
       const key=ebookKey(ebook);
       if (!key) throw new Error("无效的库内电子书路径");
+      await this.applyPendingEbookRenames(ebook, card || undefined);
       const file=card && this.app.vault.getFileByPath(card);
       const book=file && this.book(file.path,this.app.metadataCache.getFileCache(file)?.frontmatter);
       const legacy=this.state.snapshot().readingProgress?.[ebook];

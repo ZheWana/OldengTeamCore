@@ -4,7 +4,7 @@ import { applyFetchedTeamSettings, exportPrivateSettings, exportSettings, import
 import type { TeamCoreSettings } from "../types";
 import { createVaultAdapter, isPrivatePath } from "../vault";
 import type { SyncCoordinator } from "../sync";
-import { listLocalCommunityPlugins, readSharedPluginIds } from "../shared-plugins";
+import { listLocalCommunityPlugins, readSharedPluginDocument, readSharedPluginIds } from "../shared-plugins";
 import { requestConfirmation } from "../confirm";
 import { AGENTS_GUIDE_PATH, AGENTS_RULES_PATH, PRIVATE_FOLDER } from "../constants";
 import { buildDefaultAgentsRules } from "../agents-guide";
@@ -29,6 +29,7 @@ type TeamCorePluginHost = Plugin & {
   teamCoreSettings: TeamCoreSettings;
   coordinator: SyncCoordinator;
   saveSettings(): Promise<void>;
+  refreshInboxRoute(select: boolean, change?:Partial<import("../inbox-routing").InboxTarget>): Promise<void>;
   handleSyncAction(): Promise<void>;
   pullQqInbox(notifyWhenEmpty?: boolean): Promise<void>;
   openConflictEditor(): Promise<void>;
@@ -55,7 +56,7 @@ type TeamCorePluginHost = Plugin & {
   copyClipperPairingCode(): Promise<void>;
 };
 
-type TextSettingKey = "gitUrl" | "gitUsername" | "gitPassword" | "s3Endpoint" | "s3Region" | "s3Bucket" | "s3Prefix" | "s3AccessKey" | "s3SecretKey" | "attachmentWebdavUrl" | "attachmentWebdavUsername" | "attachmentWebdavPassword";
+type TextSettingKey = "gitUrl" | "gitUsername" | "gitPassword" | "s3Endpoint" | "s3Region" | "s3Bucket" | "s3Prefix" | "s3AccessKey" | "s3SecretKey" | "attachmentWebdavUrl" | "attachmentWebdavUsername" | "attachmentWebdavPassword" | "ttsEndpoint" | "ttsApiKey" | "ttsModel";
 type PrivateTextSettingKey = "privateWebdavUrl" | "privateWebdavUsername" | "privateWebdavPassword" | "privateS3Endpoint" | "privateS3Region" | "privateS3Bucket" | "privateS3Prefix" | "privateS3AccessKey" | "privateS3SecretKey";
 
 class PrivateNotePathSuggest extends AbstractInputSuggest<string> {
@@ -121,6 +122,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
         this.downloadAllAttachmentsDefinition()
       ]),
       this.group("编辑与视图", [this.spacingDefinition()]),
+      this.group("阅读听书", this.ttsDefinitions()),
       this.group("团队视图", [this.teamViewsDefinition()]),
       ...(Platform.isDesktopApp && Platform.isWin ? [this.group("本机 PDF / EPUB 临时阅读",[{
         name:"Windows 文件管理器右键菜单（.pdf / .epub）",aliases:["PDF","EPUB","临时阅读"],render:setting=>this.pdfMenu(setting)
@@ -176,6 +178,8 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName("编辑与视图").setHeading();
     const spacing = this.spacingDefinition();
     spacing.render(new Setting(containerEl).setName(spacing.name).setDesc(spacing.desc));
+    new Setting(containerEl).setName("阅读听书").setHeading();
+    this.renderTtsSettings(containerEl);
     new Setting(containerEl).setName("团队视图").setHeading();
     this.addTeamViewsActions(new Setting(containerEl).setName("打开团队视图").setDesc(this.teamViewsDescription()));
     if (Platform.isDesktopApp && Platform.isWin) this.pdfMenu(new Setting(containerEl).setName("Windows 文件管理器右键菜单（.pdf / .epub）"));
@@ -446,6 +450,75 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     } satisfies SettingDefinition;
   }
 
+  private renderTtsSettings(containerEl: HTMLElement): void {
+    this.addTtsEndpointControl(new Setting(containerEl)
+      .setName("自定义语音接口地址")
+      .setDesc("可选。支持 OpenAI 兼容语音合成接口（如本地部署或第三方服务）。留空时默认使用已连接的团队伴生语音服务；未配置团队服务器时自动回退为系统语音。"));
+    this.addTtsApiKeyControl(new Setting(containerEl)
+      .setName("语音接口密钥")
+      .setDesc("可选。连接需要密钥鉴权的第三方语音接口时填写；留空时不发送鉴权头。"));
+    this.addTtsModelControl(new Setting(containerEl)
+      .setName("语音模型名称")
+      .setDesc("可选。仅部分自定义语音接口需要指定模型名称，留空时不传递。"));
+  }
+
+  private addTtsEndpointControl(setting: Setting): void {
+    setting.addText((component) => {
+      component.setPlaceholder("留空则自动使用默认语音服务");
+      component.setValue(this.teamPlugin.teamCoreSettings.ttsEndpoint);
+      component.onChange(async (value) => {
+        this.teamPlugin.teamCoreSettings.ttsEndpoint = value.trim();
+        await this.teamPlugin.saveSettings();
+      });
+    });
+  }
+
+  private addTtsApiKeyControl(setting: Setting): void {
+    setting.addText((component) => {
+      component.setPlaceholder("可选");
+      component.inputEl.type = "password";
+      component.setValue(this.teamPlugin.teamCoreSettings.ttsApiKey);
+      component.onChange(async (value) => {
+        this.teamPlugin.teamCoreSettings.ttsApiKey = value.trim();
+        await this.teamPlugin.saveSettings();
+      });
+    });
+  }
+
+  private addTtsModelControl(setting: Setting): void {
+    setting.addText((component) => {
+      component.setPlaceholder("可选，例如 tts-1");
+      component.setValue(this.teamPlugin.teamCoreSettings.ttsModel);
+      component.onChange(async (value) => {
+        this.teamPlugin.teamCoreSettings.ttsModel = value.trim();
+        await this.teamPlugin.saveSettings();
+      });
+    });
+  }
+
+  private ttsDefinitions(): SettingDefinition[] {
+    return [
+      {
+        name: "自定义语音接口地址",
+        desc: "可选。支持 OpenAI 兼容语音合成接口（如本地部署或第三方服务）。留空时默认使用已连接的团队伴生语音服务；未配置团队服务器时自动回退为系统语音。",
+        aliases: ["听书", "语音", "朗读", "TTS", "ttsEndpoint"],
+        render: (setting) => this.addTtsEndpointControl(setting)
+      },
+      {
+        name: "语音接口密钥",
+        desc: "可选。连接需要密钥鉴权的第三方语音接口时填写；留空时不发送鉴权头。",
+        aliases: ["听书", "TTS", "API Key", "ttsApiKey"],
+        render: (setting) => this.addTtsApiKeyControl(setting)
+      },
+      {
+        name: "语音模型名称",
+        desc: "可选。仅部分自定义语音接口需要指定模型名称，留空时不传递。",
+        aliases: ["听书", "TTS", "模型", "ttsModel"],
+        render: (setting) => this.addTtsModelControl(setting)
+      }
+    ];
+  }
+
   private teamViewsDefinition(): SettingDefinition {
     return {
       name: "打开团队视图",
@@ -641,24 +714,23 @@ export class TeamCoreSettingTab extends PluginSettingTab {
           ? `${PRIVATE_FOLDER}/${trimmed}`
           : trimmed;
         const nextPath = resolveInboxTargetPath(withFolder);
-        if (nextPath === this.teamPlugin.teamCoreSettings.inboxTargetNotePath) return;
-        this.teamPlugin.teamCoreSettings.inboxTargetNotePath = nextPath;
+        let section = this.teamPlugin.teamCoreSettings.inboxTargetSection;
         const file = this.app.vault.getAbstractFileByPath(nextPath);
         if (file instanceof TFile) {
           const content = await this.app.vault.cachedRead(file);
           const scan = extractNoteSections(content);
           if (scan.isKanban) {
             const preferred = scan.sections.includes("灵感") ? "灵感" : (scan.sections[0] ?? "");
-            this.teamPlugin.teamCoreSettings.inboxTargetSection = preferred;
-          } else if (!scan.sections.includes(this.teamPlugin.teamCoreSettings.inboxTargetSection)) {
-            this.teamPlugin.teamCoreSettings.inboxTargetSection = "";
+            if (nextPath !== currentPath || !section) section = preferred;
+          } else if (!scan.sections.includes(section)) {
+            section = "";
           }
         } else {
-          this.teamPlugin.teamCoreSettings.inboxTargetSection = "";
+          section = "";
         }
-        await this.teamPlugin.saveSettings();
+        await this.teamPlugin.refreshInboxRoute(true,{inboxTargetNotePath:nextPath,inboxTargetSection:section});
         this.refreshSettings();
-      })();
+      })().catch((error: unknown) => new Notice(String(error)));
     };
 
     setting.addText((text) => {
@@ -691,14 +763,10 @@ export class TeamCoreSettingTab extends PluginSettingTab {
           if (savedSection && !sections.includes(savedSection)) {
             selectEl.createEl("option", { value: savedSection, text: `看板列：${savedSection}（将自动创建）` });
           }
-          const initial = savedSection && sections.includes(savedSection)
+          const initial = savedSection
             ? savedSection
             : (sections.includes("灵感") ? "灵感" : sections[0]);
           selectEl.value = initial;
-          if (initial !== this.teamPlugin.teamCoreSettings.inboxTargetSection) {
-            this.teamPlugin.teamCoreSettings.inboxTargetSection = initial;
-            void this.teamPlugin.saveSettings();
-          }
         }
       } else {
         selectEl.createEl("option", { value: "", text: "笔记末尾（默认）" });
@@ -722,8 +790,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     }
 
     selectEl.addEventListener("change", () => {
-      this.teamPlugin.teamCoreSettings.inboxTargetSection = selectEl.value;
-      void this.teamPlugin.saveSettings();
+      void this.teamPlugin.refreshInboxRoute(true,{inboxTargetSection:selectEl.value}).catch((error: unknown) => new Notice(String(error)));
     });
   }
 
@@ -756,8 +823,7 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     }
 
     selectEl.addEventListener("change", () => {
-      this.teamPlugin.teamCoreSettings.inboxFeedbackSection = selectEl.value;
-      void this.teamPlugin.saveSettings();
+      void this.teamPlugin.refreshInboxRoute(true,{inboxFeedbackSection:selectEl.value}).catch((error: unknown) => new Notice(String(error)));
     });
   }
 
@@ -1212,50 +1278,153 @@ export class TeamCoreSettingTab extends PluginSettingTab {
     else this.renderLegacySettings();
   }
 
+  private async localPluginVersion(id: string) {
+    const root = `${this.app.vault.configDir}/plugins/${id}`;
+    try {
+      if (!await this.app.vault.adapter.exists(`${root}/main.js`)) return;
+      const meta = JSON.parse(await this.app.vault.adapter.read(`${root}/manifest.json`)) as {id?:string; version?:string};
+      return meta.id === id ? meta : undefined;
+    } catch { return undefined; }
+  }
+
   private async renderSharedPlugins(container: HTMLElement): Promise<void> {
     try {
       const vault = createVaultAdapter(this.app.vault.adapter);
-      const [localPlugins, selected] = await Promise.all([
-        listLocalCommunityPlugins(vault, this.app.vault.configDir),
-        readSharedPluginIds(vault, this.app.vault.configDir)
+      const admin = await this.teamPlugin.coordinator.canPublishSharedPlugins();
+      const [localPlugins, legacyIds, doc] = await Promise.all([
+        admin ? listLocalCommunityPlugins(vault, this.app.vault.configDir) : [],
+        readSharedPluginIds(vault, this.app.vault.configDir),
+        readSharedPluginDocument(vault)
       ]);
-      const pluginsById = new Map(localPlugins.map((plugin) => [plugin.id, plugin]));
-      for (const id of selected) if (!pluginsById.has(id)) pluginsById.set(id, { id, name: id });
-      const plugins = [...pluginsById.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+      const v2Manifest = doc?.version === 2 ? doc : undefined;
       container.empty();
-      if (!plugins.length) {
-        container.createEl("p", { text: "尚未发现其他已安装插件。安装插件后重新打开此设置页即可选择。", cls: "team-core-shared-plugins-empty" });
+
+      // Top quick actions: pull/sync for everyone + one-click migration for legacy Git-tracked plugins
+      const actionsSetting = new Setting(container)
+        .setName("公共插件分发")
+        .setDesc(v2Manifest
+          ? "当前由团队对象存储统一分发公共插件，普通成员只拉取不推送；本地插件个人配置默认保留。"
+          : "可将公共插件迁至对象存储统一分发，避免成员端插件版本差异或配置文件改动污染团队仓库。");
+      if (v2Manifest) {
+        actionsSetting.addButton((button) => {
+          button.setButtonText("立即同步公共插件").setCta().onClick(async () => {
+            button.setDisabled(true);
+            try {
+              const res = await this.teamPlugin.coordinator.syncSharedPluginsV2Now();
+              new Notice(res.changed ? `已更新 ${res.updatedPlugins.length} 个团队公共插件` : "本机公共插件已是最新");
+              await this.renderSharedPlugins(container);
+            } catch (error) {
+              new Notice(`同步公共插件失败：${error instanceof Error ? error.message : String(error)}`, 10_000);
+            } finally {
+              button.setDisabled(false);
+            }
+          });
+        });
+      }
+      if (admin && legacyIds.length) {
+        actionsSetting.addButton((button) => {
+          button.setButtonText("迁移至对象存储分发").onClick(async () => {
+            button.setDisabled(true);
+            try {
+              const res = await this.teamPlugin.coordinator.migrateSharedPluginsToV2();
+              new Notice(`已将 ${res.migrated.length} 个公共插件迁至对象存储分发，请同步提交变更`);
+              await this.renderSharedPlugins(container);
+            } catch (error) {
+              new Notice(`迁移公共插件失败：${error instanceof Error ? error.message : String(error)}`, 10_000);
+            } finally {
+              button.setDisabled(false);
+            }
+          });
+        });
+      }
+
+      // Section 1: Published team plugin catalog (pull/reinstall for all members)
+      if (v2Manifest && Object.keys(v2Manifest.plugins).length) {
+        new Setting(container).setName("团队已发布插件").setDesc("可安装或重新安装团队版本。本机修改不会自动上传。").setHeading();
+        for (const [id, entry] of Object.entries(v2Manifest.plugins).sort(([a], [b]) => a.localeCompare(b))) {
+          const local = admin ? localPlugins.find((p) => p.id === id) : await this.localPluginVersion(id);
+          const status = !local
+            ? "未安装"
+            : local.version === entry.version
+              ? "已同步"
+              : `本机 v${local.version ?? "?"} → 团队 v${entry.version}`;
+          const detail = `${id} · v${entry.version} · ${entry.enabled ? "默认启用" : "默认停用"} · ${status}`;
+          const publishedRow = new Setting(container)
+            .setName(entry.name || id)
+            .setDesc(detail)
+            .addButton((button) => {
+              button.setButtonText("重装").onClick(async () => {
+                button.setDisabled(true);
+                try {
+                  await this.teamPlugin.coordinator.syncSharedPluginsV2Now(id);
+                  new Notice(`已重新同步 ${entry.name || id}`);
+                  await this.renderSharedPlugins(container);
+                } catch (error) {
+                  new Notice(`重装失败：${error instanceof Error ? error.message : String(error)}`, 10_000);
+                } finally {
+                  button.setDisabled(false);
+                }
+              });
+            });
+          if (admin) publishedRow.addButton((button) => {
+              button.setButtonText("移出").onClick(async () => {
+                button.setDisabled(true);
+                try {
+                  await this.teamPlugin.coordinator.removeSharedPluginV2(id);
+                  new Notice(`已将 ${entry.name || id} 移出团队公共插件清单`);
+                  await this.renderSharedPlugins(container);
+                } catch (error) {
+                  new Notice(`移出失败：${error instanceof Error ? error.message : String(error)}`, 10_000);
+                } finally {
+                  button.setDisabled(false);
+                }
+              });
+            });
+        }
+      }
+
+      // Section 2: Local installed plugins for admin publishing / snapshot updates
+      if (!admin || legacyIds.length) return;
+      new Setting(container).setName("管理员发布本地插件").setHeading();
+      if (!localPlugins.length) {
+        container.createEl("p", { text: "尚未发现其他已安装插件。安装插件后重新打开此窗口即可发布。", cls: "team-core-shared-plugins-empty" });
         return;
       }
-      const selectedSet = new Set(selected);
-      for (const plugin of plugins) {
-        const local = localPlugins.some(({ id }) => id === plugin.id);
-        const detail = plugin.version ? `${plugin.id} · v${plugin.version}` : local ? plugin.id : `${plugin.id} · 文件尚未同步到本机`;
-        new Setting(container)
+      for (const plugin of localPlugins) {
+        const published = v2Manifest?.plugins[plugin.id];
+        let forceOverride = false;
+        let enabled = published?.enabled ?? true;
+        const detail = `${plugin.id}${plugin.version ? ` · v${plugin.version}` : ""}${published ? ` · 团队已发布 v${published.version}` : " · 仅本机"}`;
+        const row = new Setting(container)
           .setName(plugin.name)
-          .setDesc(detail)
-          .addToggle((toggle) => {
-            toggle.setValue(selectedSet.has(plugin.id));
-            toggle.setTooltip(`共享 ${plugin.name}`);
-            toggle.onChange(async (enabled) => {
-              toggle.setDisabled(true);
-              try {
-                if (enabled) selectedSet.add(plugin.id);
-                else selectedSet.delete(plugin.id);
-                await this.teamPlugin.coordinator.setSharedPluginIds([...selectedSet]);
-                new Notice(enabled ? `已将 ${plugin.name} 加入团队共享` : `已将 ${plugin.name} 保留为本地插件`);
-              } catch (error) {
-                toggle.setValue(!enabled);
-                new Notice(`共享插件设置失败：${error instanceof Error ? error.message : String(error)}`, 10_000);
-              } finally {
-                toggle.setDisabled(false);
-              }
-            });
+          .setDesc(detail);
+        row.addToggle(toggle => toggle.setValue(enabled).setTooltip("团队启用").onChange(value => { enabled = value; }));
+        row.addToggle((toggle) => {
+          toggle.setValue(false);
+          toggle.setTooltip("强制覆盖成员配置（仅生效一次）");
+          toggle.onChange((value) => { forceOverride = value; });
+        });
+        row.addButton((button) => {
+          button.setButtonText(published ? "发布更新" : "发布到团队").onClick(async () => {
+            button.setDisabled(true);
+            try {
+              await this.teamPlugin.coordinator.publishSharedPluginV2(plugin.id, {
+                enabled,
+                forceConfigOverride: forceOverride
+              });
+              new Notice(`已发布 ${plugin.name}${forceOverride ? "（含单次配置覆盖）" : ""}，同步后生效`);
+              await this.renderSharedPlugins(container);
+            } catch (error) {
+              new Notice(`发布公共插件失败：${error instanceof Error ? error.message : String(error)}`, 10_000);
+            } finally {
+              button.setDisabled(false);
+            }
           });
+        });
       }
     } catch (error) {
       container.empty();
-      container.createEl("p", { text: `无法读取共享插件白名单：${error instanceof Error ? error.message : String(error)}`, cls: "team-core-shared-plugins-error" });
+      container.createEl("p", { text: `无法读取公共插件清单：${error instanceof Error ? error.message : String(error)}`, cls: "team-core-shared-plugins-error" });
     }
   }
 

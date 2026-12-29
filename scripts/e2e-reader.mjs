@@ -8,6 +8,7 @@ import { parseArgs } from 'node:util';
 import { createDesktop, createReport, desktopOptions, listenLocal, pluginDir, until } from './e2e/desktop.mjs';
 import { fixtureEpub } from './e2e/epub-fixture.mjs';
 import { readingRecord } from './e2e/reading-record.mjs';
+import { exerciseSpeech, speechFixture } from './e2e/speech.mjs';
 import { readerDrag, withBookAi } from './e2e/book-ai.mjs';
 
 const { values: options } = parseArgs({ options: desktopOptions });
@@ -52,7 +53,11 @@ try {
   const endpoint = await listenLocal(server);
   desktop.put('Start.md','# Reader\n');
   desktop.put('独立航海.epub',data);
+  const audioPath='assets/潮声.epub';
+  const fixtureAudio=fixtureEpub({extraChapters:2,padding:1024});
+  desktop.put(audioPath,fixtureAudio);
   const card = ebook => `---\ntype: book\nebook: "[[${ebook}]]"\n---\n`;
+  desktop.put('潮声.md',card(audioPath));
   desktop.put('书.md',card(path));
   desktop.put('大书.md',card(largePath));
   desktop.put('远洋.md',card(remotePath));
@@ -67,7 +72,8 @@ try {
   const pluginJson = name=>JSON.parse(readFileSync(desktop.path(`${pluginDir}/${name}.json`),'utf8'));
   const migrated = await until(()=>pluginJson('local-state'),'local state migration');
   assert.equal(migrated.aiBridgeSeq,41);
-  assert.deepEqual(migrated.inboxBoard,{items:['fixture']});
+  assert.deepEqual(migrated.archivedInboxBoard,{items:['fixture']});
+  assert.ok(!('inboxBoard' in migrated));
   await until(()=>readingRecord(desktop,'旧书.epub')?.updatedAt===12 && !pluginJson('local-state').readingProgress?.['旧书.epub'],'legacy ledger');
   assert.equal(pluginJson('private-sync-state').version,1);
   assert.ok(existsSync(desktop.path(`${pluginDir}/diagnostic-logs.json`)));
@@ -94,12 +100,89 @@ try {
   const evidence = async () => {
     const snapshot = await until(local, 'complete data.json snapshot');
     const reader = await evaluate(`(()=>{const v=${v};return {mode:${root}?.dataset.mode,text:v?.textContent.slice(0,100),size:v&&[v.clientWidth,v.clientHeight,v.scrollWidth,v.scrollHeight,v.scrollLeft,v.scrollTop],status:${q('.tc-reader-bottom span')}?.textContent}})()`);
-    return {traffic:traffic.slice(),reader,progress:snapshot.readingProgress?.[path],prefs:snapshot.readingPreferences};
+    return {traffic:traffic.slice(),reader,progress:snapshot.readingProgress?.[path],prefs:snapshot.readingPreferences,active:await evaluate('app.workspace.activeLeaf?.getViewState().state?.path')};
   };
   const run = async (id,fn) => {
     await report.test(id,fn,evidence);
     if (!report.data.cases.at(-1).pass) throw new Error(`Prerequisite failed: ${id}`);
   };
+  await run('deferred-reader-tab-restores-chinese-title-and-icon',async()=>{
+    if(options.screenshots)await until(()=>evaluate(`!document.querySelector('.notice')`),'startup notices cleared',20000);
+    const tab=await evaluate(`(async()=>{
+      const w=app.workspace,p=app.plugins.plugins['team-core'],previous=w.activeLeaf,state={type:'team-core-book-reader',state:{path:'${audioPath}',card:'潮声.md',title:'潮声'}};
+      await previous.openFile(app.vault.getFileByPath('Start.md'));
+      const leaf=w.getLeaf('tab');
+      w.setActiveLeaf(previous);
+      // Simulate only the deferred shell; use Obsidian's real view factory and tab header.
+      Object.defineProperties(leaf,{
+        isDeferred:{configurable:true,value:true},getDisplayText:{configurable:true,value:()=>state.type},getViewState:{configurable:true,value:()=>state},
+        loadIfDeferred:{configurable:true,value:async()=>{
+          for(const key of ['isDeferred','getDisplayText','getViewState','loadIfDeferred'])delete leaf[key];
+          await leaf.setViewState({...state,active:false});
+        }}
+      });
+      const before=leaf.getDisplayText();await p.restoreGhostTabs();
+      return {before,title:leaf.getDisplayText(),icon:leaf.view.getIcon(),lazy:!!leaf.view.deferredState,active:w.activeLeaf===leaf};
+    })()`);
+    report.data.ghost=tab;
+    assert.deepEqual(tab,{before:'team-core-book-reader',title:'潮声',icon:'book-open',lazy:true,active:false});
+    await wait(`[...document.querySelectorAll('.workspace-tab-header')].some(e=>e.querySelector('.workspace-tab-header-inner-title')?.textContent==='潮声'&&e.querySelector('.workspace-tab-header-inner-icon svg.lucide-book-open'))`,'rendered restored tab');
+    await desktop.screenshot('desktop-v040-ghost');
+    await evaluate(`app.workspace.getLeavesOfType('team-core-book-reader')[0].detach()`);
+  });
+  await run('wav-stream-collapse-restore-speed-highlight-progress-time-stop',async()=>{
+    await open('潮声');await chapter('海岸');
+    const fixture=await speechFixture();
+    try {
+      report.data.speech=await exerciseSpeech({evaluate,press:button,fixture,capture:name=>desktop.screenshot('desktop-v040-'+name),whilePlaying:async()=>{
+        await until(()=>readingRecord(desktop,audioPath)?.ratio>0,'narration advances saved position',60000);
+        await until(()=>readingRecord(desktop,audioPath)?.minutes>=1,'active listening minute recorded',71000);
+        assert.equal(await evaluate('app.workspace.activeLeaf.view.tts.isPlaying'),true);
+        report.data.narrated=readingRecord(desktop,audioPath);
+      }});
+    } finally {fixture.close();}
+    // Detaching the leaf can precede its asynchronous onClose write. Compare
+    // the rename with the actual last sentence, not an earlier debounced save.
+    const position=await evaluate('app.workspace.activeLeaf.view.ratio');
+    assert.ok(position>0);
+    await close();
+    await until(()=>Math.abs(readingRecord(desktop,audioPath)?.ratio-position)<.0001,'final listening position written');
+  });
+  await run('renamed-ebook-preserves-content-progress-and-time',async()=>{
+    const renamed='assets/潮声改名.epub';
+    const before=readingRecord(desktop,audioPath);
+    await evaluate(`(async()=>{const v=app.vault;await app.fileManager.renameFile(v.getFileByPath('${audioPath}'),'${renamed}');return true})()`);
+    await wait(`app.vault.adapter.read('潮声.md').then(s=>s.includes('潮声改名'))`,'book link updated');
+    await wait(`app.metadataCache.getFileCache(app.vault.getFileByPath('潮声.md'))?.frontmatter?.ebook?.includes('潮声改名')`,'renamed book indexed');
+    await open('潮声');await chapter('海岸');
+    await wait(`app.workspace.activeLeaf.view.path==='${renamed}' && ${v}.scrollLeft+${v}.scrollTop>0`,'resumed position after rename');
+    const after=await until(()=>readingRecord(desktop,renamed),'renamed record');
+    assert.equal(readingRecord(desktop,audioPath),undefined);
+    assert.equal(hash(readFileSync(desktop.path(renamed))),hash(fixtureAudio));
+    report.data.rename={before,after};
+    assert.equal(after.minutes,before.minutes);assert.equal(after.spineIndex,before.spineIndex);
+    assert.ok(Math.abs(after.ratio-before.ratio)<.02 && after.ratio>0);
+    await button('进度');await desktop.screenshot('desktop-v040-rename');await close();
+  });
+  await run('listen-on-first-click-and-stop-without-network',async()=>{
+    await open('群岛');await chapter('海岸');
+    assert.equal(await evaluate(`Boolean(${q('.tc-tts-audio')})`),false);
+    await evaluate(`(()=>{
+      const settings=app.plugins.plugins['team-core'].teamCoreSettings;
+      if (settings.ttsEndpoint || settings.gitPassword) throw Error('Expected offline speech fixture');
+      window.__spoken=[];
+      speechSynthesis.speak=utterance=>window.__spoken.push(utterance.text);
+    })()`);
+    try {
+      await button('听书');
+      await wait(`window.__spoken[0]?.length>0 && ${root}.classList.contains('is-tts-open')`,'system speech requested');
+      await button('关闭听书');
+      assert.equal(await evaluate(`${q('.tc-tts-bar')}.hidden && !${root}.classList.contains('is-tts-open')`),true);
+    } finally {
+      await evaluate('delete speechSynthesis.speak;delete window.__spoken');
+      await close();
+    }
+  });
   await run('epub-ai-turns-annotation-and-article-diff',()=>withBookAi(desktop,{evaluate,send,wait},async({tool,action,ask,reply})=>{
     await open('群岛');await chapter('海岸');
     const quote='岸边的灯塔照亮了远处的小船，水面上留下长长的倒影。';
@@ -262,7 +345,7 @@ try {
       await button(label);
       await wait(`Math.abs((${v}.scrollTop-${second}.offsetTop)/(${second}.offsetHeight-${v}.clientHeight)-.55)<.01`,`${label} preserves chapter position`);
     }
-    assert.deepEqual(local().readingPreferences,{mode:'scrolled',columns:2,fontSize:23,lineHeight:2,maxWidth:660,pdfZoomMode:'fit',pdfZoom:1,pdfAutoCrop:false,pdfDarkFilter:false,paper:'white',font:'default',indent:false,margin:16});
+    assert.deepEqual(local().readingPreferences,{mode:'scrolled',columns:2,fontSize:23,lineHeight:2,maxWidth:660,pdfZoomMode:'fit',pdfZoom:1,pdfAutoCrop:false,pdfDarkFilter:false,paper:'white',font:'default',indent:false,margin:16,ttsVoice:'zh-CN-YunjianNeural',ttsSpeed:1.25});
     assert.equal(local().readingProgress[path].spineIndex,1);
     assert.ok(local().readingProgress[path].updatedAt>0);
     const config=pluginJson('data');
@@ -576,7 +659,14 @@ try {
     await wait(`!!${q('.tc-reader-stats')}?.getClientRects().length`,'visible reading time');
     const minutes=()=>readingRecord(desktop,'assets/islands.epub')?.minutes??0;
     const initial=minutes();
-    await until(()=>minutes()===initial+1,'first active minute persisted',71000);
+    const samples=report.data.activeMinute=[];
+    await until(async()=>{
+      if(minutes()===initial+1)return true;
+      if(!samples.length || Date.now()-samples.at(-1).at>=10000){
+        samples.push({at:Date.now(),minutes:minutes(),...await evaluate(`(()=>{const v=app.workspace.activeLeaf.view;return {path:v.path,hidden:document.hidden,clock:v.clock,elapsed:v.elapsed}})()`)});
+      }
+      return false;
+    },'first active minute persisted',71000);
     assert.equal(readFileSync(desktop.path('群岛.md'),'utf8'),card('assets/islands.epub'));
     const label=`${initial+1} 分钟`;
     await wait(`${q('.tc-reader-stats')}.textContent.includes('${label}')`,'live elapsed time');

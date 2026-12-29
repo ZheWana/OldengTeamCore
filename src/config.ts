@@ -278,10 +278,14 @@ export function mergeSettings(data: unknown): TeamCoreSettings {
     inboxTargetNotePath: typeof input.inboxTargetNotePath === "string" && input.inboxTargetNotePath.trim()
       ? normalizeVaultPath(input.inboxTargetNotePath)
       : DEFAULT_SETTINGS.inboxTargetNotePath,
+    inboxTargetMode: input.inboxTargetMode === "note" || input.inboxTargetMode === "board" ? input.inboxTargetMode : undefined,
     inboxTargetSection: typeof input.inboxTargetSection === "string" ? input.inboxTargetSection.trim() : DEFAULT_SETTINGS.inboxTargetSection,
     inboxFeedbackSection: typeof input.inboxFeedbackSection === "string" ? input.inboxFeedbackSection.trim() : DEFAULT_SETTINGS.inboxFeedbackSection,
     kanbanPreferredModes: normalizeKanbanPreferredModes(input.kanbanPreferredModes),
-    clipperToken: typeof input.clipperToken === "string" ? input.clipperToken.trim() : DEFAULT_SETTINGS.clipperToken
+    clipperToken: typeof input.clipperToken === "string" ? input.clipperToken.trim() : DEFAULT_SETTINGS.clipperToken,
+    ttsEndpoint: typeof input.ttsEndpoint === "string" ? input.ttsEndpoint.trim() : DEFAULT_SETTINGS.ttsEndpoint,
+    ttsApiKey: typeof input.ttsApiKey === "string" ? input.ttsApiKey.trim() : DEFAULT_SETTINGS.ttsApiKey,
+    ttsModel: typeof input.ttsModel === "string" ? input.ttsModel.trim() : DEFAULT_SETTINGS.ttsModel
   });
 }
 
@@ -446,10 +450,14 @@ function normalizeSettings(input: TeamCoreSettings): TeamCoreSettings {
     inboxTargetNotePath: typeof input.inboxTargetNotePath === "string" && input.inboxTargetNotePath.trim()
       ? normalizeVaultPath(input.inboxTargetNotePath)
       : DEFAULT_SETTINGS.inboxTargetNotePath,
+    inboxTargetMode: input.inboxTargetMode === "note" || input.inboxTargetMode === "board" ? input.inboxTargetMode : undefined,
     inboxTargetSection: typeof input.inboxTargetSection === "string" ? input.inboxTargetSection.trim() : "",
     inboxFeedbackSection: typeof input.inboxFeedbackSection === "string" ? input.inboxFeedbackSection.trim() : "",
     kanbanPreferredModes: normalizeKanbanPreferredModes(input.kanbanPreferredModes),
-    clipperToken: typeof input.clipperToken === "string" ? input.clipperToken.trim() : ""
+    clipperToken: typeof input.clipperToken === "string" ? input.clipperToken.trim() : "",
+    ttsEndpoint: typeof input.ttsEndpoint === "string" ? input.ttsEndpoint.trim() : "",
+    ttsApiKey: typeof input.ttsApiKey === "string" ? input.ttsApiKey.trim() : "",
+    ttsModel: typeof input.ttsModel === "string" ? input.ttsModel.trim() : ""
   };
   try {
     return { ...merged, authorDisplayMappings: normalizeAuthorDisplayMappings(input.authorDisplayMappings) };

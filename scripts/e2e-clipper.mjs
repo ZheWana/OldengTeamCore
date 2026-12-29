@@ -47,7 +47,7 @@ try {
   desktop.put('Start.md', '# Clipper fixture\n');
   desktop.put(note, initialLinks);
   const pageOrigin = await listenLocal(server);
-  const obsidian = await desktop.start({ gitUsername: 'clipper-fixture' });
+  const obsidian = await desktop.start({ gitUsername: 'clipper-fixture', authorDisplayMappings: {'clipper-fixture':'剪藏成员'} });
   const plugin = `app.plugins.plugins['team-core']`;
   const bridge = await until(async () => {
     const info = await obsidian.evaluate(`${plugin}.getAiBridgeRuntimeInfo()`);
@@ -166,6 +166,7 @@ try {
     for (const suffix of ['', '-2']) {
       assert.match(await save({ folderInput: privateDir, titleInput: title, modeSelect: 'article', downloadImagesChk: true }), /本地化 1 张图/);
       const text = read(`${privateDir}/${title}${suffix}.md`);
+      assert.doesNotMatch(text,/^authors:/m);
       assert.match(text, /Only full-page/);
       assert.ok(text.includes(`![[${privateAsset}]]`));
     }
@@ -202,6 +203,7 @@ try {
     assert.match(await save({ folderInput: 'Knowledge', titleInput: 'Public clipping', downloadImagesChk: true,
       linkSectionSelect: 'Incoming' }), /已插入链接/);
     assert.ok(read('Knowledge/Public clipping.md').includes(`![[assets/tc-sha256-${hash}.png]]`));
+    assert.deepEqual(read('Knowledge/Public clipping.md').match(/^authors:.*$/gm),['authors: ["剪藏成员"]']);
     assert.deepEqual(readFileSync(desktop.path(`assets/tc-sha256-${hash}.png`)), image);
     assert.match(read(note), /\[\[Knowledge\/Public clipping\|Public clipping\]\]/);
     assert.match(read(note), /## Incoming\n[\s\S]*Existing link/);

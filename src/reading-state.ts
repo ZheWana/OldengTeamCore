@@ -22,6 +22,8 @@ export interface ReadingPreferences {
   pdfZoom: number;
   pdfAutoCrop?: boolean;
   pdfDarkFilter?: boolean;
+  ttsVoice?: string;
+  ttsSpeed?: number;
 }
 export type ReadingProgress = { ratio: number; updatedAt: number } & (
   { spineIndex: number; spineCount?: number; page?: undefined } | { page: number; pageCount: number; spineIndex?: undefined }
@@ -100,6 +102,13 @@ export class ReadingState {
   private deleted: Record<string, number> = {};
   private external: Record<string, ReadingProgress> = {};
   private recent: string[] = [];
+  private renames: Record<string, string> = {};
+  private readonly renameListeners = new Set<(renames:ReadonlyMap<string,string>) => void>();
+
+  onEbookRename(listener:(renames:ReadonlyMap<string,string>) => void) {
+    this.renameListeners.add(listener);
+    return () => this.renameListeners.delete(listener);
+  }
   private listeners = new Set<(path: string, remote?: boolean) => void>();
 
   constructor(data: unknown, private storage: SerializedPluginData, private preferenceStorage = storage) {
@@ -115,7 +124,9 @@ export class ReadingState {
       ...paperStyle(prefs.paper,prefs.pdfDarkFilter === true),
       font:prefs.font === "sans" || prefs.font === "serif" ? prefs.font : "default",
       indent:prefs.indent === true,
-      margin:bounded(prefs.margin,8,40,16)
+      margin:bounded(prefs.margin,8,40,16),
+      ttsVoice: typeof prefs.ttsVoice === "string" && prefs.ttsVoice.trim() ? prefs.ttsVoice.trim() : "zh-CN-YunjianNeural",
+      ttsSpeed: bounded(prefs.ttsSpeed, 0.5, 2.0, 1)
     };
     const initial = mergeProgress(local);
     this.progress = initial.readingProgress ?? {};
@@ -124,11 +135,64 @@ export class ReadingState {
     if (Array.isArray(local.recentExternalPdfs)) {
       this.recent = [...new Set(local.recentExternalPdfs.filter((p:unknown):p is string=>typeof p==="string" && /\.(pdf|epub)$/i.test(p) && this.external[p]!==undefined))].slice(0,8);
     }
+    for (const [from, to] of Object.entries(record(local.ebookRenames))) {
+      if (typeof to === "string" && from !== to && /\.(pdf|epub)$/i.test(from) && /\.(pdf|epub)$/i.test(to)) {
+        this.renames[from] = to;
+      }
+    }
   }
 
   // No sync listeners or tombstones: these keys are absolute machine-local paths.
   get recentExternalPdfs():readonly string[] { return this.recent; }
   externalProgress(path:string):ReadingProgress | undefined { return this.external[path]; }
+
+  renamedSources(target: string): string[] {
+    return Object.entries(this.renames)
+      .filter(([, to]) => to === target)
+      .map(([from]) => from);
+  }
+
+  ebookRenameEntries(): Array<[string, string]> {
+    return Object.entries(this.renames);
+  }
+
+  async recordEbookRenames(renames: ReadonlyMap<string, string>): Promise<void> {
+    let changed = false;
+    const next = { ...this.renames };
+    for (const [from, to] of renames) {
+      if (!from || !to || from === to || !/\.(pdf|epub)$/i.test(from) || !/\.(pdf|epub)$/i.test(to)) continue;
+      // Collapse chained renames (A -> B, then B -> C becomes A -> C and B -> C).
+      delete next[to];
+      for (const [existingFrom, existingTo] of Object.entries(next)) {
+        if (existingTo === from && existingFrom !== to) {
+          next[existingFrom] = to;
+          changed = true;
+        }
+      }
+      if (next[from] !== to) {
+        next[from] = to;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    const previous = this.renames;
+    this.renames = next;
+    try { await this.storage.update({ ebookRenames: next }); }
+    catch (error) {
+      if (this.renames === next) this.renames = previous;
+      throw error;
+    }
+    const resolved = new Map(Object.entries(next).filter(([from,to]) => previous[from] !== to));
+    for (const listener of this.renameListeners) listener(resolved);
+  }
+
+  async clearEbookRename(from: string): Promise<void> {
+    if (!(from in this.renames)) return;
+    const next = { ...this.renames };
+    delete next[from];
+    this.renames = next;
+    await this.storage.update({ ebookRenames: Object.keys(this.renames).length ? this.renames : undefined });
+  }
 
   saveExternal(path:string, index:number, ratio:number, count:number):Promise<void> {
     const position=/\.epub$/i.test(path) ? {spineIndex:index,spineCount:count} : {page:index,pageCount:count};

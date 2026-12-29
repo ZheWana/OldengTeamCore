@@ -63,7 +63,7 @@ try {
   desktop.put(sample, '---\ntype: book\ncategory: 小说\n---\n');
   const entry = (bytes, mime) => ({ sha256: hash(bytes), size: bytes.length, mime, uploadedAt: new Date().toISOString(), uploadedBy: 'remote' });
   desktop.json('.team/assets-manifest.json', { version: 1, files: { [cover]: entry(png, 'image/png'), [pdfPath]: entry(pdf, 'application/pdf') }, retired: {} });
-  const { evaluate, send } = await desktop.start({ aiBridgeEnabled: false, gitUsername: 'Reader', lazyAttachments: true,
+  const { evaluate, send } = await desktop.start({ aiBridgeEnabled: false, gitUsername: 'Reader', authorDisplayMappings: {reader:'读者甲'}, lazyAttachments: true,
     attachmentStorageProvider: 'webdav', attachmentWebdavUrl: `${endpoint}/` });
   assert.equal(await desktop.version(), '1.15.1');
   const q = selector => `document.querySelector(${JSON.stringify(selector)})`;
@@ -169,6 +169,7 @@ try {
     const fm = await metadata(card);
     assert.equal(fm.cover, `[[${cover}]]`);
     assert.equal(fm.recommended_by, 'Reader');
+    assert.deepEqual(fm.authors, ['读者甲']);
     assert.deepEqual(fm.author, ['小明','甲']);
     assert.deepEqual(fm.category, ['地理','随笔']);
     assert.equal(fm.status, '在读');
@@ -249,11 +250,15 @@ try {
       await evaluate('app.workspace.leftSplit.collapse();app.workspace.rightSplit.collapse()');
       await send('Emulation.setDeviceMetricsOverride',{width:390,height:800,deviceScaleFactor:1,mobile:false});
       await wait(`innerWidth===390 && ${q('.tc-books-grid')}.clientWidth>=280`, 'usable narrow viewport');
+      // Open the compact controls so every target is measured, including hidden filters.
+      await click('.tc-books-filter-toggle');
+      await visible('.tc-books-tools select');
       const layout = await evaluate(`(()=>{const grid=${q('.tc-books-grid')};return {columns:getComputedStyle(grid).gridTemplateColumns,width:grid.clientWidth,scroll:grid.scrollWidth,targets:[...document.querySelectorAll('.team-core-bookshelf :is(button,a,label,select,input[type=search])')].map(b=>[b.ariaLabel??b.textContent,b.offsetWidth,b.offsetHeight])}})()`);
       report.data.narrow = layout;
       assert.equal(layout.columns.split(' ').length, 2, JSON.stringify(layout));
       assert.equal(layout.scroll, layout.width);
       assert.ok(layout.targets.every(([,w,h])=>w>=36 && h>=36), JSON.stringify(layout.targets));
+      await click('.tc-books-filter-toggle');
     } finally { await send('Emulation.clearDeviceMetricsOverride'); }
   });
   await run('create-public-article-and-open-book-card', async () => {
@@ -264,6 +269,7 @@ try {
     await click(`${form} .mod-cta`);
     await wait(`app.workspace.activeLeaf.view.file?.path==='${art}' && ${q('.workspace-leaf.mod-active .markdown-source-view')}?.getClientRects().length`, 'new article in editor');
     assert.ok(read(art).includes('book: "[[书库/《山海》]]"'));
+    assert.deepEqual(read(art).match(/^authors:.*$/gm),['authors: ["读者甲"]']);
     // Wait for the article to load, not just the initial empty editor container.
     await wait(`app.workspace.activeLeaf.view.editor?.getValue().includes('[[书库/《山海》]]')`, 'new article loaded');
     await evaluate(`new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(true))))`);

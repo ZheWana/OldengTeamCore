@@ -1,4 +1,5 @@
 import { FileSystemAdapter, TFile, TFolder, type App, type Editor } from "obsidian";
+import { currentAuthorName, isAuthorableFilePath, newNoteText, withDocumentAuthors } from "./file-authors";
 import { AGENTS_RULES_PATH, MANIFEST_PATH, DEFAULT_BRANCH, PRIVATE_FOLDER } from "./constants";
 import { ensureAgentsGuide, readTeamAgentsRules, writeTeamAgentsRules } from "./agents-guide";
 import { createDesktopHookChmod, ensureGitCliGuardHooks } from "./git-guard";
@@ -15,17 +16,21 @@ import { AttachmentCache } from "./attachment-cache";
 import { publicStoreId } from "./attachment-transfers";
 import type { DownloadProgress } from "./attachment-transfer-machine";
 import { privateFileStat, PrivateNotesSynchronizer, type PrivateSyncResult } from "./private-sync";
-import { hasPersonalReading, ledgerName, readingDocument } from "./reading-markdown";
+import { hasPersonalReading, ledgerName, readingDocument, rewriteEbookBinding } from "./reading-markdown";
 import { parseBookCard } from "./book-index";
 import type { AssetManifest, AssetManifestEntry, LocalChangeItem, LocalChangeSnapshot, LocalChangeStatus, Logger, PendingPublicMove, PrivateSyncState, PublicSyncTransaction, SyncProgress, SyncSnapshot, SyncState, TeamCoreSettings } from "./types";
 import { collectManifestAttachmentReferences, collectMarkdownReferences, createVaultAdapter, ensureAssetsExcluded, hashFromAssetPath, isAssetPath, isManagedPath, isPrivateAssetPath, isPrivatePath, isTrashPath, legacyHashFromAssetPath, listRemoteOverwriteFiles, normalizeVaultPath, pastedImageExtension, pastedImageTargetPath, planFastRemoteReset, pruneEmptyManagedFolders, repairMovedAttachmentLinks, rewriteAssetReferences, sha256VaultFile, type BinaryVault } from "./vault";
-import { applySharedPluginState as applySharedPluginStateToVault, isCommunityPluginStatePath, readCommunityPluginIds, readSharedPluginIds, readSharedPluginState, SHARED_PLUGIN_STATE_PATH, writeSharedPluginIds, writeSharedPluginState } from "./shared-plugins";
+import { applySharedPluginState as applySharedPluginStateToVault, isCommunityPluginStatePath, isPotentialPluginPath, readCommunityPluginIds, readSharedPluginIds, readSharedPluginState, SHARED_PLUGIN_STATE_PATH, writeSharedPluginIds, writeSharedPluginState } from "./shared-plugins";
 import { classifyPrivateLocalChange, classifyPublicFolderDeletionPaths, classifyPublicLocalChange, groupRemoteDeletionPaths, isPublicPluginConfigurationPath, mergePendingPublicMove, pushWithNonFastForwardRetry, runWithConcurrency, shouldCommitManagedChanges, shouldMaterializeRemoteAttachment, shouldNormalizeMovedAttachment, shouldProtectMismatchedLocalAttachment, shouldPublishPrivateDraftRename, shouldTrackPrivateSyncEvent, shouldTrackVaultEvent, takePendingPaths, type PublicFolderDeletionPaths, type RemoteDeletionDecision, type RemoteDeletionGroups, type RemoteReconciliationResult } from "./sync-policy";
 import { planPrivateDraftPublication, planPublicNotePrivatization, type MarkdownSnapshot, type PrivateDraftAttachmentPlan, type PrivateDraftPublicationPlan } from "./attachment-planner";
 import type { SyncCallbacks } from "./sync-callbacks";
 import { SyncAttachments, type AttachmentMaterializationOptions } from "./sync-attachments";
 import { SyncConflict } from "./sync-conflict";
 import { INVALID_CHECKPOINT, SyncMachine, SyncQueue, type CycleCommand, type PrivateCommand, type SyncCommand, type SyncOutcome } from "./sync-machine";
+import { VersionGateError } from "./version-policy";
+import { readSharedPluginDocument, writeSharedPluginManifestV2, serializeSharedPluginDocument, parseSharedPluginDocument } from "./shared-plugins";
+import { uniqueAssetRenames } from "./manifest";
+import { createEmptySharedPluginManifestV2, createSharedPluginObjectStore, publishPluginToManifestV2, syncSharedPluginsV2FromRemote, type SharedPluginManifestV2 } from "./shared-plugins-v2";
 
 export {
   classifyPrivateLocalChange,
@@ -116,6 +121,8 @@ export class SyncCoordinator {
   /** Exact public paths written by a Team Core Git transaction, not user edits. */
   private internalManagedWrites = new Set<string>();
   private internalDraftNoteMoves = new Set<string>();
+  private readonly materializedNotes = new Set<string>();
+  private readonly publicationRequests = new WeakMap<TFile, {target:string; authors:string[]; done?:Promise<void>}>();
   private fileMoveRevisions = new WeakMap<TFile, number>();
   private pendingDraftPublications = new Map<symbol, { file: TFile; originalPath: string }>();
   private pendingNotePrivatizations = new Map<symbol, { file: TFile; originalPath: string; edited: boolean }>();
@@ -336,7 +343,16 @@ export class SyncCoordinator {
   }
 
   private createVault(): BinaryVault {
-    return createVaultAdapter(this.app.vault.adapter);
+    const vault = createVaultAdapter(this.app.vault.adapter);
+    // Obsidian may deliver adapter events after the transaction has settled.
+    // Keep provenance until the matching create/delete, not a timer.
+    const mark = (path:string) => {
+      if (path.endsWith('.md') && isAuthorableFilePath(path)) this.materializedNotes.add(normalizeVaultPath(path));
+    };
+    return {...vault,
+      write: (path, bytes) => { mark(path); return vault.write(path, bytes); },
+      rename: (from, to) => { mark(to); return vault.rename(from, to); }
+    };
   }
 
   private createRepository(vault: BinaryVault = this.createVault(), settings: TeamCoreSettings = this.settings(), sharedPluginIds: readonly string[] = this.sharedPluginIds): GitRepository {
@@ -393,7 +409,7 @@ export class SyncCoordinator {
         if (shouldYield() || this.hasPublicCheckpoint()) return undefined;
         const vault = this.createVault();
         this.sharedPluginIds = await readSharedPluginIds(vault, this.app.vault.configDir);
-        if (shouldYield()) return undefined;
+        if (!this.sharedPluginIds.length || shouldYield() || !await this.legacyPublisher()) return undefined;
         const git = this.createRepository(vault);
         if (!(await git.exists())) return { detected: false, hasChanges: false };
 
@@ -441,6 +457,31 @@ export class SyncCoordinator {
     for (const move of this.pendingNotePrivatizations.values()) if (move.file === file) move.edited = true;
   }
 
+  markFileCreated(file:TFile, readingWrite = false): void {
+    const path = normalizeVaultPath(file.path);
+    const internal = this.materializedNotes.delete(path);
+    if (!internal && isAuthorableFilePath(path) && !this.machine.run && !this.stopped && !this.hasPublicCheckpoint()
+        && !this.internalManagedWrites.has(path) && !this.internalMarkdownWrites.has(path)) {
+      const author = currentAuthorName(this.settings());
+      if (author) void this.runExclusive(async () => {
+        const current = () => !this.stopped && !this.hasPublicCheckpoint() && !this.materializedNotes.has(path)
+          && file.path === path && this.app.vault.getAbstractFileByPath(path) === file && currentAuthorName(this.settings()) === author;
+        if (!current()) return;
+        const vault = this.createVault();
+        const git = this.createRepository(vault);
+        if (await git.exists() && !await git.isNewWorktreeNote(path)) return;
+        const before = new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(await vault.read(path));
+        const after = newNoteText(path,before,author);
+        if (before === after || !current()) return;
+        await this.app.vault.process(file, text => {
+          if (!current() || (text !== before && text !== before.replace(/^\uFEFF/,''))) throw new Error('笔记已变化，已保留原文');
+          return after;
+        });
+      }).catch((error: unknown) => this.logger.warn("未自动填写新笔记作者", { path, error }));
+    }
+    this.markFileChanged(file,readingWrite);
+  }
+
   markFileChanged(file: TFile, readingWrite = false): void {
     const path = normalizeVaultPath(file.path);
     if (this.internalManagedWrites.delete(path)) return;
@@ -468,7 +509,7 @@ export class SyncCoordinator {
       return;
     }
     if (isCommunityPluginStatePath(path, this.app.vault.configDir)) {
-      if (this.internalCommunityPluginWriteDepth > 0) return;
+      if (this.internalCommunityPluginWriteDepth > 0 || !this.sharedPluginIds.length) return;
       this.stagePublicEvent(SHARED_PLUGIN_STATE_PATH);
       return;
     }
@@ -512,6 +553,7 @@ export class SyncCoordinator {
 
   markFileDeleted(file: TFile): void {
     const path = normalizeVaultPath(file.path);
+    this.materializedNotes.delete(path);
     this.attachments.transfers.changed(path);
     if (this.internalManagedWrites.delete(path)) return;
     // In on-demand (lazyAttachments) mode, local assets/ is a disposable cache.
@@ -622,9 +664,24 @@ export class SyncCoordinator {
     void this.callbacks.onPendingPublicMoves?.(next);
   }
 
+  async publishFromBridge(file:TFile, target:string, authors:string[]):Promise<void> {
+    this.assertPublicReady();
+    if (this.publicTarget || this.publicationRequests.has(file)) throw new Error('正在同步或发布，请稍后重试');
+    const request:{target:string;authors:string[];done?:Promise<void>} = {target,authors};
+    this.publicationRequests.set(file,request);
+    try {
+      await this.app.fileManager.renameFile(file,target);
+      if (!request.done) throw new Error('未收到草稿发布事件，请检查笔记位置');
+      await request.done;
+      if (file.path !== target) throw new Error('草稿位置已变化，请核对发布结果');
+    } finally { this.publicationRequests.delete(file); }
+  }
+
   markFileRenamed(file: TFile, oldPath: string): void {
     const previous = normalizeVaultPath(oldPath);
     const current = normalizeVaultPath(file.path);
+    this.materializedNotes.delete(previous);
+    const internalDestination = this.materializedNotes.delete(current);
     if (this.internalManagedWrites.has(previous) || this.internalManagedWrites.has(current)) {
       this.internalManagedWrites.delete(previous);
       this.internalManagedWrites.delete(current);
@@ -644,6 +701,9 @@ export class SyncCoordinator {
     }
     this.attachments.transfers.changed(previous);
     this.attachments.transfers.changed(current);
+    if (/\.(epub|pdf)$/i.test(previous) && /\.(epub|pdf)$/i.test(current)) {
+      void this.callbacks.reading?.recordEbookRenames(new Map([[previous,current]])).catch(error => this.logger.warn("未能保存阅读记录改名映射", error));
+    }
     if (isPrivatePath(previous) && isPrivatePath(current)) {
       if (!shouldTrackPrivateSyncEvent(this.settings())) return;
       this.queuePrivatePaths([this.privateRelativePath(previous), this.privateRelativePath(current)]);
@@ -651,9 +711,14 @@ export class SyncCoordinator {
       return;
     }
     if (shouldPublishPrivateDraftRename(previous, current, file.extension, this.app.vault.configDir, this.sharedPluginIds)) {
+      const request = this.publicationRequests.get(file);
+      const author = this.machine.run || this.stopped || this.hasPublicCheckpoint() || internalDestination ? "" : currentAuthorName(this.settings());
+      const explicit = request?.target === current ? request.authors : undefined;
       const token = Symbol(current);
       this.pendingDraftPublications.set(token, { file, originalPath: previous });
-      this.publicStagePersistence = this.runExclusive(() => this.runCommand("publish-note", () => this.publishPrivateDraft(file, previous, moveRevision)))
+      const publication = this.runExclusive(() => this.runCommand("publish-note", () => this.publishPrivateDraft(file, previous, moveRevision, author, explicit)));
+      if (request?.target === current) request.done = publication;
+      this.publicStagePersistence = publication
         .catch((error) => {
           const message = error instanceof Error ? error.message : String(error);
           this.callbacks.onNotice(`私人草稿发布失败：${message}`);
@@ -857,12 +922,123 @@ export class SyncCoordinator {
     await this.runExclusive(async () => {
       this.assertPublicReady();
       const vault = this.createVault();
+      if ((await readSharedPluginDocument(vault))?.version === 2) throw new Error("请通过公共插件管理发布快照");
       await writeSharedPluginIds(vault, this.app.vault.configDir, ids);
       this.sharedPluginIds = await readSharedPluginIds(vault, this.app.vault.configDir);
       await this.inspectPublicState();
       // This is Team Core's own write; don't depend on a later Vault modify event.
       if (this.machine.canInspect) this.stagePublicEvent(".gitignore");
     });
+  }
+
+  migrateNoteAuthors(service: import("./file-authors").FileAuthorService) {
+    return this.runExclusive(async () => {
+      this.assertPublicReady();
+      const git = this.createRepository();
+      const base = await git.headOid();
+      if (!base || await git.hasUncommittedChanges() || await git.hasUnpublishedCommits() || (await git.assessPullFirstStash()).remoteChanged) {
+        throw new Error("请先同步公共笔记，确保没有未提交或未发布的改动，再迁移作者");
+      }
+      service.invalidate();
+      const verified = new Map<string,string | undefined>();
+      const result = await service.migrateDocuments(this.app.vault.getMarkdownFiles().map(file => file.path), (path,text) => verified.set(path,text));
+      if (await git.commitAuthorMigration(base,verified)) this.unpublishedCommits = true;
+      return result;
+    });
+  }
+
+  async canPublishSharedPlugins(): Promise<boolean> {
+    try { await assertRemoteAdminPermission(this.settings(), "发布公共插件", undefined, true); return true; }
+    catch { return false; }
+  }
+
+  private legacyRole?: { url: string; user: string; until: number; allowed: boolean };
+  private async legacyPublisher(refresh = false): Promise<boolean> {
+    const {gitUrl:url,gitUsername:user} = this.settings();
+    const cached = this.legacyRole;
+    if (!refresh && cached?.url === url && cached.user === user && cached.until > Date.now()) return cached.allowed;
+    const allowed = await this.canPublishSharedPlugins();
+    this.legacyRole = {url,user,allowed,until:Date.now()+60_000};
+    return allowed;
+  }
+
+  private editPluginCatalog(action: "migrate" | "publish" | "remove", id?: string, options?: { enabled: boolean; forceConfigOverride: boolean }) {
+    return this.runExclusive(async () => {
+      this.assertPublicReady();
+      const settings = { ...this.settings() }, vault = this.createVault(), dir = this.app.vault.configDir;
+      await assertRemoteAdminPermission(settings, "管理公共插件", undefined, true);
+      const original = await readSharedPluginDocument(vault);
+      const legacy = await readSharedPluginIds(vault, dir);
+      if (action !== "migrate" && legacy.length) throw new Error("请先迁移现有公共插件");
+      const enabled = original?.version === 1 ? original.enabled : await readCommunityPluginIds(vault, dir);
+      let manifest = original?.version === 2 ? original : createEmptySharedPluginManifestV2();
+      const published = action === "migrate" ? legacy : action === "publish" && id ? [id] : [];
+      if (action === "remove") {
+        if (!id || !manifest.plugins[id]) throw new Error("未找到已发布的插件");
+        manifest = { ...manifest, plugins: { ...manifest.plugins } };
+        delete manifest.plugins[id];
+      } else {
+        const store = createSharedPluginObjectStore(settings, this.logger);
+        if (!published.length) throw new Error("没有可发布的公共插件");
+        for (const plugin of published) manifest = await publishPluginToManifestV2(vault, dir, manifest, plugin, store, {
+          enabled: options?.enabled ?? enabled.includes(plugin), forceConfigOverride: options?.forceConfigOverride ?? false,
+          updatedBy: settings.gitUsername
+        });
+      }
+      if (settings.gitUrl !== this.settings().gitUrl || settings.gitUsername !== this.settings().gitUsername ||
+        JSON.stringify(original) !== JSON.stringify(await readSharedPluginDocument(vault)) ||
+        JSON.stringify(legacy) !== JSON.stringify(await readSharedPluginIds(vault, dir))) throw new Error("发布期间团队配置已变更，请重试");
+      const git = this.createRepository(vault, settings, []);
+      await writeSharedPluginManifestV2(vault, manifest);
+      this.sharedPluginIds = [];
+      await writeSharedPluginIds(vault, dir, []);
+      if (await git.exists()) {
+        await git.untrackLegacySharedPlugins();
+        await git.stageManagedEventPath(".gitignore");
+        await git.stageManagedEventPath(SHARED_PLUGIN_STATE_PATH);
+      }
+      this.markManagedPathChanged(SHARED_PLUGIN_STATE_PATH);
+      this.markManagedPathChanged(".gitignore");
+      if (published.length) {
+        const applied = {...this.callbacks.getSharedPluginsApplied?.()};
+        for (const plugin of published) {
+          const {bundleSha256,configRevision} = manifest.plugins[plugin];
+          applied[plugin] = {bundleSha256,configRevision};
+        }
+        await this.callbacks.onSharedPluginsApplied?.(applied);
+      }
+      return { migrated: legacy };
+    });
+  }
+
+  migrateSharedPluginsToV2() { return this.editPluginCatalog("migrate"); }
+  publishSharedPluginV2(id: string, options: { enabled: boolean; forceConfigOverride: boolean }) { return this.editPluginCatalog("publish", id, options); }
+  removeSharedPluginV2(id: string) { return this.editPluginCatalog("remove", id); }
+
+  syncSharedPluginsV2Now(forcePluginId?: string) {
+    return this.runExclusive(async () => {
+      this.assertPublicReady();
+      const vault = this.createVault(), doc = await readSharedPluginDocument(vault);
+      if (doc?.version !== 2 || (forcePluginId && !doc.plugins[forcePluginId])) throw new Error("未找到已发布的公共插件");
+      const result = await this.pullPluginCatalog(vault, doc, forcePluginId);
+      if (result.changed) this.callbacks.onRestartRequired();
+      return result;
+    });
+  }
+
+  private async pullPluginCatalog(vault: BinaryVault, doc: SharedPluginManifestV2, forcePluginId?: string) {
+    const remote = await this.createRepository(vault).publishedCatalog();
+    if (!remote || serializeSharedPluginDocument(parseSharedPluginDocument(remote)) !== serializeSharedPluginDocument(doc)) throw new Error("请先同步已发布的公共插件清单");
+    const applied = this.callbacks.getSharedPluginsApplied?.() ?? {};
+    this.internalCommunityPluginWriteDepth++;
+    try {
+      const result = await syncSharedPluginsV2FromRemote(vault, this.app.vault.configDir, doc,
+        createSharedPluginObjectStore(this.settings(), this.logger), applied, { forcePluginId,
+          checkpoint: async snapshot => { await this.callbacks.onSharedPluginsApplied?.(snapshot); }
+        });
+      if (JSON.stringify(this.callbacks.getSharedPluginsApplied?.()) !== JSON.stringify(result.nextApplied)) await this.callbacks.onSharedPluginsApplied?.(result.nextApplied);
+      return result;
+    } finally { this.internalCommunityPluginWriteDepth--; }
   }
 
   private scheduleSync(): void {
@@ -1373,6 +1549,7 @@ export class SyncCoordinator {
       if (this.hasPublicCheckpoint()) return false;
       const vault = this.createVault();
       this.sharedPluginIds = await readSharedPluginIds(vault, this.app.vault.configDir);
+      if (!this.sharedPluginIds.length || !this.legacyRole?.allowed || this.legacyRole.url !== this.settings().gitUrl || this.legacyRole.user !== this.settings().gitUsername) return false;
       const git = this.createRepository(vault);
       if (!(await git.exists())) return false;
       const staged = await git.stageSharedPluginWorktreeChanges();
@@ -1563,7 +1740,7 @@ export class SyncCoordinator {
     this.startProgress("应用远端配置", 2, "config");
     this.sharedPluginIds = await readSharedPluginIds(vault, this.app.vault.configDir);
     this.advanceProgress("公共插件白名单");
-    const enabledStateChanged = await this.applySharedPluginState(vault);
+    const enabledStateChanged = await this.applySharedPluginState(vault, true);
     this.advanceProgress("公共插件启用状态");
     const sharedPluginChanged = this.sharedPluginIds.length > 0
       || this.recordSharedPluginChange(previousSharedPluginIds, this.sharedPluginIds, enabledStateChanged);
@@ -1813,7 +1990,11 @@ export class SyncCoordinator {
         return result;
       });
     } catch (error) {
-      if (!this.isOffline(error)) this.callbacks.onNotice(`Oldeng Team Core 同步失败：${this.failure(error).message}`);
+      if (error instanceof VersionGateError) {
+        this.callbacks.onVersionUpgradeRequired?.(error.policy, error.message);
+      } else if (!this.isOffline(error)) {
+        this.callbacks.onNotice(`Oldeng Team Core 同步失败：${this.failure(error).message}`);
+      }
       return this.failure(error);
     } finally {
       if (this.debounceTimer === undefined) this.armAutomaticSyncTimer();
@@ -1861,7 +2042,8 @@ export class SyncCoordinator {
       // A shared community plugin can update its own config directly and
       // bypass Obsidian's Vault events. Reconcile only its whitelisted folder
       // at the normal sync boundary; this is intentionally not a vault scan.
-      const directSharedPluginChanges = await git.stageSharedPluginWorktreeChanges();
+      const legacyPublisher = this.sharedPluginIds.length > 0 && await this.legacyPublisher(true);
+      const directSharedPluginChanges = legacyPublisher ? await git.stageSharedPluginWorktreeChanges() : [];
       if (directSharedPluginChanges.length) {
         this.logger.debug("Staged direct shared-plugin configuration changes", {
           syncRunId,
@@ -1873,6 +2055,7 @@ export class SyncCoordinator {
       this.machine.advance(syncRunId, "pulling");
       this.startProgress("拉取远端更改", 1, "pull");
       let fetchedHead = await git.refreshRemote();
+      if (await git.preparePluginTransition(fetchedHead)) this.hasPublicStagedChanges = await git.hasStagedPublicChanges();
       this.advanceProgress();
       const earlyRemote = await this.pullRemoteBeforeLocalConfirmation(git, vault, syncRunId);
       if (earlyRemote.conflicts.length) {
@@ -1883,7 +2066,7 @@ export class SyncCoordinator {
       // Only derive shared enablement after the fetched team state has been
       // applied locally. Doing this before fetch turns a stale device's local
       // plugin list into a false outgoing team configuration change.
-      const sharedPluginStateChanged = await this.syncSharedPluginStateBeforeCommit(vault);
+      const sharedPluginStateChanged = legacyPublisher && await this.syncSharedPluginStateBeforeCommit(vault);
       if (sharedPluginStateChanged) await git.stageManagedEventPath(SHARED_PLUGIN_STATE_PATH);
       await git.ensureAgentsGuide();
       if (this.pendingDraftPublications.size || this.pendingNotePrivatizations.size) {
@@ -1894,6 +2077,9 @@ export class SyncCoordinator {
       const reviewedMoves = this.settings().pendingPublicMoves;
       const movedSourcePaths = new Set(pendingMoves.map((move) => normalizeVaultPath(move.from)));
       const stagedPublicChanges = await git.listPublicStagedChanges(true);
+      if (!legacyPublisher && stagedPublicChanges.some(change => change.path === SHARED_PLUGIN_STATE_PATH || isPotentialPluginPath(change.path, this.app.vault.configDir))) {
+        await assertRemoteAdminPermission(settings, "发布公共插件", undefined, true);
+      }
       this.hasPublicStagedChanges = stagedPublicChanges.length > 0;
       const deletedManagedPaths = stagedPublicChanges
         .filter((change) => change.status === "deleted")
@@ -2052,6 +2238,8 @@ export class SyncCoordinator {
       }
       this.machine.advance(syncRunId, "finalizing");
       this.assertPublicTarget(settings);
+      const catalog = await readSharedPluginDocument(vault);
+      if (catalog?.version === 2 && (await this.pullPluginCatalog(vault, catalog)).changed) this.restartRequiredAfterSync = true;
       await this.attachments.collectExpiredAttachmentRetention(vault, async () => {
         const head = await git.headOid();
         return !!head && (await git.remoteInfo()).heads[DEFAULT_BRANCH] === head && !this.hasPublicStagedChanges;
@@ -2116,6 +2304,7 @@ export class SyncCoordinator {
   }
 
   private async reconcileAttachments(before: AssetManifest, after: AssetManifest): Promise<void> {
+    if (before !== after && this.callbacks.reading) await this.callbacks.reading.recordEbookRenames(uniqueAssetRenames(before,after));
     if (!this.settings().lazyAttachments) return this.materializeRemoteAttachments(before, after, { deferRetryableFailures: true });
     this.attachments.pruneRemoteAttachmentIssues(after);
     const active = this.app.workspace.getActiveFile();
@@ -2141,6 +2330,7 @@ export class SyncCoordinator {
     const settings = this.settings();
     if (!settings.privateSyncEnabled) throw new Error("私人同步授权已变化");
     this.startProgress("同步私人笔记", 1, "private");
+    await this.callbacks.reading?.markdown?.reconcileRenames();
     await this.callbacks.reading?.markdown?.settled();
     await this.flushPrivateStatePersistence();
     const pendingForRun = takePendingPaths(this.privatePendingPaths);
@@ -2257,6 +2447,7 @@ export class SyncCoordinator {
   }
 
   private async syncSharedPluginStateBeforeCommit(vault: BinaryVault): Promise<boolean> {
+    if ((await readSharedPluginDocument(vault))?.version === 2) return false;
     const enabled = (await readCommunityPluginIds(vault, this.app.vault.configDir)).filter((id) => this.sharedPluginIds.includes(id));
     const before = await vault.read(SHARED_PLUGIN_STATE_PATH).catch(() => undefined);
     await writeSharedPluginState(vault, enabled);
@@ -2267,7 +2458,9 @@ export class SyncCoordinator {
     return !left.every((value, index) => value === right[index]);
   }
 
-  private async applySharedPluginState(vault: BinaryVault): Promise<boolean> {
+  private async applySharedPluginState(vault: BinaryVault, published = false): Promise<boolean> {
+    const doc = await readSharedPluginDocument(vault);
+    if (doc?.version === 2) return published && (await this.pullPluginCatalog(vault, doc)).changed;
     const state = await readSharedPluginState(vault);
     if (state === undefined) {
       await this.ensureSharedPluginState(vault);
@@ -2407,7 +2600,7 @@ export class SyncCoordinator {
     if (!this.isStableNoteMove(file, expectedPath, revision)) throw new Error("笔记在附件迁移期间再次移动，旧迁移任务已取消");
   }
 
-  private async publishPrivateDraft(file: TFile, originalPath: string, moveRevision: number): Promise<void> {
+  private async publishPrivateDraft(file: TFile, originalPath: string, moveRevision: number, author:string, explicit?:string[]): Promise<void> {
     const currentPath = normalizeVaultPath(file.path);
     if (isPrivatePath(currentPath) || file.extension !== "md") return;
     const currentFile = this.app.vault.getAbstractFileByPath(currentPath);
@@ -2444,6 +2637,9 @@ export class SyncCoordinator {
         const store = this.callbacks.reading?.markdown;
         if (!store) throw new Error("无法安全保留私人阅读记录，已停止发布");
         plan.markdown = await store.publish(currentPath,plan.markdown,originalPath);
+      }
+      if (isAuthorableFilePath(currentPath)) {
+        plan.markdown = explicit?.length ? withDocumentAuthors(plan.markdown,explicit) : newNoteText(currentPath,plan.markdown,author);
       }
       this.assertStableNoteMove(file, currentPath, moveRevision);
       const materialized = new Set<string>();
@@ -2823,6 +3019,17 @@ export class SyncCoordinator {
 
   private async rewriteLinksForRenames(renames: ReadonlyMap<string, string>): Promise<boolean> {
     if (!renames.size) return false;
+    // Normalization already moved the source; only infer a missing short link when unique.
+    const byName = new Map<string,string | undefined>();
+    for (const old of renames.keys()) {
+      const name = old.slice(old.lastIndexOf("/")+1);
+      byName.set(name, byName.has(name) ? undefined : old);
+    }
+    for (const {path} of this.app.vault.getFiles()) byName.delete(path.slice(path.lastIndexOf("/")+1));
+    const resolveShort = (target:string, source:string) => {
+      if (/[\\/]/.test(target)) return;
+      return this.app.metadataCache?.getFirstLinkpathDest?.(target,source)?.path ?? byName.get(target);
+    };
     const git = this.createRepository();
     const markdownFiles = this.app.vault.getMarkdownFiles().filter(file => isManagedPath(file.path, this.app.vault.configDir, this.sharedPluginIds));
     this.startProgress("更新附件链接", markdownFiles.length, "links");
@@ -2832,8 +3039,8 @@ export class SyncCoordinator {
       if (!isManagedPath(source, this.app.vault.configDir, this.sharedPluginIds)) continue;
       const original = await this.app.vault.read(file);
       if (file.path !== source) continue;
-      let updated = original;
-      for (const [oldPath, newPath] of renames) updated = rewriteAssetReferences(updated, file.path, oldPath, newPath);
+      let updated = rewriteEbookBinding(original,source,renames,resolveShort);
+      for (const [oldPath, newPath] of renames) updated = rewriteAssetReferences(updated, source, oldPath, newPath,source,resolveShort);
       if (updated !== original) {
         const path = normalizeVaultPath(file.path);
         this.internalMarkdownWrites.add(path);
@@ -2851,6 +3058,8 @@ export class SyncCoordinator {
       }
       this.advanceProgress(file.path);
     }
+    // Track renamed non-hashed ebooks in local-state only (never write private notes during public sync).
+    await this.callbacks.reading?.recordEbookRenames(renames);
     return changed;
   }
 
@@ -2948,6 +3157,7 @@ export class SyncCoordinator {
   }
 
   private isOffline(error: unknown): boolean {
+    if (error instanceof VersionGateError) return false;
     const message = error instanceof Error ? error.message : String(error);
     return /network|offline|fetch|timeout|timed out|failed to fetch|socket hang up|net::ERR_|ECONN|ENOTFOUND|ETIMEDOUT|EPIPE|EAI_AGAIN/i.test(message);
   }

@@ -55,7 +55,13 @@ const boardHeader = /^\uFEFF?---\n((?:[^\n]*\n)*?)---[ \t]*(?:\n|$)/;
  * fenced code must not swallow cards that follow them. */
 export function kanbanFooter(text: string) {
   let at = -1;
-  for (const match of text.matchAll(/^%% kanban:settings[ \t]*\r?$/gm)) at = match.index;
+  let fence = "";
+  for (const match of text.matchAll(/^(?:%% kanban:settings[ \t]*\r?$| {0,3}(`{3,}|~{3,})([^\n]*))/gm)) {
+    if (!fence) {
+      if (match[1]) fence = match[1];
+      else at = match.index;
+    } else if (match[1]?.startsWith(fence) && !match[2].trim()) fence = "";
+  }
   const empty = { body: text, fields: {} as Record<string, unknown>, invalid: false };
   if (at < 0) return empty;
   const tail = text.slice(at + KANBAN_SETTINGS_START.length);

@@ -2,10 +2,12 @@ import { describe,expect,it,vi } from "vitest";
 import { parseYaml, type App } from "obsidian";
 import * as obsidian from "obsidian";
 import { ReadingState } from "../src/reading-state";
+import { syncInboxRoute } from "../src/inbox-routing";
+import { uniqueAssetRenames, createEmptyManifest } from "../src/manifest";
 import { ReadingStore } from "../src/reading-store";
 import { SerializedPluginData } from "../src/persistence";
 import { emptyLedger,ledgerDocument,ledgerPath,hasPersonalReading, latestPosition, mergeReading, readingDocument, readingOnlyChange } from "../src/reading-markdown";
-import { boardOpenMode, layoutOnlyChange, mergeBoard, setBoardLayout, setBoardOpenMode } from "../src/kanban-settings";
+import { boardInbox, setBoardInbox, boardOpenMode, layoutOnlyChange, mergeBoard, setBoardLayout, setBoardOpenMode } from "../src/kanban-settings";
 import { isKanbanBoardFrontmatter, parseKanbanMarkdown, serializeKanbanMarkdown } from "../src/kanban-parser";
 
 const card="私人笔记/书库/我的书.md",ebook="私人笔记/assets/book.epub";
@@ -40,6 +42,74 @@ function fixture(resolve: (target:string)=>{path:string}|null=()=>null) {
 }
 
 describe("Markdown reading records",()=>{
+  it('keeps a local note override and pauses competing boards until explicit selection succeeds',async()=>{
+    const {files,app}=fixture(),a='私人笔记/A.md',b='私人笔记/B.md';
+    const route=(updatedAt:number)=>setBoardInbox('---\nkanban-plugin: board\n---\n## Inbox\n',{section:'Inbox',feedback:'',updatedAt});
+    files.set(b,route(9999));files.set(a,route(1));
+    const target={inboxTargetNotePath:card,inboxTargetSection:'My heading',inboxFeedbackSection:''};
+    expect(await syncInboxRoute(app,target)).toBe(false);
+    expect(target.inboxTargetNotePath).toBe(card);
+    const auto={...target,inboxTargetNotePath:''};
+    await expect(syncInboxRoute(app,auto)).rejects.toThrow(/A\.md.*B\.md/);
+    const write=app.vault.process.bind(app.vault);
+    const spy=vi.spyOn(app.vault,'process').mockImplementation(async(f,fn)=>{if(f.path===b)throw Error('denied');return write(f,fn);});
+    await expect(syncInboxRoute(app,{...target,inboxTargetNotePath:a},true)).rejects.toThrow('denied');
+    await expect(syncInboxRoute(app,auto)).rejects.toThrow(/暂停/);
+    spy.mockRestore();
+    await syncInboxRoute(app,{...target,inboxTargetNotePath:a},true);
+    expect(boardInbox(files.get(b)!)).toBeUndefined();
+    expect(await syncInboxRoute(app,auto)).toBe(true);expect(auto.inboxTargetNotePath).toBe(a);
+  });
+  it('discovers the inbox route on a second device after a move, preserving other board keys',async()=>{
+    const {files,app}=fixture();
+    const path='私人笔记/board.md', moved='私人笔记/other.md';
+    const settings={inboxTargetNotePath:path,inboxTargetSection:'待办',inboxFeedbackSection:'反馈'};
+    files.set(path,'---\nkanban-plugin: board\n---\n## 待办\n\n%% kanban:settings\n```\n{"theme":"test"}\n```\n%%\n');
+    expect(await syncInboxRoute(app,settings)).toBe(true);
+    const content=files.get(path)!;
+    expect(content).toContain('"theme":"test"');
+    files.set(moved,content);files.delete(path);
+    const fresh={inboxTargetNotePath:'',inboxTargetSection:'',inboxFeedbackSection:''};
+    expect(await syncInboxRoute(app,fresh)).toBe(true);
+    expect(fresh).toEqual({...settings,inboxTargetNotePath:moved});
+    expect(files.get(moved)).toEqual(content);
+  });
+
+  it('moves ledger rows after a unique remote rename, deferring lazy downloads and ignoring ambiguous copies',async()=>{
+    const {files,start}=fixture();
+    const a='assets/plain.pdf',b='assets/moved.pdf';
+    const before=createEmptyManifest(),after=createEmptyManifest();
+    const entry={sha256:'a'.repeat(64),size:100,mime:'application/pdf',uploadedAt:new Date().toISOString(),uploadedBy:'alice'};
+    before.files[a]=entry;after.files[b]=entry;
+    const state=start();
+    await state.savePdf(a,3,.3,10,'');
+    await state.recordEbookRenames(uniqueAssetRenames(before,after));
+    await state.markdown!.reconcileRenames();
+    expect(state.get(b)?.page).toBe(3);
+    expect(state.ebookRenameEntries()).toEqual([[a,b]]);
+    files.set(b,'pdf');
+    await state.markdown!.reconcileRenames();
+    expect(start().get(b)?.page).toBe(3);
+    expect(start().get(a)).toBeUndefined();
+    after.files['assets/copy.pdf']=entry;
+    expect(uniqueAssetRenames(before,after).size).toBe(0);
+  });
+  it('recovers the missing old key on card reopen even without a device rename record',async()=>{
+    const {files,start}=fixture();
+    const old='assets/old.pdf',next='assets/new.pdf';
+    files.set(card,note.replace(ebook,old));
+    await start().markdown!.save(old,card,{page:4,pageCount:12,ratio:.3,updatedAt:87},6);
+    files.set(card,note.replace(ebook,next));
+    files.set(next,'pdf');
+    const cold=start();
+    expect(cold.ebookRenameEntries()).toEqual([]);
+    await cold.markdown!.migrate(next,card);
+    await cold.markdown!.migrate(next,card);
+    const reopened=start();
+    expect(reopened.get(old)).toBeUndefined();
+    expect(reopened.get(next)?.page).toBe(4);
+    expect(reopened.markdown!.minutes(next)).toBe(6);
+  });
   it('waits for resolution before retiring two ambiguous short links on cold startup',async()=>{
     const {files,start,app}=fixture();let resolved=false;
     const other='私人笔记/书库/乙.md',target='私人笔记/乙/book.epub';

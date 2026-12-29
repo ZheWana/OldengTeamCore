@@ -1,5 +1,6 @@
 import { AGENTS_GUIDE_PATH, PRIVATE_PREFIX, TRASH_PREFIX } from "./constants";
 import { normalizeVaultPath, type BinaryVault } from "./vault";
+import { isSharedPluginManifestV2Content, parseSharedPluginManifestV2, serializeSharedPluginManifestV2, type SharedPluginManifestV2 } from "./shared-plugins-v2";
 
 export const SHARED_PLUGINS_START = "# >>> Oldeng Team Core shared plugins";
 export const SHARED_PLUGINS_END = "# <<< Oldeng Team Core shared plugins";
@@ -25,7 +26,7 @@ function pluginPrefix(configDir: string): string {
 }
 
 export function isSafeSharedPluginId(value: string): boolean {
-  return value.length > 0 && value.length <= 100 && value !== "." && value !== ".." && PLUGIN_ID_PATTERN.test(value);
+  return value.length > 0 && value.length <= 100 && !value.endsWith(".") && !/^team-core$/i.test(value) && !(value in Object.prototype) && PLUGIN_ID_PATTERN.test(value);
 }
 
 export function normalizeSharedPluginIds(ids: readonly string[]): string[] {
@@ -146,12 +147,42 @@ export async function readCommunityPluginIds(vault: BinaryVault, configDir: stri
   return parsePluginIdArray(value, "Obsidian 公共插件启用列表");
 }
 
+export type SharedPluginDocument =
+  | { version: 1; enabled: string[] }
+  | SharedPluginManifestV2;
+
+export function parseSharedPluginDocument(content: string): SharedPluginDocument {
+  if (isSharedPluginManifestV2Content(content)) {
+    return parseSharedPluginManifestV2(content);
+  }
+  return { version: 1, enabled: parseSharedPluginState(content) };
+}
+
+export function serializeSharedPluginDocument(doc: SharedPluginDocument): string {
+  return doc.version === 2 ? serializeSharedPluginManifestV2(doc) : serializeSharedPluginState(doc.enabled);
+}
+
+export async function readSharedPluginDocument(vault: BinaryVault): Promise<SharedPluginDocument | undefined> {
+  if (!(await vault.exists(SHARED_PLUGIN_STATE_PATH))) return undefined;
+  return parseSharedPluginDocument(new TextDecoder().decode(await vault.read(SHARED_PLUGIN_STATE_PATH)));
+}
+
+export async function writeSharedPluginManifestV2(vault: BinaryVault, manifest: SharedPluginManifestV2): Promise<void> {
+  const next = serializeSharedPluginManifestV2(manifest);
+  const encoded = new TextEncoder().encode(next);
+  await vault.mkdir(".team");
+  await vault.write(SHARED_PLUGIN_STATE_PATH, encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength));
+}
+
 export async function readSharedPluginState(vault: BinaryVault): Promise<string[] | undefined> {
   if (!(await vault.exists(SHARED_PLUGIN_STATE_PATH))) return undefined;
-  return parseSharedPluginState(new TextDecoder().decode(await vault.read(SHARED_PLUGIN_STATE_PATH)));
+  const content = new TextDecoder().decode(await vault.read(SHARED_PLUGIN_STATE_PATH));
+  if (isSharedPluginManifestV2Content(content)) return undefined;
+  return parseSharedPluginState(content);
 }
 
 export async function writeSharedPluginState(vault: BinaryVault, ids: readonly string[]): Promise<void> {
+  if ((await readSharedPluginDocument(vault))?.version === 2) throw new Error("不能使用旧版启用列表覆盖公共插件清单");
   const next = serializeSharedPluginState(ids);
   const current = await readSharedPluginState(vault);
   if (current && serializeSharedPluginState(current) === next) return;
@@ -197,6 +228,7 @@ export function updateSharedPluginsInGitignore(content: string, configDir: strin
 }
 
 export async function readSharedPluginIds(vault: BinaryVault, configDir: string): Promise<string[]> {
+  if (await vault.exists(SHARED_PLUGIN_STATE_PATH) && isSharedPluginManifestV2Content(new TextDecoder().decode(await vault.read(SHARED_PLUGIN_STATE_PATH)))) return [];
   if (!(await vault.exists(".gitignore"))) return [];
   const content = new TextDecoder().decode(await vault.read(".gitignore"));
   return readSharedPluginIdsFromGitignore(content, configDir);

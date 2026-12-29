@@ -22,6 +22,26 @@ export function boardOpenMode(text:string):OpenMode | undefined {
   return mode === "kanban" || mode === "markdown" ? mode : undefined;
 }
 
+const inboxKey = "team-core-inbox";
+export interface InboxRoute { section: string; feedback: string; updatedAt: number }
+
+export function boardInbox(text: string): InboxRoute | undefined {
+  const value = split(text)?.fields[inboxKey];
+  if (value === undefined) return;
+  if (!object(value) || typeof value.section !== "string" || typeof value.feedback !== "string" ||
+    !Number.isSafeInteger(value.updatedAt) || Number(value.updatedAt) < 0) throw new Error("看板收件箱配置无效");
+  return { section: value.section, feedback: value.feedback, updatedAt: Number(value.updatedAt) };
+}
+
+export function setBoardInbox(text: string, route?: InboxRoute): string {
+  const board = split(text);
+  if (!board) throw new Error("看板设置块格式异常，已保留原文");
+  if (JSON.stringify(boardInbox(text)) === JSON.stringify(route)) return text;
+  if (route) board.fields[inboxKey] = route;
+  else delete board.fields[inboxKey];
+  return board.render(board.fields);
+}
+
 export function setBoardOpenMode(text:string,mode:OpenMode):string {
   const board = split(text);
   if (!board) throw new Error("看板设置块格式异常，请检查原文");
@@ -48,6 +68,7 @@ function mergeField(a:unknown,b:unknown,c:unknown):unknown {
     const base:Fields = object(a) ? a : {};
     const result:Fields = Object.create(null) as Fields;
     for (const key of new Set([...Object.keys(base),...Object.keys(b),...Object.keys(c)])) {
+      if (key === inboxKey && !equal(b[key],c[key]) && !equal(base[key],b[key]) && !equal(base[key],c[key])) return conflict;
       const value = mergeField(base[key],b[key],c[key]);
       if (value === conflict) return conflict;
       if (value !== undefined) result[key]=value;

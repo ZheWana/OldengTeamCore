@@ -1,4 +1,5 @@
 import { getFrontMatterInfo, parseYaml, type App, type TFile } from "obsidian";
+import { newNoteText } from './file-authors';
 import { assetPathForHash, isManagedPath, isPrivatePath, PRIVATE_CLIPS } from "./vault";
 import { sha256Hex } from "./crypto";
 import { parseBookCard } from "./book-index";
@@ -188,7 +189,7 @@ function metadata(text: string): Record<string, unknown> | undefined {
 }
 
 export class BookAnnotations {
-  constructor(private app: App, private username: () => string, private staged: () => Promise<void> = async()=>{}) {}
+  constructor(private app: App, private username: () => string, private staged: () => Promise<void> = async()=>{}, private noteAuthor = username) {}
   get author(): string { return this.username().trim(); }
 
   private cardPath(path: string, fm?: Record<string, unknown>): string | undefined {
@@ -312,7 +313,7 @@ export class BookAnnotations {
     if (this.author !== author || this.book(book.path)?.ebook !== book.ebook) throw new Error("书籍或用户已变更");
     const link = `[[${book.path.replace(/\.md$/i, "")}]]`;
     const header = `---\ntype: book-annotation\nbook: ${JSON.stringify(link)}\nauthor: ${JSON.stringify(author)}\n---\n`;
-    await this.app.vault.create(path, appendAnnotation(header, note));
+    await this.app.vault.create(path, newNoteText(path,appendAnnotation(header, note),this.noteAuthor()));
   }
 
   private async mutate(book: AnnotationBook, source: Source, fn: (text: string) => string): Promise<void> {

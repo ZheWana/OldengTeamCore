@@ -32,7 +32,8 @@ export class QuickAuthorModal extends Modal {
     modalEl.addClass("team-core-quick-author-modal");
     contentEl.empty();
 
-    contentEl.createEl("h3", { text: "修改文档作者归属" });
+    contentEl.createEl("h3", { text: "修改文档作者" });
+    contentEl.createEl("p", { text: "作者保存在笔记的 authors 属性中。未设置时按提交历史显示。" });
     contentEl.createEl("p", { cls: "team-core-quick-author-path", text: this.options.filepath });
 
     const inputWrap = contentEl.createDiv("team-core-quick-author-input-wrap");
@@ -107,14 +108,14 @@ export class QuickAuthorModal extends Modal {
     });
 
     if (this.options.hasManualAssignment) {
-      const clearBtn = actions.createEl("button", { text: "恢复默认", attr: { type: "button" } });
+      const clearBtn = actions.createEl("button", { text: "清除作者", attr: { type: "button" } });
       clearBtn.addEventListener("click", () => {
         void this.options.onClear()
           .then(() => {
-            new Notice("已恢复默认作者归属");
+            new Notice("已清除作者属性");
             this.close();
           })
-          .catch((error) => new Notice(`恢复默认失败：${error instanceof Error ? error.message : String(error)}`));
+          .catch((error) => new Notice(`清除作者失败：${error instanceof Error ? error.message : String(error)}`));
       });
     }
 

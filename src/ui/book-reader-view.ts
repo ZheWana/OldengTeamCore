@@ -16,7 +16,8 @@ import { PdfBackend, PdfReader, type PdfOutline } from "../pdf-reader";
 import { ActiveReading, chapterPosition, durationLabel, immersive, ReaderJumps, type ReaderSpot, type SearchHit } from "../reader-tools";
 import { ReaderSearch, type SearchSource } from "./reader-search";
 import { downloadBook } from "./reader-download";
-import type { Logger } from "../types";
+import { ReaderTts, type TtsChapterSource } from "./reader-tts";
+import type { Logger, TeamCoreSettings } from "../types";
 
 export const READER_VIEW_TYPE = "team-core-book-reader";
 
@@ -31,6 +32,12 @@ export function blurAndroidEditor(doc: Document): void {
 // Start the native stat as soon as a book is requested, while Obsidian builds
 // the new leaf. Scope the result to this opening only, never to a later reopen.
 const openingFiles=new WeakMap<WorkspaceLeaf,{path:string;stat:ReturnType<App["vault"]["adapter"]["stat"]>}>();
+const lazyHydratingLeaves = new WeakSet<WorkspaceLeaf>();
+
+export function setLazyHydratingReaderLeaf(leaf: WorkspaceLeaf, enabled: boolean): void {
+  if (enabled) lazyHydratingLeaves.add(leaf);
+  else lazyHydratingLeaves.delete(leaf);
+}
 
 export async function openExternalReader(app:App,externalPath:string):Promise<void> {
   const key=await sha256Hex(externalPath);
@@ -52,6 +59,7 @@ export async function openBookReader(app: App, book: AnnotationBook, note?: Anno
   const leaf = existing ?? app.workspace.getLeaf("tab");
   if (existing) {
     await app.workspace.revealLeaf(leaf);
+    if (leaf.isDeferred && typeof leaf.loadIfDeferred === "function") await leaf.loadIfDeferred();
     app.workspace.setActiveLeaf(leaf,{focus:!Platform.isAndroidApp});
   }
   else if (pending) {
@@ -122,8 +130,19 @@ export class BookReaderView extends ItemView {
   private dragging = false;
   private labels = new Map<number,string>();
   private fullscreen?: () => void;
+  private tts?: ReaderTts;
+  private ttsButton!: HTMLButtonElement;
+  private ttsNavigating = false;
+  private deferredState?: unknown;
 
-  constructor(leaf: WorkspaceLeaf, private library: BookLibrary, private local: ReadingState, private logger:Logger, private ai?: BookAi) {
+  constructor(
+    leaf: WorkspaceLeaf,
+    private library: BookLibrary,
+    private local: ReadingState,
+    private logger: Logger,
+    private ai?: BookAi,
+    private getSettings?: () => TeamCoreSettings
+  ) {
     super(leaf);
     this.prefs = local.preferences;
   }
@@ -131,13 +150,60 @@ export class BookReaderView extends ItemView {
   getIcon(): string { return "book-open"; }
   getDisplayText(): string { return this.title || "电子书阅读"; }
   getState(): Record<string, unknown> {
+    if (this.deferredState && typeof this.deferredState === "object" && !this.current && !this.pdfReady && !this.external) {
+      return { ...(this.deferredState as Record<string, unknown>) };
+    }
     // Keep absolute paths out of the workspace layout as well as synced progress.
-    return this.external ? {externalKey:this.external.key} : { path: this.path, title: this.title, card: this.card };
+    return this.external ? { externalKey: this.external.key, ...(this.title ? { title: this.title } : {}) } : { path: this.path, title: this.title, card: this.card };
   }
 
   async setState(state: unknown, result: ViewStateResult): Promise<void> {
     await super.setState(state, result);
+    if (
+      lazyHydratingLeaves.has(this.leaf)
+      && this.app.workspace.getActiveViewOfType(BookReaderView) !== this
+      && !this.current
+      && !this.pdfReady
+      && state
+      && typeof state === "object"
+    ) {
+      await this.hydrateDeferredHeader(state);
+      return;
+    }
+    this.deferredState = undefined;
     await this.loadBook(state);
+  }
+
+  private async hydrateDeferredHeader(state: unknown): Promise<void> {
+    if (this.closed || !state || typeof state !== "object") return;
+    const input = state as Record<string, unknown>;
+    this.deferredState = state;
+    if (typeof input.title === "string" && input.title.trim()) {
+      this.title = input.title.trim();
+    } else if (typeof input.externalKey === "string") {
+      for (const candidate of this.local.recentExternalPdfs) {
+        if (await sha256Hex(candidate) === input.externalKey) {
+          this.title = pdfFilename(candidate);
+          break;
+        }
+      }
+    } else if (typeof input.path === "string") {
+      const card = typeof input.card === "string" ? input.card : "";
+      const paper = standaloneBook(input.path, card, this.app.vault.configDir);
+      this.title = paper?.title ?? "";
+    }
+    if (typeof input.path === "string") this.path = input.path;
+    if (typeof input.card === "string") this.card = input.card;
+    this.heading?.setText(this.getDisplayText());
+    this.viewport?.setText("点击此标签页继续阅读");
+  }
+
+  private resumeDeferredBook(): void {
+    if (!this.deferredState || this.closed) return;
+    if (this.app.workspace.getActiveViewOfType(BookReaderView) !== this) return;
+    const pending = this.deferredState;
+    this.deferredState = undefined;
+    void this.loadBook(pending);
   }
 
   private async loadBook(state:unknown,fromBinding=false):Promise<void> {
@@ -178,6 +244,7 @@ export class BookReaderView extends ItemView {
     this.jumps = new ReaderJumps();
     this.labels.clear();
     this.failedPreloads.clear();
+    this.tts?.stop();
     this.closeTools();
     this.pill.hidden = this.back.hidden = true;
     this.contentEl.toggleClass("is-immersive", immersive(this.compact,"open"));
@@ -375,6 +442,16 @@ export class BookReaderView extends ItemView {
       await this.loadBook({card,path,title:this.title},true);
       this.app.workspace.requestSaveLayout();
     }));
+    this.register(this.local.onEbookRename(renames => {
+      if (this.external || this.closed) return;
+      const next = renames.get(this.path);
+      if (!next) return;
+      this.path = next;
+      if (this.deferredState) this.deferredState = {...this.deferredState,path:next};
+      this.lease?.entry.source.move(next);
+      if (this.card) this.annotations.moved({path:this.card,title:this.title,ebook:next});
+      this.app.workspace.requestSaveLayout();
+    }));
     this.register(this.library.onBookMove((from, to) => {
       if (this.card !== from.path || this.path !== from.ebook) return;
       this.card = to.path;
@@ -384,6 +461,10 @@ export class BookReaderView extends ItemView {
       this.app.workspace.requestSaveLayout();
     }));
     const type = control(top, "排版", "type", () => this.togglePanel(this.settings));
+    this.ttsButton = control(top, "听书", "headphones", () => {
+      if (!this.closed) void (this.tts ??= this.createTts()).toggle();
+    });
+    this.ttsButton.setAttr("aria-pressed", "false");
     type.addClass("tc-epub-only");
     this.columns.addClass("tc-epub-only");
     const pdfToggle = (key:"pdfAutoCrop"|"pdfDarkFilter", label:string, icon:string) => {
@@ -472,8 +553,14 @@ export class BookReaderView extends ItemView {
     const activity = () => this.tick(true);
     for (const key of ["pointerdown","keydown","touchmove","wheel"] as const) this.registerDomEvent(root,key,activity,{capture:true,passive:true});
     this.registerInterval(window.setInterval(()=>this.tick(),5000));
-    this.registerDomEvent(root.ownerDocument,"visibilitychange",()=>this.tick());
-    this.registerEvent(this.app.workspace.on("active-leaf-change",()=>this.tick()));
+    this.registerDomEvent(root.ownerDocument,"visibilitychange",()=>{
+      this.tick();
+      if (!root.ownerDocument.hidden) this.tts?.handleVisibilityReturn();
+    });
+    this.registerEvent(this.app.workspace.on("active-leaf-change",()=>{
+      this.resumeDeferredBook();
+      this.tick();
+    }));
     this.registerDomEvent(root.ownerDocument,"selectionchange",()=>{
       const s = root.ownerDocument.getSelection();
       if (!this.compact || !s || s.isCollapsed || !this.viewport.contains(s.anchorNode)) return;
@@ -499,12 +586,13 @@ export class BookReaderView extends ItemView {
     },{passive:false});
     this.applyLayout();
     this.viewport.onscroll = () => {
-      if (this.pdf) { this.pdf.scrolled(); return; }
+      if (this.pdf) { this.pdf.scrolled(); this.tts?.scheduleRepaint(); return; }
       if (!this.current || !this.viewport.clientWidth) return;
       if (!this.paged) this.followScroll();
       this.ratio = this.measure();
       this.update();
       this.queueSave();
+      this.tts?.scheduleRepaint();
     };
     this.registerDomEvent(root.ownerDocument, "keydown", event => {
       if (this.app.workspace.getActiveViewOfType(BookReaderView) !== this || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
@@ -596,6 +684,7 @@ export class BookReaderView extends ItemView {
       if (this.pdf) this.pdf.resize();
       else this.position(this.ratio);
       grips?.paint();
+      this.tts?.scheduleRepaint();
     });
     resize.observe(this.viewport);
     this.register(() => resize.disconnect());
@@ -640,9 +729,10 @@ export class BookReaderView extends ItemView {
   }
 
   private tick(interaction = false, stop = false): void {
-    const visible = !stop && !this.closed && !this.contentEl.ownerDocument.hidden && !!(this.current || this.pdfReady) &&
-      this.app.workspace.getActiveViewOfType(BookReaderView) === this;
-    const delta = this.clock.sample(Date.now(),visible,interaction);
+    const listening = !stop && !this.closed && !!(this.current || this.pdfReady) && !!this.tts?.isPlaying;
+    const visible = listening || (!stop && !this.closed && !this.contentEl.ownerDocument.hidden && !!(this.current || this.pdfReady) &&
+      this.app.workspace.getActiveViewOfType(BookReaderView) === this);
+    const delta = this.clock.sample(Date.now(),visible,interaction || listening);
     if (!delta || this.external || !this.path) return;
     const clock = this.clock;
     void this.library.addReadingMinutes(this.card,this.path,delta).then(value=>{
@@ -750,7 +840,7 @@ export class BookReaderView extends ItemView {
         this.mode.removeClass("tc-pdf-only");
         setIcon(this.mode,this.paged ? "scroll-text" : "book-open");
         top.prepend(contents);
-        this.heading.after(this.mode,this.columns,team,notes,type,crop,dark);
+        this.heading.after(this.mode,this.columns,team,notes,this.ttsButton,type,crop,dark);
         top.append(close);
         bottom.append(zoom,progress);
       }
@@ -772,8 +862,10 @@ export class BookReaderView extends ItemView {
 
   private seek(spot:ReaderSpot): void {
     this.remember();
-    if (this.pdfReady) this.pdf?.go(spot.index+1,undefined,spot.ratio,spot.left);
-    else void this.navigate({spineIndex:spot.index},spot.ratio);
+    if (this.pdfReady) {
+      if (!this.ttsNavigating) this.tts?.handleExternalNavigation();
+      this.pdf?.go(spot.index+1,undefined,spot.ratio,spot.left);
+    } else void this.navigate({spineIndex:spot.index},spot.ratio);
   }
 
   private searchSource(): SearchSource | undefined {
@@ -922,6 +1014,7 @@ export class BookReaderView extends ItemView {
       this.queueSave();
       return;
     }
+    if (!this.ttsNavigating) this.tts?.handleExternalNavigation();
     const generation = ++this.generation;
     void this.flush();
     this.disposeChapter();
@@ -1030,7 +1123,11 @@ export class BookReaderView extends ItemView {
   }
 
   private turn(direction: number): void {
-    if (this.pdf) { this.pdf.go(this.pdf.page+direction); return; }
+    if (this.pdf) {
+      if (!this.ttsNavigating) this.tts?.handleExternalNavigation();
+      this.pdf.go(this.pdf.page+direction);
+      return;
+    }
     const chapter = this.current;
     if (!chapter) return;
     const v = this.viewport;
@@ -1112,6 +1209,123 @@ export class BookReaderView extends ItemView {
     focus?.animate([{backgroundColor:"rgba(246,185,42,.65)"},{backgroundColor:"transparent"}],{duration:1200});
   }
 
+  private visibleEpubOffset(chapter: EpubChapter): number {
+    const bounds = this.viewport.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return 0;
+    const doc = chapter.root.ownerDocument;
+    const walker = doc.createTreeWalker(chapter.root, 4);
+    const probe = doc.createRange();
+    let offset = 0;
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const text = node.textContent ?? "";
+      const len = text.length;
+      if (len && /\S/.test(text)) {
+        probe.selectNodeContents(node);
+        const rect = probe.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const visible = this.paged
+            ? rect.right > bounds.left + 4 && rect.left < bounds.right - 4 && rect.bottom > bounds.top + 4
+            : rect.bottom > bounds.top + 8 && rect.top < bounds.bottom;
+          if (visible) return offset;
+        }
+      }
+      offset += len;
+    }
+    return 0;
+  }
+
+  private createTts(): ReaderTts {
+    return new ReaderTts({
+      root: this.contentEl,
+      viewport: this.viewport,
+      getBookTitle: () => this.getDisplayText(),
+      getSettings: () => this.getSettings?.(),
+      getPreferences: () => ({ voice: this.prefs.ttsVoice ?? "zh-CN-YunjianNeural", speed: this.prefs.ttsSpeed ?? 1 }),
+      savePreferences: (change) => {
+        this.prefs = { ...this.prefs, ...change };
+        void this.local.configure(change).catch(saveError);
+      },
+      getCurrentSource: () => this.ttsSource(),
+      advanceChapter: (direction) => this.ttsAdvance(direction),
+      revealRange: (range) => this.revealTtsRange(range),
+      onStateChange: (active, playing) => {
+        this.ttsButton.setAttr("aria-pressed", String(active));
+        this.ttsButton.toggleClass("is-active", active);
+        this.ttsButton.toggleClass("is-playing", playing);
+        this.tick(playing);
+      },
+      onProgressTick: () => this.tick(true)
+    });
+  }
+
+  private async ttsSource(): Promise<TtsChapterSource | undefined> {
+    if (this.pdf && this.pdfReady) {
+      const page = this.pdf.page;
+      const text = await this.pdf.searchText(page - 1);
+      return { key: `pdf:${page}`, chapterLabel: `第 ${page} 页`, text };
+    }
+    if (this.current) {
+      const chapter = this.current;
+      const spineIndex = chapter.spineIndex;
+      return {
+        key: `epub:${spineIndex}`,
+        chapterLabel: this.labels.get(spineIndex) ?? `第 ${spineIndex + 1} 章`,
+        text: chapter.root.textContent ?? "",
+        locate: (start, end) => chapter.locate({ spineIndex, start, end }),
+        initialOffset: this.visibleEpubOffset(chapter)
+      };
+    }
+    return undefined;
+  }
+
+  private async ttsAdvance(direction: 1 | -1): Promise<boolean> {
+    this.ttsNavigating = true;
+    try {
+      if (this.pdf && this.pdfReady) {
+        const target = this.pdf.page + direction;
+        if (target < 1 || target > this.pdf.count) return false;
+        this.pdf.go(target);
+        this.update();
+        this.queueSave();
+        return true;
+      }
+      if (this.current && this.book) {
+        const target = this.current.spineIndex + direction;
+        if (target < 0 || target >= this.book.spine.length) return false;
+        await this.navigate({ spineIndex: target }, direction < 0 && this.paged ? 1 : 0);
+        return this.current?.spineIndex === target;
+      }
+      return false;
+    } finally {
+      this.ttsNavigating = false;
+    }
+  }
+
+  private revealTtsRange(range: Range): void {
+    const v = this.viewport;
+    const bounds = v.getBoundingClientRect();
+    const rect = range.getClientRects()[0];
+    if (!rect || !bounds.width || !bounds.height) return;
+    let moved = false;
+    if (this.paged) {
+      if (rect.left < bounds.left - 2 || rect.right > bounds.right + 2) {
+        v.scrollLeft = Math.floor((v.scrollLeft + rect.left - bounds.left + 1) / bounds.width) * bounds.width;
+        moved = true;
+      }
+    } else {
+      const bottomPad = this.tts?.isBarVisible && (!this.compact || !this.contentEl.hasClass("is-immersive")) ? 115 : 32;
+      if (rect.top < bounds.top + 20 || rect.bottom > bounds.bottom - bottomPad) {
+        v.scrollTop += rect.top - bounds.top - bounds.height * 0.26;
+        moved = true;
+      }
+    }
+    if (moved) {
+      this.ratio = this.measure();
+      this.update();
+      this.queueSave();
+    }
+  }
+
   private failure(error: unknown): void {
     this.lease?.discard();
     void this.lease?.release();
@@ -1144,6 +1358,8 @@ export class BookReaderView extends ItemView {
 
   async onClose(): Promise<void> {
     this.closed = true;
+    this.tts?.dispose();
+    this.tts = undefined;
     this.download?.abort();
     this.ai?.closeBook(this.contentEl);
     this.tick(false,true);

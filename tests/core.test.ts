@@ -3256,7 +3256,7 @@ describe("Git repository adapter", () => {
       const draftPath = "私人笔记/draft.md";
       const publishedPath = "notes/published.md";
       const draft = `draft body\n\n![[${sourceImage}|700]]\n`;
-      const expected = `draft body\n\n![[../${targetImage}|700]]`;
+      const expected = `---\nauthors: ["Alice.Example"]\n---\ndraft body\n\n![[../${targetImage}|700]]`;
       await vault.write(publishedPath, encode(draft));
       // Obsidian has already moved the file; no separate modify event follows.
       coordinator.markFileRenamed(addFile(publishedPath, encode(draft).byteLength), draftPath);
@@ -4909,6 +4909,30 @@ describe("Git repository adapter", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it('can retire a modified legacy author table after remote deletion, rejecting malformed replacements',async()=>{
+    const root=await mkdtemp(join(tmpdir(),'team-core-authors-delete-')),path='.team/file-authors.json';
+    const table=(name:string)=>JSON.stringify({version:1,files:{'a.md':[name]}});
+    try {
+      const {repo,vault}=await createDivergence(root,{'a.md':'note',[path]:table('alice')},{[path]:table('bob')},{[path]:null});
+      expect((await repo.mergeRemote()).conflicts).toEqual([path]);
+      await expect(repo.resolveConflicts([{path,content:'{'}])).rejects.toThrow(/格式无效/);
+      await repo.resolveConflicts([{path,content:undefined}]);
+      expect(await vault.exists(path)).toBe(false);
+      expect(await repo.hasUncommittedChanges()).toBe(false);
+    } finally {await rm(root,{recursive:true,force:true});}
+  });
+
+  it.each([true,false])('merges concurrent author appends in stable order while preserving disjoint edits: %s',async reverse=>{
+    const root=await mkdtemp(join(tmpdir(),'team-core-merge-authors-'));
+    const doc=(names:string,first='one',last='two')=>`---\nauthors: ${names}\n---\n${first}\n\n${last}\n`;
+    const a={'a.md':doc('[a, c]','ONE')}, b={'a.md':doc('[a, b]','one','TWO')};
+    try {
+      const {repo,vault}=await createDivergence(root,{'a.md':doc('[a]')},reverse?a:b,reverse?b:a);
+      expect((await repo.mergeRemote()).conflicts).toEqual([]);
+      expect(decode(await vault.read('a.md'))).toBe(doc('["a","b","c"]','ONE','TWO'));
+    } finally {await rm(root,{recursive:true,force:true});}
   });
 
   it("represents deleted conflict sides and can resolve by deleting the file", async () => {

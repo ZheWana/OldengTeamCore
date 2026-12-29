@@ -5,7 +5,7 @@ import { Platform, TFile, type App, type CachedMetadata } from "obsidian";
 import type { AuthorDisplayService } from "./author-display";
 import { PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
 import { copyToArrayBuffer, sha256Hex } from "./crypto";
-import type { FileAuthorService } from "./file-authors";
+import { currentAuthorName, documentAuthors, isAuthorableFilePath, newNoteText, withDocumentAuthors, type FileAuthorService } from "./file-authors";
 import type { PluginLogger } from "./logger";
 import type { LocalChangeSnapshot, SyncSnapshot, TeamCoreSettings } from "./types";
 import { assetPathForHash, isAssetPath, isConfigPath, isImageAttachmentPath, isManagedPath, isPrivatePath, normalizeVaultPath } from "./vault";
@@ -76,11 +76,13 @@ export interface AiBridgeContext {
   events?: PromptQueue;
   history?: () => Pick<GitRepository, "log" | "readRevision">;
   discard?: (item: LocalChangeItem) => Promise<string>;
+  publishDraft?: (file:TFile,target:string,authors:string[]) => Promise<void>;
   reply?: (event: PromptEvent, reply: AiReply) => Promise<void>;
   preview?: (path: string, before: string, after: string, summary: string, event?: PromptEvent) => Promise<boolean>;
   checkEditor?: (path: string, body: string) => void;
   refreshAuthorDisplays: () => void;
   onAttachmentImported?: (path: string) => void;
+  refreshInboxRoute?: () => Promise<void>;
   logger?: PluginLogger;
 }
 
@@ -271,7 +273,7 @@ const definitions: McpToolDefinition[] = [
   },
   {
     name: "set_note_authors",
-    description: "Set manual author attribution for one or more public notes via Team Core's author registry.",
+    description: "Set the authors list in the YAML frontmatter of public notes.",
     inputSchema: {
       type: "object",
       properties: {
@@ -284,7 +286,7 @@ const definitions: McpToolDefinition[] = [
   },
   {
     name: "clear_note_authors",
-    description: "Clear manual author overrides for one or more public notes so Git history attribution takes over.",
+    description: "Clear authors in public note frontmatter or retire obsolete entries for deleted notes.",
     inputSchema: {
       type: "object",
       properties: {
@@ -613,13 +615,19 @@ async function saveExisting(ctx: AiBridgeContext, file: TFile, path: string, bef
   });
 }
 
-async function writeMarkdown(ctx: AiBridgeContext, targetPath: string, content: string, args: Record<string, unknown>) {
+async function writeMarkdown(ctx: AiBridgeContext, targetPath: string, content: string, args: Record<string, unknown>, explicitAuthors?: string[]) {
+  const attributed = (text:string, previous?:string) => {
+    if (!isAuthorableFilePath(targetPath)) return text;
+    if (previous === undefined && !explicitAuthors?.length) return newNoteText(targetPath,text,currentAuthorName(ctx.getSettings()));
+    const names = explicitAuthors?.length ? explicitAuthors : previous ? documentAuthors(previous) : undefined;
+    return names ? withDocumentAuthors(text,names) : text;
+  };
   const file = ctx.app.vault.getAbstractFileByPath(targetPath);
   if (!isVaultFile(file)) {
     if (args.expected_sha256 !== undefined) conflict();
     await ensureParentFolder(ctx.app, targetPath);
     checkWrite(ctx, targetPath);
-    await ctx.app.vault.create(targetPath, content);
+    await ctx.app.vault.create(targetPath, attributed(content));
     return "created";
   }
   const before = await ctx.app.vault.read(file);
@@ -627,7 +635,7 @@ async function writeMarkdown(ctx: AiBridgeContext, targetPath: string, content: 
   if (args.mode === "create_only") throw new BridgeError("conflict", `笔记已存在（mode=create_only）：${targetPath}`);
   const append = args.mode === "append";
   if (!append && !isPrivatePath(targetPath)) assertNoUnintendedTruncation(before, file, content, args.allow_large_shrink === true);
-  await saveExisting(ctx, file, targetPath, before, append ? before + content : content);
+  await saveExisting(ctx, file, targetPath, before, attributed(append ? before + content : content,before));
   return append ? "appended" : "updated";
 }
 
@@ -814,11 +822,10 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
       if (content === undefined) throw new Error("缺少必需参数：content");
       const targetPath = resolvePublicMarkdownPath(rawPath, ctx.app.vault.configDir);
       await validatePublicNoteImageLinks(ctx.app, content);
-      const action = await writeMarkdown(ctx, targetPath, content, args);
-
-      const explicitAuthors = Array.isArray(args.authors)
+      const explicitAuthors = isAuthorableFilePath(targetPath) && Array.isArray(args.authors)
         ? args.authors.filter((a): a is string => typeof a === "string" && a.trim().length > 0)
         : [];
+      const action = await writeMarkdown(ctx, targetPath, content, args, explicitAuthors);
       if (explicitAuthors.length) {
         await ctx.getAuthorService().setAuthors([targetPath], explicitAuthors);
         ctx.refreshAuthorDisplays();
@@ -1217,18 +1224,28 @@ export async function callAiBridgeTool(ctx: AiBridgeContext, name: string, args:
         throw new Error(`目标公共路径已存在文件：${targetPath}`);
       }
       await ensureParentFolder(ctx.app, targetPath);
-      await ctx.app.fileManager.renameFile(sourceFile, targetPath);
-      const explicitAuthors = Array.isArray(args.authors)
+      const explicitAuthors = isAuthorableFilePath(targetPath) && Array.isArray(args.authors)
         ? args.authors.filter((a): a is string => typeof a === "string" && a.trim().length > 0)
         : [];
-      if (explicitAuthors.length) {
-        await ctx.getAuthorService().setAuthors([targetPath], explicitAuthors);
-        ctx.refreshAuthorDisplays();
+      if (ctx.publishDraft) await ctx.publishDraft(sourceFile,targetPath,explicitAuthors);
+      else {
+        await ctx.app.fileManager.renameFile(sourceFile, targetPath);
+        const moved = ctx.app.vault.getAbstractFileByPath(targetPath);
+        if (!isVaultFile(moved)) conflict();
+        if (explicitAuthors.length) await ctx.getAuthorService().setAuthors([targetPath],explicitAuthors);
+        else await ctx.app.vault.process(moved,text=>{
+          if (moved.path !== targetPath) conflict();
+          return newNoteText(targetPath,text,currentAuthorName(settings));
+        });
       }
+      ctx.refreshAuthorDisplays();
+      const published = ctx.app.vault.getAbstractFileByPath(targetPath);
+      const names = explicitAuthors.length ? explicitAuthors : isVaultFile(published) && isAuthorableFilePath(targetPath)
+        ? documentAuthors(await ctx.app.vault.read(published)) ?? [] : [];
       return {
         published_from: sourcePath,
         published_to: targetPath,
-        authors: explicitAuthors.map((a) => display.display(a))
+        authors: names.map((a) => display.display(a))
       };
     }
 
@@ -1577,6 +1594,7 @@ export class LocalAiBridgeServer {
       const clipperDeps = {
         app: this.ctx.app,
         getSettings: this.ctx.getSettings,
+        refreshInboxRoute: this.ctx.refreshInboxRoute,
         getDisplayName: (username: string) => this.ctx.getAuthorDisplay().display(username),
         onPublicAssetImported: this.ctx.onAttachmentImported
       };

@@ -10,9 +10,11 @@ import { ensureGitCliGuardHooks } from "./git-guard";
 import { formatSyncGuardError, validatePublicChangesBeforeCommit } from "./sync-guard";
 import { hasPersonalReading } from "./reading-markdown";
 import { assetObjectId, mergeAssetManifests, parseAssetManifest, serializeManifest } from "./manifest";
-import { isPotentialPluginPath, isSharedPluginPath, mergeSharedPluginIds, mergeSharedPluginState, parseSharedPluginState, pluginIdFromPath, readSharedPluginIds, readSharedPluginIdsFromGitignore, readSharedPluginState, SHARED_PLUGIN_STATE_PATH, serializeSharedPluginState, stripSharedPluginsFromGitignore, updateSharedPluginsInGitignore, writeSharedPluginIds } from "./shared-plugins";
-import { mergeFileAuthorRegistries, parseFileAuthorRegistry, serializeFileAuthorRegistry } from "./file-authors";
+import { isPotentialPluginPath, isSharedPluginPath, mergeSharedPluginIds, mergeSharedPluginState, parseSharedPluginDocument, parseSharedPluginState, pluginIdFromPath, readSharedPluginIds, readSharedPluginIdsFromGitignore, readSharedPluginState, serializeSharedPluginDocument, SHARED_PLUGIN_STATE_PATH, stripSharedPluginsFromGitignore, updateSharedPluginsInGitignore, writeSharedPluginIds } from "./shared-plugins";
+import { isSharedPluginManifestV2Content, mergeSharedPluginManifestV2, parseSharedPluginManifestV2, serializeSharedPluginManifestV2 } from "./shared-plugins-v2";
+import { AUTHOR_MIGRATION_MESSAGE, isAuthorableFilePath, isAuthorMigration, mergeDocumentAuthors, mergeFileAuthorRegistries, parseFileAuthorRegistry, serializeFileAuthorRegistry } from "./file-authors";
 import { copyToArrayBuffer } from "./crypto";
+import { assertVersionAllowed, blockVersionOrigin, clientVersionHeaders, parseUpgradeRequiredResponse } from "./version-policy";
 import { buildIndex, CONFLICT_STATE_PATH, corruptIndex, INDEX_PATH, installIndexDelta, isControlFile, isIndexParseError, isMetadataScratch, removeControlFile, restoreControlFile, writeControlFile, type IndexEntry } from "./git-metadata";
 
 // Multiple repository instances can observe the same incident during startup.
@@ -20,6 +22,19 @@ import { buildIndex, CONFLICT_STATE_PATH, corruptIndex, INDEX_PATH, installIndex
 let pendingIndexRepair = Promise.resolve();
 const LINEBREAKS = /^.*(\r?\n|$)/gm;
 const EMPTY_TREE_OID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const isMigrationMessage = (message: string) => message.startsWith(AUTHOR_MIGRATION_MESSAGE) || message.startsWith("迁移文件作者到文档属性");
+
+export function weeklyArticles<T extends { path: string; basename: string; stat: { mtime: number } }>(
+  files: readonly T[], weekStart: number, latest: ReadonlyMap<string, number> | undefined, local: ReadonlySet<string>
+) {
+  const updates = files.filter(file => isAuthorableFilePath(file.path)).map(file => {
+    const pending = local.has(file.path);
+    const time = pending || !latest ? file.stat.mtime : latest.get(file.path);
+    return { file, pending, time, pinned: file.basename.includes("置顶-") };
+  });
+  return updates.filter(row => row.pinned || row.pending || (row.time ?? 0) >= weekStart)
+    .sort((a,b) => Number(b.pinned) - Number(a.pinned) || (b.time ?? 0) - (a.time ?? 0) || a.file.path.localeCompare(b.file.path));
+}
 
 interface GitConflictState {
   version: 1;
@@ -186,6 +201,14 @@ function countTextLines(text: string): number {
 
 function teamCoreMergeDriver(params: MergeDriverParams, configDir: string): { cleanMerge: boolean; mergedText: string } {
   if (/\.md$/i.test(params.path)) {
+    if (params.contents.some(text => /^(?:authors|"authors"|'authors')[ \t]*:/m.test(text))) {
+      try {
+        const [base,ours,theirs] = params.contents;
+        const authors = mergeDocumentAuthors(base,ours,theirs);
+        if (authors?.conflict) return { cleanMerge:false, mergedText:"" };
+        if (authors) params = {...params, contents:authors.contents};
+      } catch { return {cleanMerge:false, mergedText:""}; }
+    }
     const [base,ours,theirs] = params.contents;
     const mergedText = mergeBoard(base,ours,theirs);
     if (mergedText !== undefined) return {cleanMerge:true,mergedText};
@@ -215,8 +238,14 @@ function teamCoreMergeDriver(params: MergeDriverParams, configDir: string): { cl
   }
   if (params.path === SHARED_PLUGIN_STATE_PATH || params.path === "shared-plugins.json") {
     try {
-      const [base, ours, theirs] = params.contents.map(parseSharedPluginState);
-      return { cleanMerge: true, mergedText: mergeSharedPluginState(base, ours, theirs) };
+      if (params.contents.every(isSharedPluginManifestV2Content)) {
+        const [base, ours, theirs] = params.contents.map(parseSharedPluginManifestV2);
+        const merged = mergeSharedPluginManifestV2(base, ours, theirs);
+        if (merged) return { cleanMerge: true, mergedText: serializeSharedPluginManifestV2(merged) };
+      } else {
+        const [base, ours, theirs] = params.contents.map(parseSharedPluginState);
+        return { cleanMerge: true, mergedText: mergeSharedPluginState(base, ours, theirs) };
+      }
     } catch {
       return textMerge(params);
     }
@@ -274,6 +303,7 @@ function gitHttpEndpoint(url: string): string {
 function createGitHttp(logger: Logger) {
   return {
     async request(input: GitHttpRequest): Promise<GitHttpResponse> {
+      assertVersionAllowed(input.url);
       const startedAt = Date.now();
       const endpoint = gitHttpEndpoint(input.url);
       let body: ArrayBuffer | undefined;
@@ -282,13 +312,18 @@ function createGitHttp(logger: Logger) {
         const request: RequestUrlParam = {
           url: input.url,
           method: input.method ?? "GET",
-          headers: input.headers,
+          headers: { ...input.headers, ...clientVersionHeaders() },
           body,
           throw: false
         };
         const response = await requestUrl(request);
         const headers: Record<string, string> = {};
         for (const [name, value] of Object.entries(response.headers ?? {})) headers[name.toLowerCase()] = String(value);
+        const upgradeError = parseUpgradeRequiredResponse(response.status, response.status === 426 ? new TextDecoder().decode(response.arrayBuffer) : undefined, headers);
+        if (upgradeError) {
+          blockVersionOrigin(input.url, upgradeError.policy);
+          throw upgradeError;
+        }
         logger.debug("Git HTTP request completed", {
           endpoint,
           method: input.method ?? "GET",
@@ -630,6 +665,10 @@ export class GitRepository {
       const { blob } = await git.readBlob({ fs: this.fs, dir: "", oid, filepath: ".gitignore" });
       sharedPluginIds = readSharedPluginIdsFromGitignore(new TextDecoder().decode(blob), this.configDir);
     }
+    if (sharedPluginIds.length && files.includes(SHARED_PLUGIN_STATE_PATH)) {
+      const { blob } = await git.readBlob({ fs:this.fs, dir:"", oid, filepath:SHARED_PLUGIN_STATE_PATH });
+      if (isSharedPluginManifestV2Content(new TextDecoder().decode(blob))) throw new Error("新版公共插件清单不允许包含 Git 插件白名单");
+    }
     const forbidden = files.filter((path) => !isManagedPath(path, this.configDir, sharedPluginIds));
     if (forbidden.length) {
       const preview = forbidden.slice(0, 5).join(", ");
@@ -659,6 +698,13 @@ export class GitRepository {
     return git.resolveRef({ fs: this.fs, dir: "", ref: "HEAD" }).catch(() => undefined);
   }
 
+  /** Fail closed on a missing/corrupt HEAD or index, including delayed restore events. */
+  async isNewWorktreeNote(path:string):Promise<boolean> {
+    const head = await git.resolveRef({fs:this.fs,dir:'',ref:'HEAD'});
+    const rows = await git.statusMatrix({fs:this.fs,dir:"",filepaths:[path],refresh:false});
+    return rows.some(([name,base,local,stage]) => name === path && !base && !!local && !stage) && await this.headOid() === head;
+  }
+
   /** A clean index does not mean a commit survived a failed push on the server. */
   async hasUnpublishedCommits(): Promise<boolean> {
     const head = await this.headOid();
@@ -666,6 +712,38 @@ export class GitRepository {
     const remote = await git.resolveRef({ fs: this.fs, dir: "", ref: `refs/remotes/origin/${DEFAULT_BRANCH}` }).catch(() => undefined);
     if (!remote) return true;
     return head !== remote && !await git.isDescendent({ fs: this.fs, dir: "", oid: remote, ancestor: head });
+  }
+
+  async publishedCatalog(): Promise<string | undefined> {
+    const remote = await git.resolveRef({ fs:this.fs, dir:"", ref:`refs/remotes/origin/${DEFAULT_BRANCH}` }).catch(() => undefined);
+    return remote ? this.readRevision(remote, SHARED_PLUGIN_STATE_PATH) : undefined;
+  }
+
+  // A V1 client may already have staged a personal setting when an administrator
+  // publishes V2. Keep its bytes in place, out of the stash and the merge.
+  private retiringPlugins = false;
+  async preparePluginTransition(remote: string | undefined): Promise<boolean> {
+    this.retiringPlugins = false;
+    if (!remote || !this.sharedPluginIds.length) return false;
+    const doc = await this.readRevision(remote, SHARED_PLUGIN_STATE_PATH);
+    if (!doc || parseSharedPluginDocument(doc).version !== 2) return false;
+    const head = await this.headOid();
+    if (!head || !await git.isDescendent({fs:this.fs,dir:"",oid:remote,ancestor:head})) throw new Error("插件迁移遇到分叉，请先核对本地提交");
+    await this.validateManagedTree(remote);
+    const original = await this.indexSnapshot();
+    const delta = new Map<string, IndexEntry | undefined>();
+    await this.withHealthyIndex(() => walk({fs:this.fs,dir:"",trees:[STAGE(),TREE({ref:head})],map:async(path,[stage,base])=>{
+      if (!isSharedPluginPath(path,this.configDir,this.sharedPluginIds)) return undefined;
+      if ((stage && await stage.type() !== 'blob') || (base && await base.type() !== 'blob')) return undefined;
+      const oid = await stage?.oid();
+      if (oid === await base?.oid()) return undefined;
+      if (oid !== await this.localBlobOid(path)) throw new Error(`插件存在仅暂存的修改，已停止迁移：${path}`);
+      delta.set(path,base ? {filepath:path,oid:await base.oid(),mode:await base.mode()} : undefined);
+      return undefined;
+    }}));
+    if (delta.size) await installIndexDelta(this.vault,original,delta);
+    this.retiringPlugins = true;
+    return delta.size > 0;
   }
 
   /** Read one file from the current local HEAD without touching the worktree. */
@@ -807,7 +885,7 @@ export class GitRepository {
     const read = async (oid: string) => (await git.readBlob({ fs: this.fs, dir: "", oid })).blob;
     const [original, ours, theirs] = await Promise.all([base ? read(base) : undefined, read(local), read(remote)]);
     try {
-      const decoder = new TextDecoder("utf-8", { fatal: true });
+      const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM:true });
       const merged = teamCoreMergeDriver({
         path,
         branches,
@@ -914,13 +992,12 @@ export class GitRepository {
       }
       if (resolution.path === SHARED_PLUGIN_STATE_PATH && resolution.content !== undefined) {
         try {
-          return { path: resolution.path, content: serializeSharedPluginState(parseSharedPluginState(resolution.content)) };
+          return { path: resolution.path, content: serializeSharedPluginDocument(parseSharedPluginDocument(resolution.content)) };
         } catch (error) {
           throw new Error(`公共插件启用状态格式无效：${error instanceof Error ? error.message : String(error)}`);
         }
       }
-      if (resolution.path === FILE_AUTHORS_PATH) {
-        if (resolution.content === undefined) throw new Error("文件作者归属表不能删除，请选择或编辑一个有效版本");
+      if (resolution.path === FILE_AUTHORS_PATH && resolution.content !== undefined) {
         try {
           return { path: resolution.path, content: serializeFileAuthorRegistry(parseFileAuthorRegistry(resolution.content)) };
         } catch (error) {
@@ -1121,6 +1198,7 @@ export class GitRepository {
    */
   async stageSharedPluginWorktreeChanges(): Promise<string[]> {
     const sharedPluginIds = await this.currentSharedPluginIds();
+    if (!sharedPluginIds.length) return [];
     // Known index/HEAD paths are consulted only after a change is detected,
     // so a deleted config file can be removed from the index too.
     const candidates = await this.sharedPluginWorktreePaths(sharedPluginIds, true);
@@ -1147,6 +1225,20 @@ export class GitRepository {
   }
 
   /** Cheap directory fingerprint for background shared-plugin polling. */
+  /** Removes legacy Git-tracked plugin files from the Git index while leaving local files untouched. */
+  async untrackLegacySharedPlugins(): Promise<string[]> {
+    if (!(await this.exists())) return [];
+    const indexed = await git.listFiles({ fs: this.fs, dir: "" });
+    const removed: string[] = [];
+    for (const rawPath of indexed) {
+      const path = normalizeVaultPath(rawPath);
+      if (!isPotentialPluginPath(path, this.configDir)) continue;
+      await git.remove({ fs: this.fs, dir: "", filepath: path });
+      removed.push(path);
+    }
+    return removed;
+  }
+
   async sharedPluginWorktreeFingerprint(): Promise<string> {
     const sharedPluginIds = await this.currentSharedPluginIds();
     const candidates = await this.sharedPluginWorktreePaths(sharedPluginIds);
@@ -1528,7 +1620,14 @@ export class GitRepository {
     return this.commitIndex(typeof message === "function" ? message(changed) : message, changed.map(change => change.path));
   }
 
-  private async commitIndex(message: string, files: readonly string[]): Promise<string> {
+  async commitAuthorMigration(base: string, expected: ReadonlyMap<string, string | undefined>) {
+    if (!expected.size) return;
+    if (await this.headOid() !== base) throw new Error("迁移期间 HEAD 已变化");
+    for (const path of expected.keys()) await this.stageManagedEventPath(path);
+    return this.commitIndex(AUTHOR_MIGRATION_MESSAGE, [...expected.keys()], {base,expected});
+  }
+
+  private async commitIndex(message: string, files: readonly string[], migration?: {base:string; expected:ReadonlyMap<string,string | undefined>}): Promise<string> {
     const username = this.settings.gitUsername.trim() || "unknown";
     const email = `${username.toLowerCase().replace(/[^a-z0-9._-]+/g, "-")}@knowledgebase.local`;
     const ref = await git.currentBranch({ fs: this.fs, dir: "", fullname: true });
@@ -1549,6 +1648,17 @@ export class GitRepository {
       if (await next.type() === "blob") blobs.set(path, await next.oid());
       return undefined;
     } });
+    if (migration) {
+      const {base,expected} = migration;
+      if (head !== base || expected.size !== blobs.size + deletions.length) throw new Error("迁移期间暂存区已变化，已停止提交");
+      for (const [path,text] of expected) {
+        if (path === FILE_AUTHORS_PATH && text === undefined && deletions.includes(path)) continue;
+        if (!blobs.has(path) || text === undefined || await this.readMigrationText(oid,path) !== text ||
+          (path !== FILE_AUTHORS_PATH && !isAuthorMigration(await this.readMigrationText(base,path),text))) {
+          throw new Error(`迁移包含其他改动，已停止提交：${path}`);
+        }
+      }
+    }
     await this.guardPublicBlobs(blobs);
     // The immutable candidate can differ from the index we reviewed if an
     // edit raced commit creation. Never publish an older or vanished file.
@@ -1812,6 +1922,7 @@ export class GitRepository {
     const matrix = await this.publicStatusMatrix(sharedPluginIds);
     return matrix.some(([path, _head, workdir, stage]) => (
       isManagedPath(path, this.configDir, sharedPluginIds) && workdir !== stage
+      && !(this.retiringPlugins && isSharedPluginPath(path, this.configDir, sharedPluginIds))
     ));
   }
 
@@ -1822,7 +1933,7 @@ export class GitRepository {
    */
   private async validateRemoteMergeBoundary(local: string, remote: string): Promise<void> {
     const changed = await this.changedTreePaths(local, remote);
-    if (changed.includes(".gitignore")) {
+    if (changed.includes(".gitignore") || changed.includes(SHARED_PLUGIN_STATE_PATH)) {
       await this.validateManagedTree(remote);
       return;
     }
@@ -1997,6 +2108,45 @@ export class GitRepository {
     return this.log(filepath, undefined, since);
   }
 
+  /** Share one history pass between the contribution wall and weekly list.
+   * Only inspect trees for the last week and possible migration commits. */
+  async dashboardActivity(since:number, weekStart:number) {
+    const commits:CommitSummary[] = [];
+    const latest = new Map<string,number>();
+    const initialized = await this.vault.exists('.git/HEAD') && !!await this.headOid();
+    if (!initialized) return {initialized, commits, latest};
+    for (const entry of await this.logSince(since)) {
+      const {oid, parents, timestamp, message} = entry;
+      const candidate = parents.length === 1 && isMigrationMessage(message);
+      if (timestamp >= weekStart || candidate) {
+        let paths = await this.changedTreePaths(parents[0] ?? EMPTY_TREE_OID,oid);
+        // A merge inheriting a parent blob did not update that article again.
+        for (const parent of parents.slice(1)) {
+          const changed = new Set(await this.changedTreePaths(parent,oid));
+          paths = paths.filter(path=>changed.has(path));
+        }
+        let pure = candidate && paths.length > 0;
+        for (const path of paths) {
+          if (candidate && path === FILE_AUTHORS_PATH && await this.readRevision(oid,path) === undefined) continue;
+          const article = isAuthorableFilePath(path);
+          if (candidate && article && await this.migratedAuthorOnly({oid,commit:{message,parent:parents}},path)) continue;
+          pure = false;
+          if (article && timestamp >= weekStart && timestamp > (latest.get(path) ?? 0)) latest.set(path,timestamp);
+        }
+        if (pure) continue;
+      }
+      commits.push(entry);
+    }
+    return {initialized, commits, latest};
+  }
+
+  async localArticleChanges(paths: string[]):Promise<Set<string>> {
+    const filepaths = paths.filter(isAuthorableFilePath);
+    if (!filepaths.length) return new Set();
+    const matrix = await git.statusMatrix({fs:this.fs,dir:'',filepaths,refresh:false});
+    return new Set(matrix.filter(([,head,work,stage])=>work !== 0 && (head !== work || stage !== head)).map(([path])=>path));
+  }
+
   /**
    * Computes the visible change categories only when a history row is opened.
    * This keeps the initial history page bounded even for a long-lived vault.
@@ -2129,6 +2279,18 @@ export class GitRepository {
     return typeof changedMarkdownCount === "number" && changedMarkdownCount >= 10;
   }
 
+  private async readMigrationText(oid:string, filepath:string) {
+    const {blob} = await git.readBlob({fs:this.fs,dir:"",oid,filepath});
+    return new TextDecoder("utf-8", {fatal:true,ignoreBOM:true}).decode(blob);
+  }
+
+  private async migratedAuthorOnly(entry: {oid:string;commit:{message:string;parent:string[]}}, path:string) {
+    if (entry.commit.parent.length !== 1 || !isMigrationMessage(entry.commit.message)) return false;
+    try {
+      return isAuthorMigration(await this.readMigrationText(entry.commit.parent[0],path), await this.readMigrationText(entry.oid,path));
+    } catch { return false; }
+  }
+
   async fileAuthors(filepath: string): Promise<string[]> {
     if (isPrivatePath(filepath)) return [];
     const entries = await git.log({ fs: this.fs, dir: "", filepath }).catch((error: unknown) => {
@@ -2138,6 +2300,7 @@ export class GitRepository {
     const authors = new Set<string>();
     let seenInBulkInit = false;
     for (const entry of entries.reverse()) {
+      if (await this.migratedAuthorOnly(entry, filepath)) continue;
       // A merge records who integrated histories, not necessarily who wrote
       // each path inherited from a parent. Retain it only if the resulting
       // blob differs from every parent: that is a genuine conflict-resolution
@@ -2232,7 +2395,8 @@ export class GitRepository {
               ? { path: filepath, currentOid, parentOid: parentOids[0] }
               : undefined;
           }
-          return currentOid === parentOids[0] ? undefined : { path: filepath, currentOid, parentOid: parentOids[0] };
+          if (currentOid === parentOids[0] || await this.migratedAuthorOnly(entry, filepath)) return undefined;
+          return { path: filepath, currentOid, parentOid: parentOids[0] };
         }
       }) as AuthorChange[] | undefined)?.filter(Boolean) ?? [];
     };

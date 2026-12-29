@@ -3,6 +3,7 @@ import { readMinutes } from "./reader-tools";
 import { annotationDraft, BookAnnotations, type AnnotationBook, type Source } from "./book-annotations";
 import { BookLookup } from "./book-lookup";
 import { Notice, type App, type TFile, type Vault } from "obsidian";
+import { newNoteText } from './file-authors';
 import { bookAsset, parseBookCard, webUrl, type BookStatus, type BookCard } from "./book-index";
 import { RecentBooks } from "./recent-books";
 import { safeBookTitle } from "./book-title";
@@ -13,7 +14,7 @@ import { removeBook } from "./book-removal";
 import { requestConfirmation } from "./confirm";
 import { pastedImageTargetPath, createVaultAdapter, isImageAttachmentPath, isManagedPath, isPrivatePath, normalizeVaultPath, VAULT_TRANSFER_CHUNK_SIZE } from "./vault";
 import type { ReadingState } from "./reading-state";
-import { readingKeys } from "./reading-markdown";
+import { readingDocument, readingKeys } from "./reading-markdown";
 import type { ExternalBook } from "./external-pdf";
 import type { DownloadProgress } from "./attachment-transfer-machine";
 
@@ -45,11 +46,11 @@ function notePath(vault: Vault, folder: string, name: string, personal: boolean)
   return path;
 }
 
-async function createNote(vault: Vault, path: string, properties: Record<string, string | string[] | number>, body = ""): Promise<TFile> {
+async function createNote(vault: Vault, path: string, properties: Record<string, string | string[] | number>, author:string, body = ""): Promise<TFile> {
   const parent = path.slice(0, path.lastIndexOf("/") + 1).replace(/\/$/, "");
   if (parent && !vault.getFolderByPath(parent)) await vault.createFolder(parent);
   const yaml = Object.entries(properties).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join("\n");
-  return vault.create(path, `---\n${yaml}\n---\n${body}`);
+  return vault.create(path, newNoteText(path,`---\n${yaml}\n---\n${body}`,author));
 }
 
 export async function validateFile(file: File, kind: "cover" | "ebook"): Promise<void> {
@@ -81,10 +82,16 @@ async function importAsset(vault: Vault, file: File | ExternalBook, card: string
       const chunk = "slice" in file ? await file.slice(offset, offset + VAULT_TRANSFER_CHUNK_SIZE).arrayBuffer()
         : (await file.read(offset, Math.min(file.size-offset,VAULT_TRANSFER_CHUNK_SIZE))).buffer as ArrayBuffer;
       hasher.update(new Uint8Array(chunk));
-      await storage.append(temp, chunk);
+      if (offset === 0) {
+        await storage.write(temp, chunk);
+        // A mobile provider can acknowledge a new file before storing its bytes.
+        // Replay only the first chunk, and only to our private staging file.
+        if ((await storage.stat(temp))?.size !== chunk.byteLength) await storage.write(temp, chunk);
+      } else await storage.append(temp, chunk);
     }
     if ("checkUnchanged" in file) await file.checkUnchanged();
-    if ((await storage.stat(temp))?.size !== file.size) throw new Error("附件写入不完整，请重试");
+    const size = (await storage.stat(temp))?.size;
+    if (size !== file.size) throw new Error(`附件写入不完整，请重试（${size ?? "未知"}/${file.size} 字节）`);
     const hash = hasher.digest("hex");
     const path = pastedImageTargetPath(hash, "name" in file ? file.name.split(".").pop() ?? "" : file.format,card);
     const existing = await storage.stat(path);
@@ -129,8 +136,8 @@ export class BookLibrary {
   }
   constructor(private readonly app: App, private readonly username: () => string,
     readonly ensureAsset: (path: string, signal?: AbortSignal, cover?: boolean, onProgress?: DownloadProgress) => Promise<void>, private staged: () => Promise<void>, readonly reading: ReadingState,
-    readonly manageAsset?: (path: string) => void) {
-    this.annotations = new BookAnnotations(app, username, staged);
+    readonly manageAsset?: (path: string) => void, private readonly noteAuthor = username) {
+    this.annotations = new BookAnnotations(app, username, staged, noteAuthor);
     this.recent=new RecentBooks(app.vault.adapter);
   }
 
@@ -215,7 +222,7 @@ export class BookLibrary {
       if (input.ebook || !isReaderBook(ebook, this.app.vault.configDir) || (isPrivatePath(ebook) && input.shared)) throw new Error("无法关联此电子书");
       fm.ebook = pdfLink(ebook);
     }
-    return createNote(this.app.vault, path, fm);
+    return createNote(this.app.vault, path, fm, this.noteAuthor());
   }
 
   async bind(path: string, file: File, expected: string | undefined): Promise<void> {
@@ -249,7 +256,7 @@ export class BookLibrary {
       if (this.card(bookPath) !== card) throw new Error("书籍卡已变更，请重试");
       if (!isPrivatePath(path) && body.includes("私人笔记/")) throw new Error("草稿含私人链接，请先移除私人引用");
     }
-    return createNote(this.app.vault, path, { book: `[[${card.path.replace(/\.md$/i, "")}]]` }, body);
+    return createNote(this.app.vault, path, { book: `[[${card.path.replace(/\.md$/i, "")}]]` }, this.noteAuthor(), body);
   }
 
   async move(path: string): Promise<string> {
@@ -334,7 +341,10 @@ export class BookLibrary {
     if (path) {
       const file = this.card(path);
       const card = parseBookCard(path,this.app.metadataCache.getFileCache(file)?.frontmatter,(target,source)=>this.app.metadataCache.getFirstLinkpathDest(target,source)?.path);
-      if (card?.ebook !== ebook) throw new Error("电子书绑定已变更");
+      if (card?.ebook !== ebook) {
+        const current = readingDocument(await this.app.vault.read(file));
+        if (file.path !== path || parseBookCard(path,current?.fm)?.ebook !== ebook) throw new Error("电子书绑定已变更");
+      }
     }
     await this.reading.markdown.save(ebook,path,undefined,minutes);
     return this.reading.markdown.minutes(ebook);

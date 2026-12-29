@@ -1,5 +1,5 @@
 import type { App } from "obsidian";
-import { ASSETS_PREFIX, FILE_AUTHORS_PATH, PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
+import { ASSETS_PREFIX, PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
 import type { TeamCoreSettings } from "./types";
 import { ensureAgentsGuide, REALTIME_COLLABORATION_RULES } from "./agents-guide";
 import { createVaultAdapter, normalizeVaultPath } from "./vault";
@@ -64,7 +64,7 @@ export function renderAgentsMarkdown(settings: Pick<TeamCoreSettings, "authorDis
     "## 2. 作者归属规则",
     "",
     `- 初始批量导入且尚未被成员编辑过的历史笔记默认显示为 \`${UNCLAIMED_AUTHOR}\`。`,
-    `- 手动作者归属记录在 \`${FILE_AUTHORS_PATH}\`，请通过 MCP 工具 \`set_note_authors\` / \`clear_note_authors\` 修改，不要手改 JSON 结构。`,
+    "- 手动作者归属记录在笔记顶部 YAML 的 `authors:` 列表中，请通过 MCP 工具 `set_note_authors` / `clear_note_authors` 修改。",
     "- 帮他人润色、排版或修复格式时，除非用户明确要求，否则不要将文档作者覆盖为当前用户。",
     "",
     "### 团队成员名称映射",

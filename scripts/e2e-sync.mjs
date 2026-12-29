@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -30,7 +30,12 @@ const issue = 'Blocked.md';
 const conflictNote = 'Conflict fixture.md';
 const conflictNoteB = 'Conflict second.md';
 const read = file => existsSync(desktop.path(file)) ? readFileSync(desktop.path(file), 'utf8') : null;
+const embeddedAuthors = (...paths) => Object.fromEntries(paths.map(path => {
+  const value = read(path)?.match(/^---\r?\n(?:[^\n]*\n)*?authors: (\[[^\n]+\])\r?\n/);
+  return [path,value ? JSON.parse(value[1]) : undefined];
+}));
 let admin = false;
+let minVersion='0.4.0';
 let outage = false;
 let denyGitWrite = false;
 const davRoot = '/fixture-assets/oldeng-team-core-attachments/v1';
@@ -43,12 +48,26 @@ const unrelated = `${davRoot}/sha256/oldeng-team-core-private/v1/index.json`;
 const objects = new Map([[managed, 'managed'], [unrelated, 'unrelated']]);
 const requests = [];
 const routes = new Set(['/fixture.git/info/refs', '/fixture.git/git-upload-pack', '/fixture.git/git-receive-pack']);
+const pluginStore = new Map();
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   const row = { method: req.method, path: url.pathname, status: null };
   requests.push(row);
   res.on('finish', () => { row.status = res.statusCode; });
   const json = (status, object) => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(object));
+  if ((routes.has(url.pathname) || url.pathname.startsWith('/team-core-inbox/api/')) && req.headers['x-team-core-version']!=='0.4.0') return json(426,{minVersion:'0.4.0'});
+  if (url.pathname === '/team-core-inbox/api/version-policy') return json(200,{minVersion});
+  if (url.pathname.startsWith('/fixture-assets/oldeng-team-core-shared-plugins')) {
+    if (req.method==='MKCOL' && admin) return res.writeHead(201).end();
+    if (req.method==='PUT' && admin) {
+      const chunks=[];
+      for await(const chunk of req) chunks.push(chunk);
+      pluginStore.set(url.pathname,Buffer.concat(chunks));
+      return res.writeHead(201).end();
+    }
+    if (req.method==='GET' && pluginStore.has(url.pathname)) return res.writeHead(200).end(pluginStore.get(url.pathname));
+    return json(403,{});
+  }
   if (url.pathname === '/team-core-inbox/api/whoami') return json(200, { username: 'fixture-member', isAdmin: admin });
   if (url.pathname === '/team-core-inbox/api/inbox') return json(200, { items: [] });
   if (url.pathname === `${davRoot}/sha256/${cacheHash}` && ['GET', 'HEAD'].includes(req.method)) {
@@ -148,13 +167,13 @@ try {
     return samples;
   };
   const call = method => evaluate(`(async()=>{await ${sync}.${method}();return true})()`);
-  const manual = async () => {
+  const manual = async (catalog = false) => {
     await evaluate(`(()=>{globalThis.__e2eManual={done:false,error:null};${sync}.runManual().then(()=>{globalThis.__e2eManual.done=true},e=>{globalThis.__e2eManual={done:true,error:String(e)}});})()`);
     const finished = await until(() => evaluate(`(()=>{
       const result=globalThis.__e2eManual;
       if(result.done)return result;
       const modal=Array.from((globalThis.activeDocument??document).querySelectorAll('.modal')).find(m=>m.querySelector('.modal-title')?.textContent==='确认同步公共插件配置');
-      if(modal && /^修改 \\.gitignore$/m.test(modal.innerText) && /以下 1 项/.test(modal.innerText)) {
+      if(modal && (/^修改 \\.gitignore$/m.test(modal.innerText) || (${catalog} && modal.innerText.includes('.team/shared-plugins.json'))) && /以下 1 项/.test(modal.innerText)) {
         Array.from(modal.querySelectorAll('button')).find(b=>b.textContent==='确认同步公共配置')?.click();
       }
       return false;
@@ -199,12 +218,13 @@ try {
     await send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, x, y });
   };
   const openQuickAuthor = async (expected) => {
+    await until(() => evaluate(`!document.querySelector('.modal-container')`), 'previous author dialog fully closed');
     await until(async () => expected.test(await evaluate(`getComputedStyle(${activeTitle},'::after').content`)), 'rendered author pseudo-element');
     await clickTitle(true);
     await until(() => evaluate(`Boolean((globalThis.activeDocument??document).querySelector('.team-core-quick-author-modal'))`), 'quick author modal');
   };
   async function run(id, action, paths = [note, issue]) {
-    if (options['author-only'] && !/^(initialize-real-git|unclaimed-author|commit-history|file-author-manager|assigned-author)/.test(id)) return;
+    if (options['author-only'] && !/^(initialize-real-git|unclaimed-author|commit-history|file-author-manager|assigned-author|chinese-author)/.test(id)) return;
     const offset = requests.length;
     await report.test(id, () => action(() => requests.slice(offset)), async () => ({
       requests: requests.slice(offset), remoteHead: ref(remote), localHead: existsSync(desktop.path('.git/HEAD')) ? ref(desktop.vault) : null,
@@ -244,10 +264,7 @@ try {
   assert.ok(ref(remote), 'Remote initialization is a prerequisite for sync tests');
 
   await run('unclaimed-author-badge-and-claim-modal', async () => {
-    const registry = () => {
-      const raw = read('.team/file-authors.json');
-      return raw ? JSON.parse(raw).files : {};
-    };
+    const registry = () => embeddedAuthors(note);
     await openNote(note);
     await until(() => evaluate(`Boolean(${activeTitle})`), 'unclaimed inline author decoration');
     const state = await evaluate(`(()=>{const title=${activeTitle};return {className:title.className,text:title.textContent,badge:${badgeText},aria:title.getAttribute('aria-description')}})()`);
@@ -264,7 +281,7 @@ try {
     await until(() => registry()[note]?.[0] === 'Claimed Author', 'claim unclaimed note');
     await until(() => evaluate(`${badgeText}===' - Claimed Author'`), 'claimed author badge');
     await openQuickAuthor(/Claimed Author/);
-    await evaluate(`(()=>{const doc=globalThis.activeDocument??document;[...doc.querySelectorAll('.team-core-quick-author-actions button')].find(button=>button.textContent.trim()==='恢复默认')?.click();return true})()`);
+    await evaluate(`(()=>{const doc=globalThis.activeDocument??document;[...doc.querySelectorAll('.team-core-quick-author-actions button')].find(button=>button.textContent.trim()==='清除作者')?.click();return true})()`);
     await until(() => registry()[note] === undefined, 'restore unclaimed default');
     await until(() => evaluate(`${badgeText}===' - 待认领' && !document.querySelector('.team-core-quick-author-modal')`), 'restored unclaimed badge');
     await clickTitle(false);
@@ -357,14 +374,14 @@ try {
     await evaluate(`(async()=>{await ${sync}.publicStagePersistence;return true})()`);
     assert.equal(readFileSync(desktop.path('.git/index')).toString('ascii', 0, 4), 'DIRC');
     assert.equal(head(desktop.vault), before);
-    assert.equal(git(desktop.vault, 'show', `:${added}`), 'Pending before truncation\n');
+    assert.equal(git(desktop.vault, 'show', `:${added}`), '---\nauthors: ["fixture-member"]\n---\nPending before truncation\n');
     assert.equal(git(desktop.vault, 'show', `:${issue}`), updated);
     assert.equal(await evaluate(`${p}.logger.entries().filter(e=>e.level==='warn' && e.message.includes('索引损坏') && e.details?.previousBytes===0).length`), 1);
     assert.equal(await evaluate(`${p}.logger.entries().some(e=>e.message==='Immediate public staging failed')`), false);
     assert.equal(read(privateFile), secretBody);
     await manual();
     assert.equal((await snapshot()).lastError ?? '', '');
-    assert.equal(git(remote, 'show', `HEAD:${added}`), 'Pending before truncation\n');
+    assert.equal(git(remote, 'show', `HEAD:${added}`), '---\nauthors: ["fixture-member"]\n---\nPending before truncation\n');
     assert.equal(git(remote, 'show', `HEAD:${issue}`), updated);
   }, [issue, 'Index recovery.md']);
   await run('weighted-desktop-sync-status-and-details',async rows=>{
@@ -574,7 +591,7 @@ try {
     await settled(1,0);
     await manual();
     await settled(0,0);
-    assert.equal(git(remote,'show','HEAD:Live.md'),'# live refresh\n');
+    assert.equal(git(remote,'show','HEAD:Live.md'),'---\nauthors: ["fixture-member"]\n---\n# live refresh\n');
     const toggle=`[...(globalThis.activeDocument??document).querySelectorAll('.setting-item')].find(el=>el.querySelector('.setting-item-name')?.textContent.trim()==='启用私人笔记多端同步')?.querySelector('.checkbox-container')`;
     try {
       await evaluate(`(async()=>{await app.setting.open();await app.setting.openTabById('team-core');return true})()`);
@@ -605,7 +622,9 @@ try {
   await run('commit-history-filters-file-and-expands-details', async () => {
     await write(historyNote, '# History fixture\n\nA committed history row.\n');
     await manual();
-    await until(() => evaluate(`${sync}.snapshot().state==='synced' && ${JSON.stringify(read(historyNote))}===${JSON.stringify('# History fixture\n\nA committed history row.\n')}`), 'history fixture sync');
+    await until(() => evaluate(`${sync}.snapshot().state==='synced'`), 'history fixture sync');
+    assert.equal(read(historyNote),'---\nauthors: ["fixture-member"]\n---\n# History fixture\n\nA committed history row.\n');
+    assert.equal(git(remote,'show',`HEAD:${historyNote}`),read(historyNote));
     await evaluate(`app.commands.executeCommandById('team-core:open-commit-history');true`);
     await until(() => evaluate(`Boolean(document.querySelector('.team-core-ch-results'))`), 'commit history view');
     await until(() => evaluate(`document.querySelectorAll('.team-core-ch-item').length>0`), 'commit history rows');
@@ -623,17 +642,21 @@ try {
   }, [historyNote]);
 
   await run('file-author-manager-and-inline-author-modal-save-and-clear', async () => {
-    const registry = () => JSON.parse(read('.team/file-authors.json')).files;
+    const registry = () => embeddedAuthors(historyNote);
     await evaluate(`app.commands.executeCommandById('team-core:open-dashboard');true`);
     await until(() => evaluate(`Boolean(document.querySelector('.team-core-history-content'))`), 'team dashboard view');
     await until(() => evaluate(`Boolean([...document.querySelectorAll('button')].find(button=>button.textContent.includes('管理文件作者')))`), 'file author manager button');
     await evaluate(`[...document.querySelectorAll('button')].find(button=>button.textContent.includes('管理文件作者'))?.click()`);
-    await until(() => evaluate(`Boolean(document.querySelector('.team-core-file-authors-modal'))`), 'file author manager modal');
+    await until(() => evaluate(`Boolean(document.querySelector('.team-core-file-authors-modal .team-core-file-authors-editor input[type=text]'))`), 'file author manager modal');
+    const toggleUnset = () => evaluate(`(()=>{const label=[...document.querySelectorAll('.team-core-file-authors-modal label')].find(el=>el.textContent.includes('仅看未设置作者'));label.querySelector('input').click();return [...document.querySelectorAll('.team-core-file-author-path')].map(el=>el.textContent)})()`);
+    const unset = await toggleUnset();
+    assert.ok(unset.includes(note) && !unset.includes(historyNote));
+    assert.ok((await toggleUnset()).includes(historyNote));
     await evaluate(`(()=>{const item=[...document.querySelectorAll('.team-core-file-author-item')].find(el=>el.textContent.includes(${JSON.stringify(historyNote)}));item?.querySelector('input')?.click();return Boolean(item)})()`);
     await evaluate(`(()=>{const input=document.querySelector('.team-core-file-authors-editor input[type=text]');input.value='Manager Author';input.dispatchEvent(new Event('input',{bubbles:true}));[...document.querySelectorAll('.team-core-file-authors-actions button')].find(button=>button.textContent.trim()==='设置作者')?.click();return true})()`);
     await until(() => registry()[historyNote]?.[0] === 'Manager Author', 'manager author assignment');
     assert.deepEqual(registry()[historyNote], ['Manager Author']);
-    await evaluate(`[...document.querySelectorAll('.team-core-file-authors-actions button')].find(button=>button.textContent.trim()==='恢复 Git 历史')?.click()`);
+    await evaluate(`[...document.querySelectorAll('.team-core-file-authors-actions button')].find(button=>button.textContent.trim()==='清除作者')?.click()`);
     await until(() => registry()[historyNote] === undefined, 'manager author clear');
 
     await escape();
@@ -645,10 +668,85 @@ try {
     await until(() => registry()[historyNote]?.join('|') === 'Inline A|Inline B', 'quick author save');
     assert.deepEqual(registry()[historyNote], ['Inline A', 'Inline B']);
     await openQuickAuthor(/Inline A、Inline B/);
-    await evaluate(`(()=>{const doc=globalThis.activeDocument??document;[...doc.querySelectorAll('.team-core-quick-author-actions button')].find(button=>button.textContent.trim()==='恢复默认')?.click();return true})()`);
+    await evaluate(`(()=>{const doc=globalThis.activeDocument??document;[...doc.querySelectorAll('.team-core-quick-author-actions button')].find(button=>button.textContent.trim()==='清除作者')?.click();return true})()`);
     await until(() => registry()[historyNote] === undefined, 'quick author clear');
   }, [historyNote, '.team/file-authors.json']);
 
+  await run('chinese-author-on-create-and-publication-with-live-weekly-list', async () => {
+    const original = await evaluate(`${p}.teamCoreSettings.authorDisplayMappings`);
+    try {
+      await evaluate(`${p}.teamCoreSettings.authorDisplayMappings={'fixture-member':'测试成员'};true`);
+      await evaluate(`app.commands.executeCommandById('team-core:open-dashboard');true`);
+      await until(()=>evaluate(`!!document.querySelector('.team-core-weekly-table tr[title="History fixture.md"]')`),'committed article on dashboard');
+      await write('Local new.md','---\ntags: [test]\n---\nlocal');
+      await evaluate(`${sync}.awaitStaging()`);
+      assert.equal(read('Local new.md'),'---\ntags: [test]\nauthors: ["测试成员"]\n---\nlocal');
+      await until(()=>evaluate(`!!document.querySelector('.team-core-weekly-table tr[title="Local new.md"]')?.textContent.includes('未提交')`),'live weekly local edit');
+      await write('私人笔记/Publish.md','private');
+      await evaluate(`app.fileManager.renameFile(app.vault.getFileByPath('私人笔记/Publish.md'),'Publish.md')`);
+      await evaluate(`${sync}.awaitStaging()`);
+      assert.equal(read('Publish.md'),'---\nauthors: ["测试成员"]\n---\nprivate');
+      assert.equal(read(note),'# Initial public\n');
+      await call('syncPublicNotes');
+      await until(()=>evaluate(`Boolean([...document.querySelectorAll('.team-core-weekly-table tr[title="Local new.md"]')].some(row=>!row.textContent.includes('未提交')))`),'committed weekly row after sync');
+    } finally { await evaluate(`${p}.teamCoreSettings.authorDisplayMappings=${JSON.stringify(original)};true`); }
+  });
+  await run('minimum-version-blocks-public-sync-and-recovers',async()=>{
+    const file='Version gate.md',before=head(remote),dialog=`document.querySelector('.team-core-restart-modal')`;
+    const prompt=()=>until(()=>evaluate(`${dialog}?.innerText.includes('请先更新插件版本')&&${dialog}.innerText.includes('9.9.9')`),'upgrade required');
+    await write(file,'before upgrade');await evaluate(`${sync}.awaitStaging()`);
+    const offset=requests.length;
+    try {
+      minVersion='9.9.9';await evaluate(`${p}.checkVersionPolicy()`);
+      await prompt();await clickModalButton('稍后处理');
+      await until(()=>evaluate(`!${dialog}`),'policy prompt dismissed');
+      await manual();await prompt();
+      assert.equal(head(remote),before);assert.ok(!tree(remote).includes(file));
+      assert.ok(requests.slice(offset).some(r=>r.path.endsWith('/version-policy')&&r.status===200));
+      assert.ok(!requests.slice(offset).some(r=>routes.has(r.path)));
+      if(options.screenshots)await until(()=>evaluate(`!document.querySelector('.notice')`),'upgrade prompt unobstructed',16000);
+      await desktop.screenshot('desktop-v040-version-gate');
+      await clickModalButton('稍后处理');
+    } finally {minVersion='0.4.0';await evaluate(`${p}.checkVersionPolicy()`);}
+    await manual();assert.notEqual(head(remote),before);
+    assert.equal(git(remote,'show','HEAD:'+file),read(file));assert.equal((await snapshot()).state,'synced');
+  });
+  await run('remote-unclaimed-pull-and-dashboard-ignore-author-migration',async()=>{
+    const writer=join(root,'migration-writer'),legacy='Legacy article.md',incoming='Remote draft.md';
+    const legacyText='# Legacy article\n',signed='---\nauthors: ["小林"]\n---\n'+legacyText,raw='# Remote draft\n';
+    const commit=message=>{git(writer,'add','-A');git(writer,'-c','user.name=Fixture Remote','-c','user.email=remote@example.invalid','commit','-m',message);};
+    git(root,'clone',remote,writer);mkdirSync(join(writer,'.team'),{recursive:true});
+    writeFileSync(join(writer,legacy),legacyText);
+    writeFileSync(join(writer,'.team/file-authors.json'),JSON.stringify({version:1,files:{[legacy]:['小林']}}));
+    git(writer,'add','-f','.team/file-authors.json');
+    const past=new Date(Date.now()-12*86400000).toISOString();
+    env.GIT_AUTHOR_DATE=env.GIT_COMMITTER_DATE=past;
+    try {commit('Legacy book before weekly window');}finally{delete env.GIT_AUTHOR_DATE;delete env.GIT_COMMITTER_DATE;}
+    git(writer,'push','origin','main');await manual();
+    assert.equal(read(legacy),legacyText);
+    const active='app.workspace.activeLeaf.view.contentEl';
+    const metrics=()=>evaluate(`(()=>{const root=${active},n=sel=>parseInt(root.querySelector(sel)?.textContent);return {heat:n('.team-core-contribution-total'),week:n('.team-core-weekly-count'),paths:[...root.querySelectorAll('.team-core-weekly-table tbody tr')].map(e=>e.title)}})()`);
+    const refresh=async()=>{
+      await until(()=>evaluate(`!!${active}.querySelector('.team-core-weekly-refresh')`),'dashboard ready');
+      await evaluate(`${active}.querySelector('.team-core-weekly-refresh').click()`);
+      return until(async()=>{const m=await metrics();return m.heat&&m.week&&m.paths.length&&m;},'rendered dashboard metrics');
+    };
+    const before=await refresh();assert.ok(!before.paths.includes(legacy));
+    writeFileSync(join(writer,legacy),signed);git(writer,'rm','.team/file-authors.json');
+    commit('Migrate file authors to frontmatter');git(writer,'push','origin','main');await manual();
+    assert.equal(read(legacy),signed);assert.equal(read('.team/file-authors.json'),null);
+    const migrated=await refresh();assert.deepEqual(migrated,before);
+    writeFileSync(join(writer,incoming),raw);commit('Add remote unclaimed note');git(writer,'push','origin','main');await manual();
+    await until(()=>evaluate(`!!app.vault.getFileByPath('${incoming}')`),'remote file in vault');await evaluate(`${sync}.awaitStaging()`);
+    const after=await refresh();report.data.migration={before,migrated,after};
+    assert.equal(after.heat,before.heat+1);assert.equal(after.week,before.week+1);
+    assert.ok(after.paths.includes(incoming)&&!after.paths.includes(legacy));
+    assert.equal(read(incoming),raw);assert.equal(head(desktop.vault),head(writer));
+    await desktop.screenshot('desktop-v040-dashboard');
+    await until(()=>evaluate(`(()=>{const el=${active}.querySelector('.team-core-weekly-table tr[title="Remote draft.md"]');if(!el)return false;el.scrollIntoView({block:'center',behavior:'instant'});const r=el.getBoundingClientRect();return el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))})()`),'visible remote article');
+    assert.ok(await evaluate(`(()=>{const wrap=${active}.querySelector('.team-core-weekly-table-wrap'),cell=wrap.querySelector('.team-core-weekly-date');return wrap.scrollWidth<=wrap.clientWidth+1&&cell.scrollWidth<=cell.clientWidth+1&&cell.getBoundingClientRect().right<=wrap.getBoundingClientRect().right+1})()`),'weekly date fully visible in the dashboard pane');
+    await desktop.screenshot('desktop-v040-weekly');
+  },['Legacy article.md','Remote draft.md']);
   await run('advanced-settings-dangerous-action-requires-confirmation', async rows => {
     admin = true;
     await evaluate(`(async()=>{await app.setting.open();await app.setting.openTabById('team-core');return true})()`);
@@ -671,7 +769,7 @@ try {
     const source = 'Author source.md';
     const target = 'Author renamed.md';
     const author = 'Fixture Author';
-    const registry = () => JSON.parse(read('.team/file-authors.json')).files;
+    const registry = () => embeddedAuthors(source,target);
     await write(source, '# Author assignment fixture\n');
     await evaluate(`(async()=>{await ${p}.authorService.setAuthors([${JSON.stringify(source)}],[${JSON.stringify(author)}]);return true})()`);
     assert.deepEqual(registry()[source], [author]);
@@ -680,7 +778,8 @@ try {
     assert.equal(registry()[source], undefined);
     assert.deepEqual(registry()[target], [author]);
     assert.equal(read(source), null);
-    assert.equal(read(target), '# Author assignment fixture\n');
+    assert.equal(read(target), '---\nauthors: ["Fixture Author"]\n---\n# Author assignment fixture\n');
+    assert.equal(read('.team/file-authors.json'),null);
     await evaluate(`(async()=>{await ${sync}.publicStagePersistence;return true})()`);
     assert.equal(await evaluate(`${p}.logger.entries().some(e=>e.message==='Immediate public staging failed')`), false);
   });
@@ -726,6 +825,31 @@ try {
     await until(() => evaluate(`document.querySelector('.modal')?.textContent.includes('${cachePath}')`), 'cache manager');
     await escape();
     await until(() => evaluate(`!document.querySelector('.modal')`), 'cache manager closed');
+  });
+  await run('admin-webdav-snapshot-and-pull-only-member-reinstall',async rows=>{
+    const dir='.obsidian/plugins/fixture-plugin/';
+    desktop.put(dir+'manifest.json',JSON.stringify({id:'fixture-plugin',name:'Fixture',version:'1.0.0'}));
+    desktop.put(dir+'main.js','// fixture v1');
+    desktop.put(dir+'data.json','{"color":"red"}');
+    const publish=()=>evaluate(`${sync}.publishSharedPluginV2('fixture-plugin',{enabled:false,forceConfigOverride:false})`);
+    admin=true;
+    await publish();
+    await manual(true);
+    assert.equal(JSON.parse(git(remote,'show','HEAD:.team/shared-plugins.json')).version,2);
+    assert.equal(pluginStore.size,2);
+    assert.ok(!git(remote,'ls-tree','-r','--name-only','HEAD').includes(dir));
+    const offset=rows().length;
+    admin=false;
+    await assert.rejects(publish(),/管理员/);
+    desktop.put(dir+'data.json','{"color":"blue"}');
+    desktop.put(dir+'main.js','// local');
+    await evaluate(`${sync}.syncSharedPluginsV2Now('fixture-plugin')`);
+    assert.equal(read(dir+'main.js'),'// fixture v1');
+    assert.equal(read(dir+'data.json'),'{"color":"blue"}');
+    const before=head(remote);
+    await manual();
+    assert.equal(head(remote),before);
+    assert.ok(!rows().slice(offset).some(row=>['PUT','MKCOL'].includes(row.method)));
   });
   await run('admin-git-rejection-leaves-webdav-and-local-untouched', async rows => {
     admin = true;

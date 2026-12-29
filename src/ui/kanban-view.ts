@@ -35,6 +35,7 @@ const LANE_ACCENTS = [
 ] as const;
 
 export interface KanbanViewCallbacks {
+  noteText: (path:string,text:string)=>string;
   reading: ReadingState;
   onOpenAsMarkdown: (leaf: WorkspaceLeaf) => Promise<void>;
   onPullInbox: () => Promise<void>;
@@ -1517,7 +1518,7 @@ export class TeamCoreKanbanView extends TextFileView {
         const existing = this.app.vault.getAbstractFileByPath(targetPath);
         if (!existing) {
           const tagsLine = card.tags.length ? `\n\n${card.tags.map((t) => `#${t}`).join(" ")}` : "";
-          await this.app.vault.create(targetPath, `# ${safeTitle}\n\n${card.bodyText}${tagsLine}\n`);
+          await this.app.vault.create(targetPath, this.callbacks.noteText(targetPath,`# ${safeTitle}\n\n${card.bodyText}${tagsLine}\n`));
         }
         const suffix = [
           card.tags.map((t) => `#${t}`).join(" "),

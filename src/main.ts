@@ -17,7 +17,7 @@ import { ConflictEditorModal } from "./conflict-ui";
 import { requestConfirmation, requestDeletionConfirmation, type DeletionRestoreItem } from "./confirm";
 import { createVaultAdapter, isHiddenAssetsFolderPath, isPrivatePath } from "./vault";
 import { GitRepository } from "./git";
-import { createEmptyFileAuthorRegistry, FileAuthorService } from "./file-authors";
+import { createEmptyFileAuthorRegistry, currentAuthorName, FileAuthorService, newNoteText } from "./file-authors";
 import { AuthorDisplayService } from "./author-display";
 import { AGENTS_GUIDE_PATH, FILE_AUTHORS_PATH, MANIFEST_PATH, PRIVATE_FOLDER, UNCLAIMED_AUTHOR } from "./constants";
 import type { SerializedPluginData } from "./persistence";
@@ -31,6 +31,7 @@ import type { Editor } from "obsidian";
 import { AGENTS_MD_PATH, CLAUDE_MD_PATH, PROJECT_MCP_CONFIG_PATH, copyExternalAiPrompt, syncAiWorkspaceFiles } from "./ai-workspace";
 import { encodeClipperPairingCode, generateClipperToken } from "./clipper-bridge";
 import { InboxReceipts, pullRemoteInboxToPrivateNote } from "./inbox-pull";
+import { InboxRouteError, syncInboxRoute, type InboxTarget } from "./inbox-routing";
 import { createDefaultKanbanMarkdown, isKanbanBoardFrontmatter } from "./kanban-parser";
 import { boardOpenMode, setBoardOpenMode, type OpenMode } from "./kanban-settings";
 import { trackMobileKeyboard } from "./ui/mobile-keyboard";
@@ -42,11 +43,13 @@ import { ReadingStore } from "./reading-store";
 import { BookCardBanners } from "./ui/book-card-banner";
 import { ledgerLanguage } from "./reading-markdown";
 import { renderReadingLedger } from "./ui/reading-ledger";
-import { blurAndroidEditor, BookReaderView, READER_VIEW_TYPE, openBookReader } from "./ui/book-reader-view";
+import { blurAndroidEditor, BookReaderView, READER_VIEW_TYPE, openBookReader, setLazyHydratingReaderLeaf } from "./ui/book-reader-view";
 import { BOOKSHELF_VIEW_TYPE, BookNoteModal, BookshelfView } from "./ui/bookshelf-view";
 import { EXTERNAL_PDF_LABEL, EXTERNAL_PDF_VIEW, ExternalPdfView, openLocalPdf, openPdfStart, READER_FORMATS } from "./ui/external-pdf-view";
 import { isReaderBook } from "./standalone-pdf";
 import { applyParagraphSpacing } from "./editor-spacing";
+import { normalizeAppliedSharedPlugins, type AppliedSharedPluginsMap } from "./shared-plugins-v2";
+import { checkRemoteVersionPolicy, setClientVersion, VersionGateError, type VersionPolicy } from "./version-policy";
 
 function createInstallationId(): string {
   const bytes = new Uint8Array(24);
@@ -77,6 +80,10 @@ export default class TeamCorePlugin extends Plugin {
   private pullingQqInbox = false;
   private lastQqInboxPullAt = 0;
   private readonly noteWindows = new Set<Window>();
+  private restoringGhostTabs = false;
+  private versionUpgradeModalOpen = false;
+  private notifiedUpdateVersion = "";
+  private sharedPluginsApplied: AppliedSharedPluginsMap = {};
 
   private trackNoteWindow(win: Window): void {
     this.noteWindows.add(win);
@@ -85,6 +92,7 @@ export default class TeamCorePlugin extends Plugin {
 
   async onload(): Promise<void> {
     const onloadStart=performance.now();
+    setClientVersion(this.manifest.version);
     this.registerMarkdownCodeBlockProcessor("interactive-html", renderInteractiveBlock);
     if (Platform.isMobile) trackMobileKeyboard(this,window);
     const loadDataStart=performance.now();
@@ -95,6 +103,14 @@ export default class TeamCorePlugin extends Plugin {
     const openLocalStateMs=performance.now()-localStateStart;
     const { config: storedData, local, privateSyncState, state } = this.files;
     this.persistentData = this.files.settings;
+    if (local.inboxBoard !== undefined) {
+      const archive = local.archivedInboxBoard;
+      if (archive === undefined) await state.update({archivedInboxBoard:local.inboxBoard});
+      if (archive === undefined || JSON.stringify(archive) === JSON.stringify(local.inboxBoard)) await state.remove(["inboxBoard"]);
+      const keys = "archivedInboxBoard / inboxBoard";
+      new Notice(`旧收件箱卡片已保留在插件目录 local-state.json（${keys}），请核对未入笔记的卡片。`, 15000);
+    }
+    this.sharedPluginsApplied = normalizeAppliedSharedPlugins(local.sharedPluginsApplied);
     this.inboxReceipts = new InboxReceipts(local.inboxReceipts, inboxReceipts => state.update({ inboxReceipts }));
     this.teamCoreSettings = mergeSettings({ ...storedData, privateSyncState });
     if (this.teamCoreSettings.privateSyncState.unavailable) new Notice(PRIVATE_STATE_ERROR, 15_000);
@@ -142,6 +158,12 @@ export default class TeamCorePlugin extends Plugin {
       onSnapshot: (snapshot) => this.updateSnapshot(snapshot),
       onNotice: (message) => new Notice(message),
       onRestartRequired: () => this.openRestartRequiredModal(),
+      onVersionUpgradeRequired: (policy, message) => this.openVersionUpgradeModal(policy, true, message),
+      getSharedPluginsApplied: () => this.sharedPluginsApplied,
+      onSharedPluginsApplied: async (applied) => {
+        await state.update({ sharedPluginsApplied: applied });
+        this.sharedPluginsApplied = applied;
+      },
       onPrivateSettings: fields => this.persistentData.update(fields),
       onPrivateSyncState: async (state) => {
         await this.files.privateState.update({ value: state });
@@ -173,6 +195,7 @@ export default class TeamCorePlugin extends Plugin {
       getAuthorDisplay: () => this.authorDisplayService(),
       getLocalChangeSnapshot: () => this.coordinator.getLocalChangeSnapshot(),
       triggerSync: target => this.coordinator.runBridgeSync(target),
+      publishDraft: (file,target,authors) => this.coordinator.publishFromBridge(file,target,authors),
       history: () => new GitRepository(createVaultAdapter(this.app.vault.adapter), this.teamCoreSettings, this.logger, this.app.vault.configDir),
       discard: item => this.coordinator.discardLocalChange(item),
       checkEditor: (path, body) => {
@@ -187,6 +210,7 @@ export default class TeamCorePlugin extends Plugin {
       preview: (...args) => this.inlineAi?.preview(...args) ?? Promise.resolve(false),
       refreshAuthorDisplays: () => this.refreshAuthorDisplays(),
       onAttachmentImported: path => this.coordinator.markAttachmentImported(path),
+      refreshInboxRoute: () => this.refreshInboxRoute(),
       logger: this.logger
     });
     const desktop = desktopTools(Platform);
@@ -254,7 +278,7 @@ export default class TeamCorePlugin extends Plugin {
       }
     }
     this.books = new BookLibrary(this.app, () => this.teamCoreSettings.gitUsername, (...args) => this.coordinator.ensurePublicAsset(...args),()=>this.coordinator.awaitStaging(),reading,
-      path => new AttachmentManager(this.app, this.coordinator, path).open());
+      path => new AttachmentManager(this.app, this.coordinator, path).open(), () => currentAuthorName(this.teamCoreSettings));
     const recent=this.books.recent;
     this.register(()=>recent.shutdown());
     this.registerEvent(this.app.vault.on("delete",file=>recent.invalidate(file.path)));
@@ -263,7 +287,7 @@ export default class TeamCorePlugin extends Plugin {
     this.registerView(BOOKSHELF_VIEW_TYPE, (leaf) => new BookshelfView(leaf, this.books));
     this.addChild(new BookCardBanners(this.app, this.books, reading, this.inlineAi));
     annotationPreview(this,this.books.annotations);
-    this.registerView(READER_VIEW_TYPE, (leaf) => new BookReaderView(leaf, this.books, reading, this.logger, this.inlineAi));
+    this.registerView(READER_VIEW_TYPE, (leaf) => new BookReaderView(leaf, this.books, reading, this.logger, this.inlineAi, () => this.teamCoreSettings));
     this.registerMarkdownCodeBlockProcessor(ledgerLanguage, (source, el) => renderReadingLedger(this.app, this.books, source, el));
     if (Platform.isDesktopApp) {
       this.registerView(EXTERNAL_PDF_VIEW,leaf=>new ExternalPdfView(leaf,reading));
@@ -271,6 +295,7 @@ export default class TeamCorePlugin extends Plugin {
       this.registerObsidianProtocolHandler("team-core-pdf",data=>openLocalPdf(this.app,data.pdf ?? data.file ?? data.path));
     }
     this.registerView(KANBAN_VIEW_TYPE, (leaf) => new TeamCoreKanbanView(leaf, {
+      noteText: (path,text) => newNoteText(path,text,currentAuthorName(this.teamCoreSettings)),
       reading,
       onOpenAsMarkdown: async (targetLeaf) => this.openKanbanLeafAsMarkdown(targetLeaf),
       onPullInbox: async () => this.pullQqInbox(true)
@@ -279,7 +304,7 @@ export default class TeamCorePlugin extends Plugin {
       savePastedImages: (images, sourceFile) => this.coordinator.savePastedImages(images, sourceFile),
       onSwitchToMarkdown: (targetLeaf, file) => this.openOutlineLeafAsMarkdown(targetLeaf, file)
     }));
-    const createSuggest = new WikiLinkCreateSuggest(this.app);
+    const createSuggest = new WikiLinkCreateSuggest(this.app, () => currentAuthorName(this.teamCoreSettings));
     this.registerEditorSuggest(createSuggest);
     // Prioritize ahead of Obsidian's built-in [[ suggestor ONLY when no existing note matches
     // (onTrigger returns null whenever any existing note matches, keeping native suggest untouched).
@@ -386,6 +411,10 @@ export default class TeamCorePlugin extends Plugin {
     this.registerEvent(this.app.vault.on("modify", (file) => {
       if (!(file instanceof TFile)) return;
       if (file.path === FILE_AUTHORS_PATH) this.invalidateFileAuthors();
+      else if (file.extension === "md") {
+        this.authorService.invalidatePath(file.path);
+        void this.refreshNoteAuthors(file);
+      }
       this.coordinator.markFileChanged(file,records.isWriting(file.path));
     }));
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
@@ -421,10 +450,14 @@ export default class TeamCorePlugin extends Plugin {
         void this.coordinator.ensureAttachmentsForFile(file);
       }
     }));
-    this.registerEvent(this.app.workspace.on("layout-change", () => void this.refreshNoteAuthors()));
+    this.registerEvent(this.app.workspace.on("layout-change", () => {
+      void this.refreshNoteAuthors();
+      void this.restoreGhostTabs();
+    }));
     this.app.workspace.onLayoutReady(() => {
+      void this.restoreGhostTabs();
       this.registerEvent(this.app.vault.on("create", (file) => {
-        if (file instanceof TFile) this.coordinator.markFileChanged(file,records.isWriting(file.path));
+        if (file instanceof TFile) this.coordinator.markFileCreated(file,records.isWriting(file.path));
       }));
       void this.coordinator.prepareLocalVault()
         .then(() => this.coordinator.recoverPublicSyncTransaction())
@@ -433,7 +466,8 @@ export default class TeamCorePlugin extends Plugin {
         .finally(() => this.coordinator.start());
       void this.refreshNoteAuthors();
       void this.syncAiBridgeState();
-      void this.pullQqInbox(false);
+      void this.refreshInboxRoute().then(() => this.pullQqInbox(false)).catch((error: unknown) => new Notice(String(error)));
+      void this.checkVersionPolicy();
     });
     this.registerInterval(window.setInterval(() => {
       if (document.visibilityState !== "hidden") void this.pullQqInbox(false);
@@ -459,16 +493,83 @@ export default class TeamCorePlugin extends Plugin {
     document.querySelectorAll(".team-core-switch-kanban-action").forEach((el) => el.remove());
   }
 
+  private routedToBoard = false;
+  private routing = Promise.resolve();
+
+  refreshInboxRoute(select = false, change:Partial<InboxTarget> = {}): Promise<void> {
+    const next = this.routing.then(() => this.persistInboxRoute(select,change));
+    this.routing = next.catch(() => undefined);
+    return next;
+  }
+
+  private async persistInboxRoute(select: boolean, change:Partial<InboxTarget>): Promise<void> {
+    const {inboxTargetNotePath,inboxTargetSection,inboxFeedbackSection,inboxTargetMode} = this.teamCoreSettings;
+    const target: InboxTarget = {inboxTargetNotePath,inboxTargetSection,inboxFeedbackSection,inboxTargetMode,...change};
+    const board = await syncInboxRoute(this.app,target,select);
+    if (board) {
+      target.inboxTargetMode = "board";
+      if (!this.routedToBoard || inboxTargetNotePath !== target.inboxTargetNotePath) {
+        await this.persistentData.update({...target,inboxTargetSection:undefined,inboxFeedbackSection:undefined});
+      }
+    } else if (select) {
+      target.inboxTargetMode = "note";
+      await this.persistentData.update(target);
+    }
+    this.routedToBoard = board;
+    Object.assign(this.teamCoreSettings,target);
+  }
+
   async saveSettings(): Promise<void> {
     for (const win of this.noteWindows) applyParagraphSpacing(win.document.body, this.teamCoreSettings.editorParagraphSpacing);
     // Private settings are committed by the coordinator under the sync lock.
     // A queued save of unrelated public settings must not restore an old target.
     const settings = Object.fromEntries(Object.entries(this.teamCoreSettings).filter(([key]) => !key.startsWith("private") && !key.startsWith("publicSyncTransaction")));
+    if (this.routedToBoard) { delete settings.inboxTargetSection; delete settings.inboxFeedbackSection; }
     await this.persistentData.update(settings);
     this.authorService = this.createFileAuthorService();
     void this.refreshNoteAuthors();
     this.coordinator?.start();
     await this.syncAiBridgeState();
+  }
+
+  private async restoreGhostTabs(): Promise<void> {
+    if (this.restoringGhostTabs) return;
+    this.restoringGhostTabs = true;
+    try {
+      const teamViewTypes = new Set([
+        READER_VIEW_TYPE,
+        BOOKSHELF_VIEW_TYPE,
+        KANBAN_VIEW_TYPE,
+        OUTLINE_MINDMAP_VIEW_TYPE,
+        MINDMAP_VIEW_TYPE,
+        DASHBOARD_VIEW_TYPE,
+        COMMIT_HISTORY_VIEW_TYPE,
+        LOCAL_CHANGES_VIEW_TYPE,
+        EXTERNAL_PDF_VIEW
+      ]);
+      const targets: WorkspaceLeaf[] = [];
+      this.app.workspace.iterateAllLeaves((leaf) => {
+        if (!leaf.isDeferred) return;
+        const viewType = leaf.getViewState().type;
+        if (typeof viewType !== "string" || !teamViewTypes.has(viewType)) return;
+        const icon = typeof leaf.view?.getIcon === "function" ? leaf.view.getIcon() : "";
+        if (leaf.getDisplayText() === viewType || icon === "lucide-ghost" || icon === "ghost") {
+          targets.push(leaf);
+        }
+      });
+      if (!targets.length) return;
+      for (const leaf of targets) {
+        setLazyHydratingReaderLeaf(leaf, true);
+        try {
+          await leaf.loadIfDeferred().catch(() => undefined);
+        } finally {
+          setLazyHydratingReaderLeaf(leaf, false);
+        }
+      }
+      if (targets.some(leaf => !leaf.isDeferred)) this.app.workspace.requestSaveLayout();
+    } finally {
+      this.restoringGhostTabs = false;
+    }
   }
 
   private sendToAi(editor: Editor, file: TFile | null): void {
@@ -633,10 +734,10 @@ export default class TeamCorePlugin extends Plugin {
     this.register(() => observer.disconnect());
   }
 
-  private async refreshNoteAuthors(): Promise<void> {
+  private async refreshNoteAuthors(changed?: TFile): Promise<void> {
     const views = this.app.workspace.getLeavesOfType("markdown")
       .map((leaf) => leaf.view)
-      .filter((view): view is MarkdownView => view instanceof MarkdownView);
+      .filter((view): view is MarkdownView => view instanceof MarkdownView && (!changed || view.file === changed));
     await Promise.all(views.map((view) => this.decorateNoteAuthors(view)));
   }
 
@@ -648,10 +749,10 @@ export default class TeamCorePlugin extends Plugin {
   private createFileAuthorService(): FileAuthorService {
     const vault = createVaultAdapter(this.app.vault.adapter);
     const repository = new GitRepository(vault, this.teamCoreSettings, this.logger, this.app.vault.configDir);
-    return new FileAuthorService(vault, repository, () => {
-      this.coordinator.markManagedPathChanged(FILE_AUTHORS_PATH);
+    return new FileAuthorService(vault, repository, path => {
+      this.coordinator.markManagedPathChanged(path);
       void this.refreshNoteAuthors();
-    }, this.authorDisplayService());
+    }, this.authorDisplayService(), this.app.vault);
   }
 
   private authorDisplayService(): AuthorDisplayService {
@@ -712,7 +813,7 @@ export default class TeamCorePlugin extends Plugin {
   }
 
   private async openQuickAuthorModal(filepath: string, currentAuthors: string[]): Promise<void> {
-    const registry = await this.authorService.getRegistry().catch(() => createEmptyFileAuthorRegistry());
+    const registry = await this.authorService.getRegistry([filepath], true).catch(() => createEmptyFileAuthorRegistry());
     const hasManualAssignment = Boolean(registry.files[filepath]?.length);
     const display = this.authorDisplayService();
     const known = new Set<string>();
@@ -762,6 +863,9 @@ export default class TeamCorePlugin extends Plugin {
     if (publicHistoryChanged) {
       this.authorService.invalidate();
       void this.refreshNoteAuthors();
+      for (const leaf of this.app.workspace.getLeavesOfType(DASHBOARD_VIEW_TYPE)) {
+        if (leaf.view instanceof TeamCoreDashboardView) void leaf.view.render();
+      }
     }
     if (!this.statusBar) return;
     const progress = snapshot.progress;
@@ -807,8 +911,10 @@ export default class TeamCorePlugin extends Plugin {
     this.pullingQqInbox = true;
     this.lastQqInboxPullAt = Date.now();
     try {
+      await this.refreshInboxRoute();
       const result = await pullRemoteInboxToPrivateNote(this.app, this.teamCoreSettings, {
         receipts: this.inboxReceipts,
+        refreshRoute: () => this.refreshInboxRoute(),
         onReceiptCleanupError: (error) => this.logger.warn("Unable to compact confirmed inbox receipts", { error })
       });
       if (result.pulled > 0) {
@@ -823,7 +929,9 @@ export default class TeamCorePlugin extends Plugin {
         new Notice(result.acknowledged > 0 ? `已向服务器确认 ${result.acknowledged} 条本地已有消息` : "当前没有新的灵感");
       }
     } catch (error) {
-      if (interactive) {
+      if (error instanceof VersionGateError) {
+        this.openVersionUpgradeModal(error.policy, true, error.message);
+      } else if (interactive || error instanceof InboxRouteError) {
         new Notice(error instanceof Error ? error.message : "拉取灵感失败", 8000);
       } else {
         this.logger.debug("静默拉取灵感跳过", { error: error instanceof Error ? error.message : String(error) });
@@ -1027,7 +1135,7 @@ export default class TeamCorePlugin extends Plugin {
       idx += 1;
       candidate = `${PRIVATE_FOLDER}/新建看板 ${idx}.md`;
     }
-    const created = await this.app.vault.create(candidate, createDefaultKanbanMarkdown());
+    const created = await this.app.vault.create(candidate, newNoteText(candidate,createDefaultKanbanMarkdown(),currentAuthorName(this.teamCoreSettings)));
     await this.openFileInKanban(created);
   }
 
@@ -1091,7 +1199,8 @@ export default class TeamCorePlugin extends Plugin {
       void this.coordinator.ensureAttachmentsForFile(file);
     }
     const existingLeaf = targetLeaf ?? this.app.workspace.getLeavesOfType(OUTLINE_MINDMAP_VIEW_TYPE)
-      .find((leaf) => leaf.view instanceof OutlineMindmapView && leaf.view.file?.path === file.path);
+      .find((leaf) => (leaf.view instanceof OutlineMindmapView && leaf.view.file?.path === file.path)
+        || leaf.getViewState().state?.file === file.path);
     const leaf = existingLeaf ?? this.app.workspace.getLeaf(false);
     await leaf.setViewState({ type: OUTLINE_MINDMAP_VIEW_TYPE, active: true, state: { file: file.path } });
     await this.app.workspace.revealLeaf(leaf);
@@ -1151,7 +1260,8 @@ export default class TeamCorePlugin extends Plugin {
     try { await this.setKanbanPreferredMode(file, "kanban"); }
     catch { new Notice("无法保存看板打开方式，请检查文末的看板设置。"); }
     const existingLeaf = targetLeaf ?? this.app.workspace.getLeavesOfType(KANBAN_VIEW_TYPE)
-      .find((leaf) => leaf.view instanceof TeamCoreKanbanView && leaf.view.file?.path === file.path);
+      .find((leaf) => (leaf.view instanceof TeamCoreKanbanView && leaf.view.file?.path === file.path)
+        || leaf.getViewState().state?.file === file.path);
     const leaf = existingLeaf ?? this.app.workspace.getLeaf(false);
     this.markdownFallback.delete(leaf);
     await leaf.setViewState({ type: KANBAN_VIEW_TYPE, active: true, state: { file: file.path } });
@@ -1399,6 +1509,27 @@ export default class TeamCorePlugin extends Plugin {
     new RestartRequiredModal(this.app, () => { this.restartRequiredModalOpen = false; }).open();
   }
 
+  private async checkVersionPolicy(): Promise<void> {
+    const result = await checkRemoteVersionPolicy(this.teamCoreSettings, this.manifest.version);
+    if (!result || result.status === "ok") return;
+    if (result.status === "blocked") {
+      this.openVersionUpgradeModal(result.policy, true);
+      return;
+    }
+    const latest = result.policy.latestVersion ?? "";
+    if (latest && latest === this.notifiedUpdateVersion) return;
+    this.notifiedUpdateVersion = latest;
+    this.openVersionUpgradeModal(result.policy, false);
+  }
+
+  private openVersionUpgradeModal(policy: VersionPolicy, required: boolean, customMessage?: string): void {
+    if (this.versionUpgradeModalOpen) return;
+    this.versionUpgradeModalOpen = true;
+    new VersionUpgradeModal(this.app, this.manifest.version, policy, required, customMessage, () => {
+      this.versionUpgradeModalOpen = false;
+    }).open();
+  }
+
   private persistDiagnosticLogs(entries: readonly LogEntry[]): void {
     void this.files.diagnostics.update({ entries: [...entries] }).catch((error: unknown) => {
       console.warn("[Oldeng Team Core] 无法持久化诊断日志", error);
@@ -1470,6 +1601,48 @@ class RestartRequiredModal extends Modal {
         });
     } else {
       new ButtonComponent(actions).setButtonText("知道了").setCta().onClick(() => this.close());
+    }
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
+    this.onDismiss();
+  }
+}
+
+class VersionUpgradeModal extends Modal {
+  constructor(
+    hostApp: App,
+    private readonly currentVersion: string,
+    private readonly policy: VersionPolicy,
+    private readonly required: boolean,
+    private readonly customMessage: string | undefined,
+    private readonly onDismiss: () => void
+  ) {
+    super(hostApp);
+  }
+
+  onOpen(): void {
+    this.modalEl.addClass("team-core-restart-modal");
+    this.titleEl.setText(this.required ? "请先更新插件版本" : "发现新版本");
+    const targetVersion = this.required
+      ? (this.policy.minVersion ?? this.policy.latestVersion ?? "")
+      : (this.policy.latestVersion ?? "");
+    const message = this.customMessage || this.policy.message || (this.required
+      ? `当前插件版本（${this.currentVersion}）低于团队服务器最低要求${targetVersion ? `（${targetVersion}）` : ""}，已暂停同步。请更新插件并重启 Obsidian 后继续使用。`
+      : `当前插件版本为 ${this.currentVersion}，团队已发布新版本${targetVersion ? `（${targetVersion}）` : ""}，建议尽快更新以获取最新功能与兼容性改进。`);
+    this.contentEl.createEl("p", { text: message });
+    const actions = this.contentEl.createDiv("team-core-restart-actions");
+    new ButtonComponent(actions).setButtonText(this.required ? "稍后处理" : "暂不更新").onClick(() => this.close());
+    const url = this.policy.downloadUrl?.trim();
+    if (url && /^https?:\/\//i.test(url)) {
+      new ButtonComponent(actions)
+        .setButtonText("打开更新页面")
+        .setCta()
+        .onClick(() => {
+          window.open(url, "_blank", "noopener,noreferrer");
+          this.close();
+        });
     }
   }
 

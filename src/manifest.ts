@@ -10,6 +10,24 @@ export function assetObjectId(entry: Pick<AssetManifestEntry | AssetRetentionRec
   return `${entry.sha256}:${entry.size}`;
 }
 
+/** Only a unique content identity moving from one path to another proves a rename. */
+export function uniqueAssetRenames(before: AssetManifest, after: AssetManifest): Map<string,string> {
+  const index = (manifest: AssetManifest) => {
+    const paths = new Map<string,string>();
+    for (const [path,entry] of Object.entries(manifest.files)) {
+      const id = assetObjectId(entry);
+      paths.set(id, paths.has(id) ? "" : path);
+    }
+    return paths;
+  };
+  const targets = index(after), moves = new Map<string,string>();
+  for (const [id,from] of index(before)) {
+    const to = targets.get(id);
+    if (to && from && !before.files[to] && !after.files[from]) moves.set(from,to);
+  }
+  return moves;
+}
+
 export function validateManifest(value: unknown): AssetManifest {
   if (!value || typeof value !== "object") throw new Error("Manifest must be an object");
   const input = value as Record<string, unknown>;

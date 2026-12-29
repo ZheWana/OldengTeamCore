@@ -177,7 +177,7 @@ export async function startGitHttpServer(projectRoot: string, beforeFirstPush: (
       const url = new URL(request.url ?? "/", "http://127.0.0.1");
       requests.push(`${request.method} ${url.pathname}${url.search}`);
       if(url.pathname==='/team-core-inbox/api/whoami'){
-        response.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({isAdmin:account.admin}));return;
+        response.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({username:settings().gitUsername,isAdmin:account.admin}));return;
       }
       if (pushHookPending && url.searchParams.get("service") === "git-receive-pack") {
         pushHookPending = false;

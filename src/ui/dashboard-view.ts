@@ -1,10 +1,10 @@
-import { ItemView, Modal, Notice, TFile, WorkspaceLeaf, setIcon, setTooltip, type App } from "obsidian";
+import { ItemView, Modal, Notice, TFile, WorkspaceLeaf, debounce, setIcon, setTooltip, type App } from "obsidian";
 import { readManifest } from "../manifest";
-import { GitRepository } from "../git";
+import { GitRepository, weeklyArticles } from "../git";
 import type { CommitSummary, ReferenceInfo, TeamCoreSettings } from "../types";
 import { buildReferenceAudit, createVaultAdapter, listAssets } from "../vault";
 import { requestConfirmation } from "../confirm";
-import { createEmptyFileAuthorRegistry, listAuthorableMarkdownFiles, type FileAuthorRegistry, type FileAuthorService } from "../file-authors";
+import { createEmptyFileAuthorRegistry, isAuthorableFilePath, listAuthorableMarkdownFiles, matchesAuthorFilter, type FileAuthorRegistry, type FileAuthorService } from "../file-authors";
 import { AuthorDisplayService } from "../author-display";
 import { COMMIT_HISTORY_VIEW_TYPE, consoleLogger, DASHBOARD_VIEW_TYPE } from "./shared";
 
@@ -28,10 +28,24 @@ export class TeamCoreDashboardView extends ItemView {
   getDisplayText(): string { return "团队看板"; }
   getIcon(): string { return "layout-dashboard"; }
 
-  async onOpen(): Promise<void> { await this.render(); }
+  private refreshWeekly?: () => void;
+
+  async onOpen(): Promise<void> {
+    const refresh = debounce(() => this.refreshWeekly?.(), 500, true);
+    this.register(() => refresh.cancel());
+    const changed = (file: { path: string }) => { if (isAuthorableFilePath(file.path)) refresh(); };
+    this.registerEvent(this.app.vault.on("create", changed));
+    this.registerEvent(this.app.vault.on("modify", changed));
+    this.registerEvent(this.app.vault.on("delete", changed));
+    this.registerEvent(this.app.vault.on("rename", (file, old) => {
+      if (isAuthorableFilePath(old) || isAuthorableFilePath(file.path)) refresh();
+    }));
+    await this.render();
+  }
 
   async render(): Promise<void> {
     const renderRevision = ++this.renderRevision;
+    this.refreshWeekly = undefined;
     const viewport = this.containerEl.children[1] as HTMLElement;
     viewport.empty();
     viewport.addClass("team-core-history-view");
@@ -45,18 +59,18 @@ export class TeamCoreDashboardView extends ItemView {
     const settings = this.getSettings();
     if (!settings.gitUrl) {
       container.createEl("p", { text: "请先在插件设置中导入团队配置，或手动填写 Git 远端 URL 和公共附件存储（S3 或 WebDAV）。" });
-      return;
     }
     const repo = new GitRepository(createVaultAdapter(this.app.vault.adapter), settings, consoleLogger(), this.app.vault.configDir);
     const authorService = this.getAuthorService();
     let authorRegistry = createEmptyFileAuthorRegistry();
     try {
-      authorRegistry = await authorService.getRegistry();
+      authorRegistry = await authorService.getRegistry(undefined, true);
     } catch (error) {
-      container.createEl("p", { text: `文件作者归属表不可用：${error instanceof Error ? error.message : String(error)}`, cls: "team-core-history-error" });
+      container.createEl("p", { text: `无法读取文档作者：${error instanceof Error ? error.message : String(error)}`, cls: "team-core-history-error" });
     }
     const markdownFiles = listAuthorableMarkdownFiles(this.app.vault);
     const localAssets = await listAssets(this.app.vault);
+    if (renderRevision !== this.renderRevision) return;
     const summary = container.createDiv("team-core-summary-grid");
     const summaryValues: HTMLElement[] = [];
     for (const [label, value] of [["本地文章", String(markdownFiles.length)], ["本地附件", String(localAssets.length)], ["近一周", "…"], ["近一月", "…"], ["近一年", "…"]]) {
@@ -65,12 +79,31 @@ export class TeamCoreDashboardView extends ItemView {
       if (value === "…") summaryValues.push(valueElement);
       card.createSpan({ text: label });
     }
-    void this.renderContributionWall(container, repo, renderRevision, summaryValues);
+    const weekStart = Date.now() - 7 * 86_400_000;
+    const activity = repo.dashboardActivity(Date.now() - 372 * 86_400_000, weekStart);
+    void this.renderContributionWall(container, activity, renderRevision, summaryValues);
     this.renderAuthorAssignments(container, authorRegistry, authorService);
     const authorSection = container.createDiv("team-core-section");
     authorSection.createEl("h3", { text: "文档作者分布" });
     void this.renderDocumentAuthorChart(authorSection, authorService, markdownFiles, renderRevision);
-    this.renderWeeklyUpdates(container, markdownFiles);
+    const weekly = container.createDiv("team-core-section team-core-weekly-updates");
+    weekly.setText("正在加载本周更新…");
+    let request = 0;
+    const refresh = async () => {
+      const id = ++request;
+      const current = () => id === request && renderRevision === this.renderRevision;
+      try {
+        const { initialized, latest } = await activity;
+        if (!current()) return;
+        const files = listAuthorableMarkdownFiles(this.app.vault);
+        const local = initialized ? await repo.localArticleChanges(files.map(file => file.path)) : new Set<string>();
+        if (current()) this.renderWeeklyUpdates(weekly, weeklyArticles(files, Date.now() - 7 * 86_400_000, initialized ? latest : undefined, local));
+      } catch (error) {
+        if (current()) weekly.setText(`本周更新加载失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    };
+    this.refreshWeekly = () => void refresh();
+    this.refreshWeekly();
   }
 
   private async openCommitHistory(): Promise<void> {
@@ -79,22 +112,14 @@ export class TeamCoreDashboardView extends ItemView {
     await this.app.workspace.revealLeaf(leaf);
   }
 
-  private renderWeeklyUpdates(container: HTMLElement, files: readonly TFile[]): void {
-    const section = container.createDiv("team-core-section team-core-weekly-updates");
+  private renderWeeklyUpdates(section: HTMLElement, updated: ReturnType<typeof weeklyArticles<TFile>>): void {
+    section.empty();
     const header = section.createDiv("team-core-history-list-header");
     header.createEl("h3", { text: "本周最新更新" });
     const headerActions = header.createDiv("team-core-weekly-header-actions");
     const refresh = headerActions.createEl("button", { cls: "team-core-weekly-refresh", attr: { "aria-label": "刷新本周更新", title: "刷新本周更新" } });
     setIcon(refresh, "refresh-cw");
     refresh.addEventListener("click", () => void this.render());
-    const weekStart = Date.now() - 6 * 86_400_000;
-    const updated = [...files]
-      .filter((file) => file.stat.mtime >= weekStart || file.basename.includes("置顶-"))
-      .sort((left, right) => {
-        const leftPinned = left.basename.includes("置顶-");
-        const rightPinned = right.basename.includes("置顶-");
-        return Number(rightPinned) - Number(leftPinned) || right.stat.mtime - left.stat.mtime || left.path.localeCompare(right.path);
-      });
     headerActions.createSpan({ text: updated.length ? `${updated.length} 篇` : "本周暂无更新", cls: "team-core-weekly-count" });
     if (!updated.length) { section.createEl("p", { text: "本周还没有公共笔记更新。", cls: "team-core-history-empty" }); return; }
     const pageSize = 10;
@@ -108,9 +133,9 @@ export class TeamCoreDashboardView extends ItemView {
       const wrapper = section.createDiv("team-core-weekly-table-wrap");
       const table = wrapper.createEl("table", { cls: "team-core-weekly-table" });
       const head = table.createEl("thead").createEl("tr");
-      for (const label of ["文章", "目录", "最近保存"]) head.createEl("th", { text: label });
+      for (const label of ["文章", "目录", "最近更新"]) head.createEl("th", { text: label });
       const body = table.createEl("tbody");
-      for (const update of pageItems) {
+      for (const { file: update, time, pending } of pageItems) {
         const row = body.createEl("tr", { attr: { title: update.path, tabindex: "0" } });
         row.addEventListener("click", () => void this.app.workspace.openLinkText(update.path, "", true));
         row.addEventListener("keydown", (event) => {
@@ -123,7 +148,7 @@ export class TeamCoreDashboardView extends ItemView {
         title.createSpan({ text: update.basename });
         if (update.basename.includes("置顶-")) title.createSpan({ text: "置顶", cls: "team-core-weekly-pinned" });
         row.createEl("td", { text: update.parent?.path || "根目录", cls: "team-core-weekly-path" });
-        row.createEl("td", { text: new Date(update.stat.mtime).toLocaleString(), cls: "team-core-weekly-date" });
+        row.createEl("td", { text: time === undefined ? "—" : `${pending ? "未提交 · " : ""}${new Date(time).toLocaleString()}`, cls: "team-core-weekly-date" });
       }
       if (pageCount <= 1) return;
       const pagination = section.createDiv("team-core-pagination");
@@ -148,9 +173,9 @@ export class TeamCoreDashboardView extends ItemView {
   private renderAuthorAssignments(container: HTMLElement, registry: FileAuthorRegistry, authorService: FileAuthorService): void {
     const section = container.createDiv("team-core-author-assignments");
     const text = section.createDiv("team-core-author-assignments-text");
-    text.createEl("h3", { text: "文件作者归属" });
+    text.createEl("h3", { text: "文档作者" });
     const count = Object.keys(registry.files).length;
-    text.createSpan({ text: count ? `已人工设置 ${count} 个文件；其他文件使用 Git 历史作者` : "尚未人工设置；所有文件使用 Git 历史作者" });
+    text.createSpan({ text: `已有 ${count} 篇笔记设置了 authors 属性。未设置时按提交历史显示作者。` });
     const button = section.createEl("button");
     setIcon(button, "users");
     button.appendText("管理文件作者");
@@ -198,7 +223,7 @@ export class TeamCoreDashboardView extends ItemView {
     }
   }
 
-  private async renderContributionWall(container: HTMLElement, repo: GitRepository, renderRevision: number, summaryValues: readonly HTMLElement[]): Promise<void> {
+  private async renderContributionWall(container: HTMLElement, activity: ReturnType<GitRepository["dashboardActivity"]>, renderRevision: number, summaryValues: readonly HTMLElement[]): Promise<void> {
     const weeks = 53;
     const end = new Date();
     const endKey = Date.UTC(end.getFullYear(), end.getMonth(), end.getDate());
@@ -214,7 +239,7 @@ export class TeamCoreDashboardView extends ItemView {
     wall.createEl("p", { text: "正在加载近一年提交活动…", cls: "team-core-history-loading" });
     let commits: CommitSummary[];
     try {
-      commits = await repo.logSince(startKey, undefined);
+      commits = (await activity).commits;
     } catch (error) {
       if (this.renderRevision !== renderRevision) return;
       wall.empty();
@@ -256,6 +281,8 @@ export class TeamCoreDashboardView extends ItemView {
       date.setDate(start.getDate() + week * 7);
       if (date.getMonth() === previousMonth) continue;
       previousMonth = date.getMonth();
+      // A short partial month at the left edge would overlap the next label.
+      if (week === 0 && date.getDate() > 14) continue;
       const label = monthLabels.createSpan({ text: `${date.getMonth() + 1}月` });
       label.style.gridColumn = String(week + 1);
     }
@@ -392,18 +419,21 @@ class FileAuthorManagerModal extends Modal {
     this.setTitle("管理文件作者");
     this.files = listAuthorableMarkdownFiles(this.app.vault);
     try {
-      this.registry = await this.authorService.getRegistry();
+      this.registry = await this.authorService.getRegistry(undefined, true);
       this.renderContent();
     } catch (error) {
       this.contentEl.empty();
-      this.contentEl.createEl("p", { text: `无法读取文件作者归属：${error instanceof Error ? error.message : String(error)}`, cls: "team-core-history-error" });
+      this.contentEl.createEl("p", { text: `无法读取文档作者：${error instanceof Error ? error.message : String(error)}`, cls: "team-core-history-error" });
     }
   }
 
   private renderContent(): void {
     const container = this.contentEl;
     container.empty();
-    container.createEl("p", { text: "人工归属优先于 Git 历史；清除人工归属后将自动恢复 Git 历史作者。", cls: "team-core-file-authors-intro" });
+    container.createEl("p", { text: "设置作者会替换所选笔记的 authors 属性。清除后，笔记将按提交历史显示作者。", cls: "team-core-file-authors-intro" });
+    const filter = container.createEl("label");
+    const onlyUnset = filter.createEl("input", { type: "checkbox" });
+    filter.appendText("仅看未设置作者");
     const controls = container.createDiv("team-core-file-authors-controls");
     const search = controls.createEl("input", { type: "search", placeholder: "搜索文件路径" });
     search.value = this.query;
@@ -413,8 +443,7 @@ class FileAuthorManagerModal extends Modal {
     const list = container.createDiv("team-core-file-authors-list");
 
     const visibleFiles = (): TFile[] => {
-      const query = this.query.trim().toLocaleLowerCase();
-      return query ? this.files.filter((file) => file.path.toLocaleLowerCase().includes(query)) : this.files;
+      return this.files.filter(file => matchesAuthorFilter(file.path, this.registry, this.query, onlyUnset.checked));
     };
     const renderList = (): void => {
       selectedStatus.setText(`已选择 ${this.selected.size} 个文件`);
@@ -431,7 +460,7 @@ class FileAuthorManagerModal extends Modal {
         const detail = label.createDiv("team-core-file-author-detail");
         detail.createSpan({ text: file.path, cls: "team-core-file-author-path" });
         const assigned = this.registry.files[file.path];
-        detail.createSpan({ text: assigned ? this.authorService.displayAuthors(assigned).join(", ") : "使用 Git 历史", cls: assigned ? "team-core-file-author-assigned" : "team-core-file-author-fallback" });
+        detail.createSpan({ text: assigned ? this.authorService.displayAuthors(assigned).join(", ") : "未设置 · 按提交历史显示", cls: assigned ? "team-core-file-author-assigned" : "team-core-file-author-fallback" });
         checkbox.addEventListener("change", () => {
           if (checkbox.checked) this.selected.add(file.path);
           else this.selected.delete(file.path);
@@ -440,6 +469,7 @@ class FileAuthorManagerModal extends Modal {
       }
     };
     search.addEventListener("input", () => { this.query = search.value; renderList(); });
+    onlyUnset.addEventListener("change", () => { this.selected.clear(); renderList(); });
     selectVisible.addEventListener("click", () => { for (const file of visibleFiles()) this.selected.add(file.path); renderList(); });
     clearSelection.addEventListener("click", () => { this.selected.clear(); renderList(); });
     renderList();
@@ -447,7 +477,7 @@ class FileAuthorManagerModal extends Modal {
     const editor = container.createDiv("team-core-file-authors-editor");
     const authorInput = editor.createEl("input", { type: "text", placeholder: "作者姓名，多个作者使用逗号分隔" });
     const actions = editor.createDiv("team-core-file-authors-actions");
-    const clearButton = actions.createEl("button", { text: "恢复 Git 历史" });
+    const clearButton = actions.createEl("button", { text: "清除作者" });
     const saveButton = actions.createEl("button", { text: "设置作者", cls: "mod-cta" });
     const save = async (clear: boolean): Promise<void> => {
       const paths = [...this.selected];
@@ -463,11 +493,12 @@ class FileAuthorManagerModal extends Modal {
       saveButton.disabled = true;
       clearButton.disabled = true;
       try {
-        this.registry = clear
-          ? await this.authorService.clearAuthors(paths)
-          : await this.authorService.setAuthors(paths, authors);
+        if (clear) await this.authorService.clearAuthors(paths);
+        else await this.authorService.setAuthors(paths, authors);
+        this.registry = await this.authorService.getRegistry(undefined, true);
+        if (onlyUnset.checked) this.selected.clear();
         this.onChanged?.();
-        new Notice(clear ? `已恢复 ${paths.length} 个文件的 Git 历史作者` : `已设置 ${paths.length} 个文件的作者`);
+        new Notice(clear ? `已清除 ${paths.length} 篇笔记的作者属性` : `已设置 ${paths.length} 篇笔记的作者`);
         renderList();
       } catch (error) {
         new Notice(`保存文件作者失败：${error instanceof Error ? error.message : String(error)}`);

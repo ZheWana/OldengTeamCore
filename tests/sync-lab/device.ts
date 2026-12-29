@@ -5,6 +5,7 @@ import {mergeSettings} from '../../src/config';
 import {openLocalState} from '../../src/local-state';
 import {ReadingState} from '../../src/reading-state';
 import {ReadingStore} from '../../src/reading-store';
+import {normalizeAppliedSharedPlugins} from '../../src/shared-plugins-v2';
 import {SyncCoordinator} from '../../src/sync';
 import type {SyncCallbacks} from '../../src/sync-callbacks';
 import type {RemoteDeletionGroups} from '../../src/sync-policy';
@@ -63,7 +64,10 @@ export async function boot(root:string,plan=new FaultPlan(),expectedStartupError
   reading.markdown.watchResolution();reading.markdown.reindex(false);
   const prompts:RemoteDeletionGroups[]=[],changes:string[][]=[],notices:string[]=[],phases:string[]=[];
   const control={accept:true,restorePaths:[] as string[],beforeConfirm:async()=>{}};
+  let applied=normalizeAppliedSharedPlugins(storage.local.sharedPluginsApplied);
   const callbacks:SyncCallbacks={reading,onSnapshot(){},onRestartRequired(){},onNotice:m=>notices.push(m),
+    getSharedPluginsApplied:()=>applied,
+    onSharedPluginsApplied:async next=>{await storage.state.update({sharedPluginsApplied:next});applied=next;},
     onPrivateSettings:fields=>storage.settings.update(fields),
     onPrivateSyncState:async state=>{
       await plan.fire({op:'checkpoint',path:'private',when:'before'});
